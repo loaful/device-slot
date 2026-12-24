@@ -455,3 +455,6 @@ func NewPipeLaneForTest(path tunnel.PathKind) (*tunnel.ScreenLane, net.Conn, *Pi
 	link := &PipeLinkForTest{path: path, groups: make(chan tunnel.Group, 64)}
 	return &tunnel.ScreenLane{Control: pipeStream{host}, Link: link, Rights: string(RightsInteract)}, caller, link
 }
+
+// RecompressJPEGForTest is recompressJPEG.
+func RecompressJPEGForTest(data []byte, quality int) []byte { return recompressJPEG(data, quality) }

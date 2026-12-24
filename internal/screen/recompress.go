@@ -36,9 +36,14 @@ func recompressJPEG(data []byte, quality int) []byte {
 }
 
 // presentationSegments returns the APP1 (EXIF) and APP2 (ICC) segments of a
-// JPEG, which stand before its scan.
+// JPEG, which stand before its scan. Any number of 0xFF may fill the space
+// before a marker.
 func presentationSegments(data []byte) (kept []byte) {
 	for at := 2; at+4 <= len(data) && data[at] == 0xFF; {
+		if data[at+1] == 0xFF {
+			at++
+			continue
+		}
 		marker, size := data[at+1], 2+int(binary.BigEndian.Uint16(data[at+2:]))
 		if marker == 0xDA || at+size > len(data) {
 			break

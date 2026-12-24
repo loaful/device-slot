@@ -66,6 +66,8 @@ type MJPEGEvent struct {
 	Hello *HelloMessage
 	Video *VideoFrame
 	End   *EndMessage
+	// Moving says that Video is live and not the picture sent before it.
+	Moving bool
 }
 
 // MJPEGSubscriber is one viewer/lane attachment with a strict depth-1
@@ -95,17 +97,15 @@ type MJPEGSubscriber struct {
 	notify       chan struct{}
 }
 
-// popLocked takes the next event. recompress says that its picture moves, on a
-// way that wants it smaller.
-func (sub *MJPEGSubscriber) popLocked() (ev MJPEGEvent, recompress, ok bool) {
+func (sub *MJPEGSubscriber) popLocked() (MJPEGEvent, bool) {
 	if sub.pendingHello != nil {
 		h := sub.pendingHello
 		sub.pendingHello = nil
-		return MJPEGEvent{Hello: h}, false, true
+		return MJPEGEvent{Hello: h}, true
 	}
 	if sub.pendingFrame != nil {
 		if !sub.shotOnly && !sub.closed && !sub.credits.CanSend() {
-			return MJPEGEvent{}, false, false
+			return MJPEGEvent{}, false
 		}
 		f := sub.pendingFrame
 		sub.pendingFrame = nil
@@ -136,29 +136,25 @@ func (sub *MJPEGSubscriber) popLocked() (ev MJPEGEvent, recompress, ok bool) {
 			// Shot completes right after its single JPEG frame.
 			sub.pendingEnd = &EndMessage{Code: "ok"}
 		}
-		return MJPEGEvent{Video: &vf}, !sub.shotOnly && !sub.pendingStill, true
+		return MJPEGEvent{Video: &vf, Moving: !sub.shotOnly && !sub.pendingStill}, true
 	}
 	if sub.pendingEnd != nil {
 		e := sub.pendingEnd
 		sub.pendingEnd = nil
 		sub.lastSentData = nil
 		sub.closed = true
-		return MJPEGEvent{End: e}, false, true
+		return MJPEGEvent{End: e}, true
 	}
-	return MJPEGEvent{}, false, false
+	return MJPEGEvent{}, false
 }
 
 // NextEvent pops the next event for this subscriber, respecting credit pacing
 // for live video frames (depth-1 mailbox overwrites while waiting for credit).
-// Only a picture that is about to be sent is encoded again.
 func (sub *MJPEGSubscriber) NextEvent(ctx context.Context) (MJPEGEvent, bool) {
 	for {
 		sub.mu.Lock()
-		if ev, recompress, ok := sub.popLocked(); ok {
+		if ev, ok := sub.popLocked(); ok {
 			sub.mu.Unlock()
-			if q := sub.session.quality.Load(); recompress && q > 0 {
-				ev.Video.AnnexB = recompressJPEG(ev.Video.AnnexB, int(q))
-			}
 			return ev, true
 		}
 		if sub.closed {
@@ -239,7 +235,7 @@ type MJPEGSession struct {
 	clientLastID   map[uint64]uint64
 	clientWinScale uint32
 
-	quality           atomic.Int32 // that a moving picture is sent at, 0: as it came
+	rate              atomic.Int32 // pictures a second asked of WebDriverAgent, 0 before a preset
 	closedFlag        atomic.Bool
 	nextSeq           atomic.Uint64
 	mailboxOverwrites atomic.Uint64
@@ -333,7 +329,7 @@ func (s *MJPEGSession) Info() HelloMessage {
 	s.mu.Lock()
 	epoch, w, h := s.epoch, s.width, s.height
 	s.mu.Unlock()
-	initCredits := uint32(ComputeCreditWindow(0, CreditCadenceDirect, 30))
+	initCredits := uint32(ComputeCreditWindow(0, CreditCadenceDirect, s.creditRate()))
 	if s.cfg.InitialCreditWindow > 0 {
 		initCredits = uint32(s.cfg.InitialCreditWindow)
 	}
@@ -368,12 +364,16 @@ func (s *MJPEGSession) ApplyPathPreset(ctx context.Context, path tunnel.PathKind
 	if err := s.cfg.Source.ApplyMJPEGSettings(ctx, s.cfg.SessionID, preset); err != nil {
 		return err
 	}
-	quality := preset.Quality
-	if path == tunnel.PathDirectLAN {
-		quality = 0 // the way has room, and encoding again takes time
-	}
-	s.quality.Store(int32(quality))
+	s.rate.Store(int32(preset.Framerate))
 	return nil
+}
+
+// creditRate is the rate that credit windows are sized for.
+func (s *MJPEGSession) creditRate() int {
+	if rate := int(s.rate.Load()); rate > 0 {
+		return rate
+	}
+	return 30 // a local screen, which applies no preset
 }
 
 // Close ends the MJPEG session, notifies subscribers, closes the input queue,
@@ -435,14 +435,14 @@ func (s *MJPEGSession) Subscribe(shotOnly, fresh bool) (*MJPEGSubscriber, error)
 	id := s.nextSubID
 	initWin := s.cfg.InitialCreditWindow
 	if initWin <= 0 {
-		initWin = ComputeCreditWindow(0, CreditCadenceDirect, 30)
+		initWin = ComputeCreditWindow(0, CreditCadenceDirect, s.creditRate())
 	}
 	sub := &MJPEGSubscriber{
 		id:        id,
 		session:   s,
 		shotOnly:  shotOnly,
 		waitFresh: fresh,
-		credits:   NewCreditWindow(initWin, 30),
+		credits:   NewCreditWindow(initWin, s.creditRate()),
 		keepalive: s.keepalive,
 		nowFn:     s.nowFn,
 		notify:    make(chan struct{}, 1),
@@ -583,7 +583,7 @@ func (s *MJPEGSession) ingestFrame(frame wda.JPEGFrame, copyData bool) {
 	s.lastFrame = capFrame
 	var newHello *HelloMessage
 	if epochChanged {
-		nh := s.helloFor(curEpoch, curW, curH, uint32(ComputeCreditWindow(0, CreditCadenceDirect, 30)))
+		nh := s.helloFor(curEpoch, curW, curH, uint32(ComputeCreditWindow(0, CreditCadenceDirect, s.creditRate())))
 		newHello = &nh
 	}
 	var stackSubs [4]*MJPEGSubscriber
