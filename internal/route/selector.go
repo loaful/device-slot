@@ -717,6 +717,7 @@ func (s *Selector) decide(now time.Duration) {
 			if now-s.quietSince >= outageCounted {
 				s.reconnects++
 			}
+			s.observe(now, "back", p.slot, false)
 			s.reset(p.slot)
 		}
 		s.badQuiet = quiet

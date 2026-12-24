@@ -121,12 +121,18 @@ func TestLabWrongCallerKey(t *testing.T) {
 		t.Errorf("the borrower dialed the relay %d times after a wrong key", n)
 	}
 	// The Owner's side hears nothing more once the borrower has left. On a busy
-	// machine it may look for the room before it learns why, but not earlier.
+	// machine it may look for the room before it learns why, but only while its
+	// own direct route is silent.
 	l.mu.Lock()
 	silent := false
 	for _, e := range l.events[labHost] {
-		if silent = silent || e.What == "suspect"; e.What == "dial" && !silent {
-			t.Errorf("the Owner's side dialed the relay beside a direct route that answers")
+		switch {
+		case e.What == "suspect" && e.Slot == "direct":
+			silent = !e.Peer
+		case e.What == "back" && e.Slot == "direct":
+			silent = false
+		case e.What == "dial" && !silent:
+			t.Errorf("the Owner's side dialed the relay beside a direct route that answers: %+v", l.events[labHost])
 		}
 	}
 	l.mu.Unlock()
