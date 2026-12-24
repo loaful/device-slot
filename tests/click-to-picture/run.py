@@ -9,7 +9,7 @@ lease of its own, and starts one arm later than the round before. One JSON
 object per lease goes to OUT, with every press split into its stages.
 
   C2P_HOST     how ssh reaches the Host Mac; empty to lend a device of this Mac,
-               such as an emulator, which shows that the tools work
+               the emulator on port 5554, which shows that the tools work
   C2P_DIR      a scratch folder there with device-slot, adb_tap.py, clock.py and
                an installed marker app on the phone (README.md)
   C2P_MODEL    the phone, as `adb devices -l` names it; default Pixel_9, on USB
@@ -34,7 +34,7 @@ URL = f"http://127.0.0.1:{BROKER}/slot"
 STAGES = ("input", "phone_encoder", "network", "decode", "draw")
 COLOURS = {"red": (208, 32, 32), "green": (32, 160, 32), "blue": (32, 64, 208), "yellow": (208, 192, 32)}
 ORDER = list(COLOURS)
-REMOTE = f"cd {DIR} && export PATH=/opt/homebrew/bin:$PATH && S=$(adb devices -l | awk '/{"usb:" if HOST else "^emulator-"}/ && /model:{MODEL} /{{print $1}}') && "
+REMOTE = f"cd {DIR} && export PATH=/opt/homebrew/bin:$PATH && S=$(adb devices -l | awk '/{"usb:" if HOST else "^emulator-5554 "}/ && /model:{MODEL} /{{print $1}}') && "
 
 
 def colour(rgb):
@@ -75,7 +75,9 @@ def lease(binary, options):
     offer = subprocess.Popen(
         SSH + [REMOTE + f"(python3 -I adb_tap.py {TAP} 5037 tap.log '{options}' >/dev/null 2>&1 & echo $! >tap.pid); sleep 1; "
                f"DEVICE_SLOT_STATE_DIR={DIR}/state DEVICE_SLOT_ADB_PORT={TAP} ./device-slot --json lend offer --broker {URL} "
-               f"--device $S --ttl 10m --transport direct --no-stun; cat >/dev/null; sleep 1; kill $(cat tap.pid)"],
+               f"--device $S --ttl 10m --transport direct --no-stun; cat >/dev/null; "
+               # The Host cleans the phone through the tap: it stays until the lease is gone.
+               f"for i in $(seq 1 150); do ls state/leases/*.json >/dev/null 2>&1 || break; sleep 0.2; done; kill $(cat tap.pid)"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     claim = None
     try:
@@ -107,7 +109,7 @@ def lease(binary, options):
             path = re.search(r'"path":"([a-z_0-9]+)"', "".join(said) + rest)
             out["path"] = path and path.group(1)
         offer.stdin.close()
-        offer.wait(30)
+        offer.wait(45)
     out["clock"].append(clock())
     out["host"] = [json.loads(l) for l in remote("cat tap.log").splitlines()]
     out["phone"] = remote("adb -s $S logcat -d -v raw -s C2P:I").splitlines()
@@ -230,6 +232,9 @@ def main():
                 mid = {s: round(sorted(p[s] for p in r["presses"])[len(tot) // 2], 1) for s in STAGES} if tot else None
                 print(k, name, r.get("path"), len(tot), "presses", len(r["missed"]), "missed", tot and tot[len(tot) // 2], mid,
                       r.get("browser", {}).get("swipe_fps"), r.get("error") or r.get("browser", {}).get("error"), flush=True)
+                # A device that was not left clean refuses every later lease.
+                if remote("ls state/cleanup_pending").strip() or not r["host"]:
+                    raise SystemExit(f"stopped after {name} of round {k}: the device was not left clean, or never lent")
     finally:
         if tunnel:
             tunnel.terminate()
