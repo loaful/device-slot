@@ -52,14 +52,15 @@ xcrun --sdk iphonesimulator swiftc -O -parse-as-library -target arm64-apple-ios1
 	-sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" tests/ios-picture/Scene.swift -o "$app/Scene"
 cp tests/ios-picture/Info.plist "$app/"
 codesign -s - "$app"
+quiet() {
+	until [ "$(top -l 2 -s 3 -n 0 | awk '/CPU usage/ {idle = int($7)} END {print idle + 0}')" -ge "$minidle" ]; do sleep 5; done
+}
+quiet # a booted simulator takes memory that a busy Mac needs
 runtime=$(xcrun simctl list runtimes -j | jq -r '[.runtimes[] | select(.isAvailable and .platform == "iOS")] | last | .identifier')
 udid=$(xcrun simctl --set "$set_dir" create scene "iPhone 17" "$runtime")
 xcrun simctl --set "$set_dir" bootstatus "$udid" -b >/dev/null
 xcrun simctl --set "$set_dir" install "$udid" "$app"
 
-quiet() {
-	until [ "$(top -l 2 -s 3 -n 0 | awk '/CPU usage/ {idle = int($7)} END {print idle + 0}')" -ge "$minidle" ]; do sleep 5; done
-}
 measure() { # label paths settings
 	quiet
 	job=$(jq -nc --arg set "$set_dir" --arg udid "$udid" --arg state "$dir/state" --arg out "$dir/runs" \
