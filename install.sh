@@ -3,10 +3,13 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh -s -- --version v2.0.0
+#   curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh -s -- --version v2.3.0
+#
+# At a terminal it asks whether to install the agent skill, and for the URL of
+# your team's relay broker. Without one, or with --no-input, it asks nothing.
 #
 # Environment overrides:
-#   DEVICE_SLOT_VERSION        Release tag to install (e.g. v2.0.0); default: latest
+#   DEVICE_SLOT_VERSION        Release tag to install (e.g. v2.3.0); default: latest
 #   DEVICE_SLOT_INSTALL_DIR    Install directory; default: $HOME/.local/bin
 #   DEVICE_SLOT_SKILL_DIR      Optional custom directory passed to `device-slot skill install --dir`
 #   DEVICE_SLOT_NO_SKILL       Set to 1 to skip `device-slot skill install`
@@ -52,7 +55,9 @@ trap 'cleanup; exit 143' TERM
 
 usage() {
   cat <<'EOF'
-Install device-slot from GitHub Releases, add it to PATH, and install its agent skill.
+Install device-slot from GitHub Releases, add it to PATH, install its agent skill, and save
+your team's relay broker URL. At a terminal it asks about the last two, unless an option or an
+earlier install already answers.
 
 Usage:
   install.sh [options]
@@ -64,6 +69,8 @@ Options:
   --dir <path>         Install directory for device-slot (default: ~/.local/bin)
   --skill-dir <path>   Custom skills directory for `device-slot skill install --dir`
   --no-skill           Skip running `device-slot skill install`
+  --broker <url>       Save this relay broker URL with `device-slot lend setup --broker`
+  --no-input           Ask nothing, even at a terminal
   --no-modify-path     Do not edit shell profile files to add the install directory to PATH
   -h, --help           Show this help and exit
 
@@ -84,6 +91,50 @@ is_truthy() {
     1|true|TRUE|yes|YES|on|ON) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# can_ask succeeds when a person can answer. Under `curl | sh` stdin is this
+# script, so questions use /dev/tty; when stdout and stderr both go elsewhere
+# (an agent, a CI job) nobody would see them.
+can_ask() {
+  [ "$NO_INPUT" = "0" ] || return 1
+  [ -t 1 ] || [ -t 2 ] || return 1
+  (: </dev/tty >/dev/tty) 2>/dev/null
+}
+
+tell() {
+  printf '%s\n' "$*" >/dev/tty
+}
+
+# ask <question> puts the typed line in ANSWER. It fails when the person ends
+# the input (Ctrl-D) or interrupts it. An interrupt kills only the subshell
+# when the caller has a trap for it, so the subshell drops that trap before the
+# question appears.
+ask() {
+  if ! ANSWER="$(
+    trap - INT
+    printf '%s' "$1" >/dev/tty
+    read -r _line </dev/tty && printf '%s' "$_line"
+  )"; then
+    ANSWER=""
+    tell ""
+    return 1
+  fi
+}
+
+# json_strings <json> <key> prints each string value of key on its own line.
+json_strings() {
+  printf '%s\n' "$1" | awk -v key="$2" '
+    {
+      s = $0
+      while (match(s, "\"" key "\":\"([^\"\\\\]|\\\\.)*\"")) {
+        v = substr(s, RSTART + length(key) + 4, RLENGTH - length(key) - 5)
+        gsub(/\\"/, "\"", v)
+        print v
+        s = substr(s, RSTART + RLENGTH)
+      }
+    }
+  '
 }
 
 require_no_ctrl() {
@@ -111,7 +162,7 @@ normalize_version() {
     _raw="v$_raw"
   fi
   if ! printf '%s\n' "$_raw" | LC_ALL=C grep -Eq '^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$'; then
-    die "invalid version '$1' (expected vX.Y.Z, e.g. v2.0.0)"
+    die "invalid version '$1' (expected vX.Y.Z, e.g. v2.3.0)"
   fi
   VERSION="$_raw"
 }
@@ -668,14 +719,46 @@ configure_path() {
   fi
 }
 
+skill_present() {
+  _paths="$(json_strings "$("$TARGET_BIN" skill install --dry-run --json 2>/dev/null </dev/null)" path)"
+  while IFS= read -r _path; do
+    if [ -n "$_path" ] && [ -f "$_path" ]; then
+      return 0
+    fi
+  done <<EOF
+$_paths
+EOF
+  return 1
+}
+
+# want_skill decides whether to install the skill. An installed one is updated
+# without asking, so that it keeps matching the binary.
+want_skill() {
+  if [ "$NO_SKILL" = "1" ]; then
+    SKILL_SUMMARY="skipped (--no-skill)"
+    return 1
+  fi
+  if [ -n "$SKILL_DIR" ] || ! can_ask || skill_present; then
+    return 0
+  fi
+  while ask "Install the device-slot skill for coding agents? [Y/n] "; do
+    case "$ANSWER" in
+      ""|[Yy]|[Yy][Ee][Ss]) return 0 ;;
+      [Nn]|[Nn][Oo])
+        SKILL_SUMMARY="skipped (to install it later, run: device-slot skill install)"
+        return 1
+        ;;
+    esac
+    tell "Please answer y or n."
+  done
+  return 0
+}
+
 install_skill() {
   SKILL_SUMMARY=""
   SKILL_NEXT_ACTION=""
 
-  if [ "$NO_SKILL" = "1" ]; then
-    SKILL_SUMMARY="skipped (--no-skill)"
-    return 0
-  fi
+  want_skill || return 0
 
   _skill_err_file="${TMP_DIR}/skill.err"
   if [ -n "$SKILL_DIR" ]; then
@@ -709,17 +792,89 @@ install_skill() {
     }
   ')"
 
-  SKILL_NEXT_ACTION="$(printf '%s\n' "$_skill_json" | awk '
-    {
-      if (match($0, /"next_action":"[^"]*"/)) {
-        print substr($0, RSTART + 15, RLENGTH - 16)
-      }
-    }
-  ')"
+  SKILL_NEXT_ACTION="$(json_strings "$_skill_json" next_action)"
 
   if [ -z "$SKILL_SUMMARY" ]; then
     SKILL_SUMMARY="installed"
   fi
+}
+
+broker_saved() {
+  _config="${DEVICE_SLOT_STATE_DIR:-${HOME:-}/.device-slot}/lend/config.json"
+  [ -f "$_config" ] && tr -d '[:space:]' <"$_config" | grep -q '"brokers":\["'
+}
+
+# save_broker <url> has device-slot check and save the URL. On failure
+# BROKER_ERROR says why, and status 2 means the URL itself was refused.
+save_broker() {
+  _rc=0
+  _err_file="${TMP_DIR}/broker.err"
+  _json="$("$TARGET_BIN" lend setup --broker "$1" --json 2>"$_err_file" </dev/null)" || _rc=$?
+  if [ "$_rc" = "0" ]; then
+    return 0
+  fi
+  BROKER_ERROR="$(json_strings "$_json" message)"
+  if [ -z "$BROKER_ERROR" ]; then
+    BROKER_ERROR="$(cat "$_err_file" 2>/dev/null || true)"
+  fi
+  case "$_json" in
+    *'"changed":true'*)
+      # The URL is saved before the macOS app that opens lend links is built.
+      warn "the broker is saved, but 'device-slot lend setup' did not finish: ${BROKER_ERROR}"
+      return 0
+      ;;
+  esac
+  return "$_rc"
+}
+
+# ask_broker asks until a URL is saved or the person gives up: an empty line,
+# Ctrl-D, or Ctrl-C, none of which fails the install.
+ask_broker() {
+  tell ""
+  tell "device-slot reaches remote devices through your team's relay broker."
+  if [ "$OS" = "darwin" ]; then
+    tell "Saving its URL also installs ~/Applications/device-slot Approver.app, which opens lend links."
+  fi
+  while ask "Broker URL (press Enter to skip): " && [ -n "$ANSWER" ]; do
+    _status=0
+    save_broker "$ANSWER" || _status=$?
+    case "$_status" in
+      0) return 0 ;;
+      2) tell "Not saved: ${BROKER_ERROR}" ;;
+      *)
+        warn "the broker was not saved: ${BROKER_ERROR:-interrupted}"
+        return 1
+        ;;
+    esac
+  done
+  return 1
+}
+
+# setup_broker is the last step, so that giving up on it leaves a finished
+# install.
+setup_broker() {
+  _command="device-slot lend setup --broker <url>"
+  if [ -n "$BROKER" ]; then
+    save_broker "$BROKER" \
+      || die "device-slot was installed to $TARGET_BIN, but the broker was not saved: ${BROKER_ERROR}"
+    say "Broker: saved"
+    return 0
+  fi
+  if broker_saved; then
+    say "Broker: already saved (to add another, run: ${_command})"
+    return 0
+  fi
+  if can_ask; then
+    _saved=1
+    trap : INT
+    ask_broker || _saved=0
+    trap 'cleanup; exit 130' INT
+    if [ "$_saved" = "1" ]; then
+      say "Broker: saved"
+      return 0
+    fi
+  fi
+  say "Broker: none saved. To save your team's relay broker, run: ${_command}"
 }
 
 main() {
@@ -728,8 +883,10 @@ main() {
   VERSION="${DEVICE_SLOT_VERSION:-}"
   INSTALL_DIR="${DEVICE_SLOT_INSTALL_DIR:-}"
   SKILL_DIR="${DEVICE_SLOT_SKILL_DIR:-}"
+  BROKER=""
   NO_SKILL=0
   NO_MODIFY_PATH=0
+  NO_INPUT=0
 
   if is_truthy "${DEVICE_SLOT_NO_SKILL:-0}"; then
     NO_SKILL=1
@@ -769,6 +926,21 @@ main() {
         ;;
       --no-skill)
         NO_SKILL=1
+        shift
+        ;;
+      --broker)
+        [ "$#" -ge 2 ] || die "--broker requires a value"
+        BROKER="$2"
+        require_no_ctrl "$BROKER" "broker URL"
+        shift 2
+        ;;
+      --broker=*)
+        BROKER="${1#--broker=}"
+        require_no_ctrl "$BROKER" "broker URL"
+        shift
+        ;;
+      --no-input)
+        NO_INPUT=1
         shift
         ;;
       --no-modify-path)
@@ -878,6 +1050,8 @@ main() {
   if [ "$IS_WSL" = "1" ]; then
     say "WSL tip: run 'device-slot doctor' to verify your environment (for remote browser preview from headless WSL, pass --no-open if no browser opens automatically)."
   fi
+
+  setup_broker
 }
 
 main "$@"

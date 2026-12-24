@@ -286,7 +286,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--broker-id`: optional broker instance identifier
   - `--dry-run`: preview listen address and path prefix without binding a socket
 - `device-slot broker status [--broker <url>]` — inspect active data and lend channels on a broker (read-only)
-  - `--broker`: broker base URL (or set DEVICE_SLOT_BROKER)
+  - `--broker`: broker base URL (default: the only saved one)
 - `device-slot lend setup [--broker <single_line>] [--remove-broker <single_line>] [--adb-path <path>] [--clear-adb-path] [--max-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--turn-uri <single_line>] [--turn-secret-stdin] [--clear-turn] [--keep-awake <name>] [--ios] [--apple-team-id <id>] [--wda-bundle-id <single_line>] [--wda-project <path>] [--sim-wda-port <n>] [--sim-mjpeg-port <n>] [--uninstall] [--dry-run]` — configure trusted click-to-lend brokers, adb path, keep-awake default, and macOS URL-handler applet (mutating, --dry-run)
   - `--broker`: add and trust an exact broker URL (https/wss; loopback http/ws for tests)
   - `--remove-broker`: remove a previously configured broker URL
@@ -311,7 +311,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
 - `device-slot lend accept [--gui]` — accept a click-to-lend invitation link on stdin and serve one ephemeral phone lend (mutating)
   - `--gui`: macOS only: open the ephemeral loopback lend page in the default browser instead of prompting on a TTY (used by the URL-handler applet)
 - `device-slot lend offer [--broker <single_line>] [--device <id>] [--platform <name>] [--kind <name>] [--rights <name>] [--no-screen] [--ttl <duration>] [--claim-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--dry-run]` — pre-authorize one device for one claimer: print a single-use claim_url and exit while a detached worker waits for the claim (mutating, --dry-run)
-  - `--broker`: relay broker URL (or DEVICE_SLOT_BROKER); must be one of `lend setup --broker` when any are configured, and defaults to the only one configured
+  - `--broker`: relay broker URL (default: the only saved one); must be one of `lend setup --broker` when any are saved
   - `--device`: exact device serial, or the redacted iOS id a --dry-run printed
   - `--platform`: android or ios (default: any)
   - `--kind`: any (default), physical, or simulator (Android emulators and iOS simulators)
@@ -333,7 +333,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--fence`: require exact matching generation fence
   - `--dry-run`: resolve and preview the live lend generation that would be stopped without revoking
 - `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--platform <name>] [--kind <name>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--ui] [--no-open] [--detach] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped remote device session (mutating, --dry-run)
-  - `--broker`: relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)
+  - `--broker`: relay broker URL (https/wss; loopback http/ws for tests; default: the only saved one); used for this borrow and not saved
   - `--open-origin`: origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)
   - `--platform`: filter remote devices by platform: all (default), android, or ios
   - `--kind`: filter remote devices by kind class: any (default), physical, or simulator (matches Android emulators and iOS simulators)
