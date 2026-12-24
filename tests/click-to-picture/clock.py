@@ -4,7 +4,9 @@
     clock.py serve PORT SECONDS      on the other Mac
     clock.py ask HOST PORT           here: {"offset_ns":..,"rtt_ns":..}
 
-offset is the other clock minus this one, taken from the quickest of 200
+offset is the other Mac's monotonic clock, which adb_tap.py uses because the
+clock of the day can jump while a lease runs, minus this Mac's clock of the
+day. It is taken from the quickest of 200
 echoes; it is wrong by at most half of that echo's round trip.
 """
 import json
@@ -23,7 +25,7 @@ if sys.argv[1] == "serve":
             data, peer = s.recvfrom(64)
         except socket.timeout:
             break
-        s.sendto(data + struct.pack(">Q", time.time_ns()), peer)
+        s.sendto(data + struct.pack(">Q", time.monotonic_ns()), peer)
 else:
     best = None
     s.settimeout(0.2)

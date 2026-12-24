@@ -44,7 +44,7 @@ def rewrite(service):
         service = service[:end] + b"," + EXTRA + service[end:]
         end += 1 + len(EXTRA)
     if b"max_size=1920" in service:
-        note(k="launch", t=time.time_ns(), codec_options=service[at + len(b"video_codec_options="):end].decode())
+        note(k="launch", t=time.monotonic_ns(), codec_options=service[at + len(b"video_codec_options="):end].decode())
     return service
 
 
@@ -80,7 +80,7 @@ def down(up, client, state):
     frames = None
     try:
         while data := up.recv(1 << 18):
-            now = time.time_ns()
+            now = time.monotonic_ns()
             client.sendall(data)
             if state["scrcpy"]:
                 # What is left of adb's own answer is not the server's.
@@ -111,7 +111,7 @@ def serve(client):
     buf, raw = bytearray(), False
     try:
         while data := client.recv(1 << 16):
-            now = time.time_ns()
+            now = time.monotonic_ns()
             if raw:
                 up.sendall(data)
                 if state["scrcpy"] and data[0] == 2:

@@ -12,7 +12,7 @@ import report
 import run
 
 T0 = 1_798_000_000_000.0  # a wall clock in ms
-OFFSET = -173_000_000     # the Host's clock against this Mac's, ns
+OFFSET = 900_000_000_000_000 - int(T0 * 1e6)  # the Host's monotonic clock against this Mac's, ns
 PAGE = 40.0               # the page's clock runs this far behind
 COLOUR = {"red": [208, 32, 32], "green": [32, 160, 32], "blue": [32, 64, 208], "yellow": [208, 192, 32]}
 
@@ -20,7 +20,7 @@ COLOUR = {"red": [208, 32, 32], "green": [32, 160, 32], "blue": [32, 64, 208], "
 def lease(stages, arm="base", presses=8, skip=(), late_ms=0):
     """A lease whose presses each take `stages` ms; the pictures of `skip` never
     come, and every other one leaves the phone `late_ms` after its capture."""
-    host_ns = lambda ms: int(ms * 1e6) + OFFSET
+    host_ns = lambda ms: int(ms * 1000) * 1000 + OFFSET
     b = {"down": [], "ws": [], "feed": [], "out": [], "colours": [], "shown": [], "clock": [PAGE, PAGE],
          "renderer": "r", "swipe_fps": 60.0}
     host = [{"k": "launch", "codec_options": "i-frame-interval:int=4"}, {"k": "size", "w": 854, "h": 1920}]

@@ -15,12 +15,15 @@ object per lease goes to OUT, with every press split into its stages.
   C2P_MODEL    the phone, as `adb devices -l` names it; default Pixel_9, on USB
   C2P_LOCAL    a scratch folder here
   CDP_PORT, CHROME_PID, PROBE   for press.mjs
+  C2P_BROWSER  a command that starts the browser again and prints the new
+               {"cdp_port":..,"chrome_pid":..}, for when it is gone before a lease
   PRESSES, SWIPE_S, PRESS_MS    for press.mjs; PRESS_MS is longer only for a slow emulator
 """
 import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -52,13 +55,24 @@ def hostname():
 
 def clock():
     if not HOST:
-        return {"at": time.time_ns(), "offset_ns": 0, "rtt_ns": 0}
+        return {"at": time.time_ns(), "offset_ns": time.monotonic_ns() - time.time_ns(), "rtt_ns": 0}
     p = subprocess.Popen(SSH + [f"python3 -I {DIR}/clock.py serve {CLOCK} 4"], stdout=subprocess.DEVNULL)
     time.sleep(1.2)
     r = subprocess.run([sys.executable, "-I", f"{HERE}/clock.py", "ask", hostname(), str(CLOCK)], capture_output=True, text=True)
     p.wait()
     r = json.loads(r.stdout)
     return {"at": time.time_ns(), **r}
+
+
+def browser():
+    """The browser is there before a lease begins, or is started again."""
+    try:
+        socket.create_connection(("127.0.0.1", int(os.environ["CDP_PORT"])), 2).close()
+        return False
+    except OSError:
+        new = json.loads(subprocess.run(os.environ["C2P_BROWSER"], shell=True, capture_output=True, text=True, timeout=60).stdout)
+        os.environ.update(CDP_PORT=str(new["cdp_port"]), CHROME_PID=str(new["chrome_pid"]))
+        return True
 
 
 def idle():
@@ -69,7 +83,7 @@ def idle():
 
 def lease(binary, options):
     """One lease: the browser's log, the Host's log and the phone's."""
-    out = {"idle_percent": idle(), "clock": [clock()]}
+    out = {"browser_started_again": browser(), "idle_percent": idle(), "clock": [clock()]}
     remote(f"adb -s $S logcat -c; adb -s $S shell am start -W -n dev.deviceslot.marker/.Marker >/dev/null; rm -f tap.log")
     # macOS lets the detached worker use the local network only while this ssh session is open.
     offer = subprocess.Popen(
