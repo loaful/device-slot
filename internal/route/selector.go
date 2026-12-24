@@ -1267,7 +1267,7 @@ func (s *Selector) receive(x slot, l Link, w Way, frame []byte, deliver func(Cla
 			p.kick = true
 		}
 		for c := range s.met {
-			s.met[c] = s.met[c] || !x.relay() || x == laneSlot(Class(c)) && s.cfg.Mode != DirectOnly
+			s.met[c] = s.met[c] || !x.relay() && !p.hope || x == laneSlot(Class(c)) && s.cfg.Mode != DirectOnly
 		}
 		switch h.typ {
 		case typeData:
