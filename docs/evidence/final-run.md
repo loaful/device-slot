@@ -4,7 +4,7 @@ One phone session on 2026-12-24 (07:47 to 08:14, 27 minutes) and one full run of
 
 ## In short
 
-Nothing broke: no command, transfer or picture of any lease ended before its time, and every upload arrived whole. v2.3.0 and this build work with each other both ways. With the default setting the picture is as good as that of v2.3.0, and leases start sooner.
+Nothing broke: no command, transfer or picture of any lease ended before its time, and every upload arrived whole. v2.3.0 and this build work with each other both ways. With the default setting the picture is as good as that of v2.3.0, and the relay leases that started took 5.7 s in the median, against 6.2 s. One did not start.
 
 Three rows missed their number:
 
@@ -110,4 +110,4 @@ It was the third attempt. The first two failed in tests, not in the product. The
 ## Open, none of them new
 
 - The first request of a claim has no limit on the wait for its answer. If that answer gets lost, `borrow claim` waits until somebody ends it. To repeat the request is not safe, because the broker may have paired it already.
-- A relay connection that opens and then stays silent is replaced after 5 s, and the start took up to 18.7 s in the simulation: 6 of 200 starts failed that way, 47 with v2.3.0.
+- A relay connection that opens and then stays silent is replaced after 5 s, and in the simulation (`59f2a83`) 6 of 200 starts failed that way, 47 with v2.3.0. The others took up to 18.1 s.
