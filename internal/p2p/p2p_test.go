@@ -112,6 +112,8 @@ func TestDroppedUDPIsAReachabilityFailure(t *testing.T) {
 				t.Errorf("%s: a round of 600 ms took %v", role, o.took)
 			}
 		}
+		// What the round left is the lease's, which here has no use for it.
+		_, _ = c.r.Close(), h.r.Close()
 		waitFor(t, "the sockets of a failed round", func() bool { return router.open() == 0 })
 	}
 }
@@ -198,7 +200,7 @@ func TestSignalsAndDeadlinesAreNoReachabilityFailure(t *testing.T) {
 			router.dropAll.Store(true)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			c, _ := runRound(t, ctx, granted(t, lend.TransportAuto, true), providerOn(router.host("10.30.0.1/24")), providerOn(router.host("10.30.0.2/24")),
+			c, h := runRound(t, ctx, granted(t, lend.TransportAuto, true), providerOn(router.host("10.30.0.1/24")), providerOn(router.host("10.30.0.2/24")),
 				func(role string, p *lend.RoundParams) {
 					p.Timeout = 1500 * time.Millisecond
 					tc.edit(role, p, cancel)
@@ -208,6 +210,15 @@ func TestSignalsAndDeadlinesAreNoReachabilityFailure(t *testing.T) {
 			}
 			if c.took > time.Second {
 				t.Fatalf("the round ended after %v", c.took)
+			}
+			if c.r != nil && !errors.Is(c.err, context.Canceled) {
+				t.Fatal("a round that must not go on left a route")
+			}
+			if c.r != nil {
+				_ = c.r.Close()
+			}
+			if h.r != nil {
+				_ = h.r.Close()
 			}
 			waitFor(t, "the sockets of an ended round", func() bool { return router.open() == 0 })
 		})

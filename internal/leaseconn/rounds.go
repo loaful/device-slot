@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -17,6 +18,9 @@ import (
 func (c *Conn) FirstRound(ctx context.Context, r lend.RoundRequest) (*tunnel.PathAttribution, error) {
 	u, a, err := c.cfg.Round(ctx, r)
 	if err != nil {
+		if u != nil {
+			c.addHope(u)
+		}
 		return a, err
 	}
 	return a, c.AddRoute(u)
@@ -46,6 +50,7 @@ const (
 	roundAgain   = 15 * time.Second       // without direct, and after a round that found nothing,
 	roundSlowest = 60 * time.Second       // twice as long each time, up to this
 	roundApart   = 500 * time.Millisecond // between two the Host lets begin
+	rebindFirst  = 500 * time.Millisecond // for the direct route over new sockets, before a round
 )
 
 var classes = [2]lend.PathClass{route.Direct: lend.ClassDirect, route.TURN: lend.ClassTURN}
@@ -120,7 +125,10 @@ func (r *rounds) begin() {
 	}
 }
 
-// watch tells the selector and the rounds when a local address changed.
+// watch follows this side's addresses. The direct route moves its sockets to
+// the new ones and is mostly found again over them, before a round could begin.
+// A round makes a new one where it is not, as behind a NAT that lets nothing in,
+// and for TURN, whose allocation knows only the old address.
 func (r *rounds) watch() {
 	last := r.addresses
 	t := time.NewTicker(pollEvery)
@@ -136,20 +144,52 @@ func (r *rounds) watch() {
 			continue
 		}
 		last = now
+		moved := r.c.rebind()
 		r.c.sel.AddressChanged()
 		if now == "" {
 			continue // nothing to make a round with
 		}
 		for k := range r.kinds {
-			if r.c.cfg.Caller {
-				if k == int(route.Direct) || r.c.hadTURN() {
-					wake(r.kinds[k].kick)
-				}
-			} else if k == int(route.Direct) || r.c.cfg.TURN {
-				r.wg.Go(func() { r.want(route.Kind(k)) })
+			k := route.Kind(k)
+			if k == route.TURN && !r.c.cfg.TURN && !r.c.hadTURN() {
+				continue
 			}
+			r.wg.Go(func() {
+				if k == route.Direct && moved && r.found(k) {
+					return
+				}
+				if r.c.cfg.Caller {
+					wake(r.kinds[k].kick)
+				} else {
+					r.want(k)
+				}
+			})
 		}
 	}
+}
+
+// found waits a moment for route k to answer over its new sockets.
+func (r *rounds) found(k route.Kind) bool {
+	select {
+	case <-r.c.access.Done():
+		return true
+	case <-time.After(rebindFirst):
+		return !r.c.sel.Seeking(k)
+	}
+}
+
+// rebind moves the sockets of the UDP routes to this side's new addresses, and
+// says whether the direct one can be found again over them.
+func (c *Conn) rebind() (direct bool) {
+	c.mu.Lock()
+	routes := c.routes
+	c.mu.Unlock()
+	for k, r := range routes {
+		if r != nil && r.Rebind() && k == int(route.Direct) {
+			direct = true
+		}
+	}
+	return direct
 }
 
 // hadTURN reports whether a route over the Host's TURN server was ever found.
@@ -157,7 +197,7 @@ func (r *rounds) watch() {
 func (c *Conn) hadTURN() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.paths[route.TURN] != ""
+	return c.routes[route.TURN] != nil
 }
 
 // want asks the Caller for a round until one begins.
@@ -241,7 +281,8 @@ func (r *rounds) drive(k route.Kind) {
 		case <-r.kinds[k].kick:
 			timer = roundTimer{}
 		case now := <-tick:
-			if !timer.due(now, r.c.sel.Status().Serving > k) {
+			// One that answers now is about to serve.
+			if !timer.due(now, r.c.sel.Status().Serving > k && !r.c.sel.Answers(k)) {
 				continue
 			}
 		}
@@ -299,6 +340,12 @@ func (r *rounds) start(k route.Kind, id uint32) <-chan struct{} {
 		})
 		if err == nil {
 			_ = r.c.AddRoute(u)
+		} else if u != nil {
+			if errors.Is(err, context.Canceled) {
+				_ = u.Close() // the round after this one knows better
+			} else {
+				r.c.addHope(u)
+			}
 		}
 		r.mu.Lock()
 		s.over = true

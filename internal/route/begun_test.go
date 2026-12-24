@@ -133,3 +133,25 @@ func TestLettingTheRoomInDialsItAtOnce(t *testing.T) {
 		}
 	}
 }
+
+// A UDP route that nobody found to work carries nothing. To hear the peer on it
+// does not tell that the peer is in the room, where the packets go.
+func TestAHopeDoesNotMeetThePeer(t *testing.T) {
+	s := newSim(t, 1, Auto, 40*ms, 400*ms)
+	s.udpCut[0] = true // the Host hears nothing
+	s.hope([2]time.Duration{})
+	s.side[0].sel.UseRoom() // the Host is not there yet
+	s.run(2 * time.Second)
+	if p := &s.side[0].sel.probes[Direct]; !p.hope || p.heard <= p.opened {
+		t.Fatalf("the Caller heard nothing on the hope\n%s", s.trace())
+	}
+	all := [Classes]bool{true, true, true}
+	if st := s.side[0].sel.Status(); st.Blind != all {
+		t.Errorf("met %v, blind %v while the Host is not in the room\n%s", st.Met, st.Blind, s.trace())
+	}
+	s.side[1].sel.UseRoom()
+	s.run(2 * time.Second)
+	if st := s.side[0].sel.Status(); st.Met != all {
+		t.Errorf("met %v with the Host in the room\n%s", st.Met, s.trace())
+	}
+}

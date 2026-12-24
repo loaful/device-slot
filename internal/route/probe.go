@@ -47,13 +47,18 @@ type probe struct {
 	pinged   time.Duration
 	kick     bool // ping at the next step whatever the interval
 
-	srtt         time.Duration
-	peerSent     uint32 // what the peer's last ping here said, to echo
-	peerSentAt   time.Duration
-	tx, rx       uint64 // counters; they outlive the link
-	seen         window
-	join         uint8 // how often this side came in anew
-	peerJoin     uint8
+	srtt       time.Duration
+	peerSent   uint32 // what the peer's last ping here said, to echo
+	peerSentAt time.Duration
+	tx, rx     uint64 // counters; they outlive the link
+	seen       window
+	join       uint8 // how often this side came in anew: a new room socket, or new addresses
+	peerJoin   uint8 // the peer's count, as far as this side has followed it
+
+	hope         bool          // the UDP link never had a settled way
+	seeking      bool          // it has none now
+	sought       time.Duration // since when
+	tried        []tried       // ways not settled that this side answered on
 	peerAge      time.Duration // the peer's silence here, by its newest statement
 	peerLoss     int           // percent the peer misses here
 	peerLossSeen bool          // it has measured that
@@ -101,6 +106,66 @@ func (p *probe) limit() time.Duration {
 		return max(silenceRoom, p.rtt()*3/2)
 	}
 	return silenceUDP
+}
+
+// tried is a way that is not settled, with the clocks of the pings that
+// answered on it. An echo of one of them shows that who sends from there also
+// receives there, which no copy of the peer's frames can show.
+type tried struct {
+	way  Way
+	at   time.Duration
+	sent []uint32
+}
+
+// seek forgets the settled way: this side has new addresses.
+func (p *probe) seek(now time.Duration) {
+	p.seeking, p.sought, p.tried = true, now, nil
+}
+
+// proves reports whether ping st, which came on way w, shows that the peer is
+// reached there: at an address of its own it answers what this side asked since
+// it seeks, at any other what this side sent there and nowhere else.
+func (p *probe) proves(w Way, st ping, now time.Duration) bool {
+	if st.echo == 0 {
+		return false
+	}
+	if p.seeking && (w == nil || w.Known()) {
+		return asked(st.echo, now) >= ticks(p.sought)
+	}
+	for i := range p.tried {
+		if p.tried[i].way == w {
+			return slices.Contains(p.tried[i].sent, st.echo)
+		}
+	}
+	return false
+}
+
+// mayAnswer reports whether a ping on w, which is not settled, gets an answer
+// now, and remembers it: one answer to one ping, no longer than that.
+func (p *probe) mayAnswer(w Way, now time.Duration) bool {
+	i := slices.IndexFunc(p.tried, func(t tried) bool { return t.way == w })
+	if i < 0 {
+		if len(p.tried) == maxWays {
+			oldest := 0
+			for j := range p.tried {
+				if p.tried[j].at < p.tried[oldest].at {
+					oldest = j
+				}
+			}
+			p.tried = slices.Delete(p.tried, oldest, oldest+1)
+		}
+		p.tried = append(p.tried, tried{way: w, at: never})
+		i = len(p.tried) - 1
+	}
+	t := &p.tried[i]
+	if now-t.at < answerApart {
+		return false
+	}
+	if len(t.sent) == maxAnswers {
+		t.sent = slices.Delete(t.sent, 0, 1)
+	}
+	t.at, t.sent = now, append(t.sent, micros(now))
+	return true
 }
 
 // silence is how long this side has gone without an answer it asked for. While
@@ -222,6 +287,9 @@ func (p *probe) due(now time.Duration, serving bool) bool {
 	if p.kick {
 		return true
 	}
+	if p.seeking && (p.moved == never || now-p.moved >= seekFast) {
+		return (p.asking || p.hears(now)) && now-p.pinged >= pingSeek
+	}
 	fast := p.asking || p.hears(now)
 	switch {
 	case p.slot.relay() && p.suspect != never:
@@ -245,7 +313,7 @@ func (p *probe) echoed(echo, hold uint32, now time.Duration) {
 		if q == &p.suspect && p.peerAge > p.limit() {
 			continue // it works for this side alone
 		}
-		if *q != never && int32(echo-micros(*q)) >= 0 {
+		if *q != never && asked(echo, now) >= ticks(*q) {
 			*q = never
 		}
 	}

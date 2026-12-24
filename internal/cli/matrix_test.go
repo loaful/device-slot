@@ -158,8 +158,8 @@ func matrixCases() []matrixCase {
 	}
 	move := func(l *lab, _ *labLoad, s labSide, _ int) { l.newAddress(s) }
 	return []matrixCase{
-		{id: "1", name: "direct, new address", picture: 1400, input: 1600, watch: 5 * time.Second, event: move},
-		{id: "2", name: "direct, no address for 4 s", picture: 5500, input: 5500, watch: 9 * time.Second,
+		{id: "1", name: "direct, new address", picture: 300, input: 300, watch: 5 * time.Second, event: move},
+		{id: "2", name: "direct, no address for 4 s", picture: 4500, input: 4500, watch: 9 * time.Second,
 			event: func(l *lab, _ *labLoad, s labSide, _ int) {
 				l.link(s).Down.Store(true)
 				l.link(s).Move()

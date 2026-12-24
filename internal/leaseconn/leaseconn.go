@@ -110,7 +110,7 @@ type Conn struct {
 	mu         sync.Mutex
 	dataClosed bool
 	streams    map[*guarded]struct{}
-	paths      [2]tunnel.PathKind // of the direct and the TURN route
+	routes     [2]lend.UDPRoute // the last direct and the last TURN route
 	status     status
 	timing     lend.LeaseTiming
 	changed    chan struct{} // closed at the next change of status
@@ -241,7 +241,7 @@ func (c *Conn) notify() {
 			next := status{path: c.status.path, Status: st}
 			switch st.Serving {
 			case route.Direct, route.TURN:
-				next.path = c.paths[st.Serving]
+				next.path = c.routes[st.Serving].Path()
 			case route.Relay:
 				next.path = tunnel.PathRelay
 			}
@@ -337,24 +337,53 @@ func (c *Conn) AddRoute(r lend.UDPRoute) error {
 	}
 	kind := udpKind(path)
 	c.mu.Lock()
-	c.paths[kind] = path
+	c.routes[kind] = r
 	c.mu.Unlock()
 	if err := c.sel.AddUDP(kind, r); err != nil {
 		return err
 	}
+	c.read(kind, r)
+	return nil
+}
+
+// addHope keeps what a round left that found no path yet: as a part of the
+// route there is, or as one that never worked.
+func (c *Conn) addHope(r lend.UDPRoute) {
+	if c.access.Err() != nil || !c.allowed(r.Path()) {
+		_ = r.Close()
+		return
+	}
+	kind := udpKind(r.Path())
+	c.mu.Lock()
+	at := c.routes[kind]
+	c.mu.Unlock()
+	if at != nil && at.Adopt(r) {
+		c.sel.Adopted(kind, at)
+		return
+	}
+	if !c.sel.AddHope(kind, r) {
+		return
+	}
+	c.mu.Lock()
+	c.routes[kind] = r
+	c.mu.Unlock()
+	c.read(kind, r)
+}
+
+// read takes the frames of r until it ends.
+func (c *Conn) read(kind route.Kind, r lend.UDPRoute) {
 	go func() {
 		buf := make([]byte, 2048)
 		for {
-			n, err := r.Read(buf)
+			n, way, err := r.Read(buf)
 			if err != nil {
 				c.sel.UDPClosed(kind, r)
 				_ = r.Close()
 				return
 			}
-			c.sel.Receive(kind, r, buf[:n], c.deliverUDP)
+			c.sel.Receive(kind, r, way, buf[:n], c.deliverUDP)
 		}
 	}()
-	return nil
 }
 
 func udpKind(path tunnel.PathKind) route.Kind {
@@ -381,7 +410,13 @@ func (c *Conn) quicConfig(k route.Class) *quic.Config {
 // Handshake makes the three connections over whatever route appears, and
 // commits the lease. After an error the lease has ended.
 func (c *Conn) Handshake(ctx context.Context) error {
+	c.mu.Lock()
+	if err := c.ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return err // Close may have joined everything already
+	}
 	c.wg.Add(1)
+	c.mu.Unlock()
 	defer c.wg.Done()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -609,7 +644,9 @@ func (c *Conn) end(cause tunnel.CloseCause) {
 		c.RecordCause(cause, tunnel.PhaseTeardown)
 		_ = c.CloseDataLane()
 		c.finish()
-		c.cancel()
+		c.mu.Lock()
+		c.cancel() // from here on no Handshake begins
+		c.mu.Unlock()
 		code := closeDone
 		if _, ok := c.TerminalNotice(); ok {
 			code = closeHeard

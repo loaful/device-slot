@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,7 +19,10 @@ import (
 )
 
 // Relay is the two sides' TCP paths to a broker.
-type Relay struct{ Caller, Host Link }
+type Relay struct {
+	Caller, Host Link
+	Joins        atomic.Int64 // requests for a place in a room that reached the broker
+}
 
 // Links are both sides' paths.
 func (r *Relay) Links() []*Link { return []*Link{&r.Caller, &r.Host} }
@@ -64,8 +69,14 @@ func NewBroker(t testing.TB, obs broker.Observer) *Relay {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(srv.Handler())
 	r := &Relay{}
+	h := srv.Handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if strings.HasSuffix(q.URL.Path, "/v1/room") {
+			r.Joins.Add(1)
+		}
+		h.ServeHTTP(w, q)
+	}))
 	closed := make(chan struct{})
 	for _, l := range r.Links() {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
