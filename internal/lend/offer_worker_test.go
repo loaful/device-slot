@@ -95,7 +95,7 @@ func (h *offerHarness) config(terms lend.OfferTerms, window time.Duration) lend.
 			SelfPID:           os.Getpid(),
 			Now:               h.now,
 			NowMono:           h.nowMono,
-			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+			DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 				return h.devices(), nil
 			},
 			DialUpstream: h.upstream.dialer(),
@@ -200,8 +200,21 @@ func TestOfferWorkerServesOneClaimEndToEnd(t *testing.T) {
 	h := newOfferHarness(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
+	cfg := h.config(androidDebugOffer, time.Minute)
+	var askedMu sync.Mutex
+	var asked []lend.PlatformFilter
+	discover := cfg.DiscoverDevices
+	cfg.DiscoverDevices = func(ctx context.Context, p lend.PlatformFilter) ([]lend.DeviceOption, error) {
+		askedMu.Lock()
+		asked = append(asked, p)
+		askedMu.Unlock()
+		return discover(ctx, p)
+	}
+	run := h.start(ctx, cfg, true)
 	ready := run.waitReady(t)
+	askedMu.Lock()
+	asked = nil
+	askedMu.Unlock()
 
 	rec, ok := h.lease(t)
 	if !ok || rec.Transport != "lend" || rec.Lend == nil || rec.Lend.Phase != store.LendPhaseOffered ||
@@ -267,6 +280,13 @@ func TestOfferWorkerServesOneClaimEndToEnd(t *testing.T) {
 	if rec.Lend.Phase != store.LendPhaseActive || rec.Lend.CallerFP != fp || rec.Owner != "lend:"+fp || rec.LeaseID != ready.LeaseID {
 		t.Fatalf("activated lease = %+v", rec)
 	}
+	// The Caller waited for the recheck, and the other platform's devices take
+	// up to a second to list.
+	askedMu.Lock()
+	if len(asked) != 1 || asked[0] != lend.PlatformFilterAndroid {
+		t.Errorf("the claim listed the devices of %v, want android once", asked)
+	}
+	askedMu.Unlock()
 
 	rs, sess := connectCallerAfterGrant(t, ctx, h.brokerURL, csec, cres, nil, nil, adbcap.RemoteSessionOptions{})
 	if err := rs.NotifyCallerReleased(ctx, "done"); err != nil {

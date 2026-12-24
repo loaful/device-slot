@@ -241,7 +241,7 @@ func TestRunWorkerRefusesOwnInvitationBeforeBrokerDial(t *testing.T) {
 			OpenLease:         leasetest.Open,
 			StateDir:          dir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return nil, nil },
 			DialUpstream: func(context.Context) (net.Conn, error) {
 				return nil, envelope.New(envelope.CodeAdbUnavailable, "unused")
 			},
@@ -346,7 +346,7 @@ func TestLendDialErrorMapping409_429_404_LocalDuplicateAndRateLimitBackoff(t *te
 			OpenLease:         leasetest.Open,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return nil, nil },
 			DialUpstream: func(context.Context) (net.Conn, error) {
 				return nil, envelope.New(envelope.CodeAdbUnavailable, "unused")
 			},
@@ -409,7 +409,7 @@ func TestLendDialErrorMapping409_429_404_LocalDuplicateAndRateLimitBackoff(t *te
 				RateLimitMaxRetries:     2,
 				RateLimitInitialBackoff: 10 * time.Millisecond,
 				RateLimitMaxBackoff:     25 * time.Millisecond,
-				DiscoverDevices:         func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
+				DiscoverDevices:         func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return nil, nil },
 				DialUpstream: func(context.Context) (net.Conn, error) {
 					return nil, envelope.New(envelope.CodeAdbUnavailable, "unused")
 				},
@@ -676,7 +676,7 @@ func TestLendDialErrorMapping409_429_404_LocalDuplicateAndRateLimitBackoff(t *te
 				RateLimitMaxRetries:     2,
 				RateLimitInitialBackoff: 500 * time.Millisecond,
 				RateLimitMaxBackoff:     1 * time.Second,
-				DiscoverDevices:         func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
+				DiscoverDevices:         func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return nil, nil },
 				DialUpstream: func(context.Context) (net.Conn, error) {
 					return nil, envelope.New(envelope.CodeAdbUnavailable, "unused")
 				},

@@ -321,7 +321,7 @@ func TestWorkerUntrustedBrokerZeroDialAndZeroFiles(t *testing.T) {
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{"https://trusted.example.com/slot"},
-		DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
+		DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return nil, nil },
 		DialUpstream:      func(context.Context) (net.Conn, error) { return nil, errors.New("unused") },
 		StartControl:      startTestControl,
 		Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -392,7 +392,7 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
-		DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+		DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 		DialUpstream:      upstream.dialer(),
 		StartControl:      startTestControl,
 		Presenter: lend.PresenterFunc(func(_ context.Context, p lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -426,7 +426,7 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
 			Presenter: lend.PresenterFunc(func(_ context.Context, p lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -533,7 +533,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
-				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+				DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 				DialUpstream:      upstream.dialer(),
 				StartControl:      startTestControl,
 				Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -553,7 +553,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
 			Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -616,7 +616,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
 			Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -637,7 +637,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
-				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+				DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 				DialUpstream:      upstream.dialer(),
 				StartControl:      startTestControl,
 				Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -718,7 +718,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
 			Presenter: lend.PresenterFunc(func(_ context.Context, p lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -760,7 +760,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
 			Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -828,7 +828,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
-				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+				DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 				DialUpstream:      upstream.dialer(),
 				StartControl:      startTestControl,
 				Now:               nowWall,
@@ -941,7 +941,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
-				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+				DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 				DialUpstream:      upstream.dialer(),
 				StartControl:      startTestControl,
 				Now:               nowWall,
@@ -1022,7 +1022,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
-				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+				DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 				DialUpstream:      upstream.dialer(),
 				StartControl:      startTestControl,
 				OnGrantActivated:  func(info lend.ActiveLendInfo) { activated <- info },
@@ -1101,7 +1101,7 @@ func TestWorkerFailedAcceptRollsBackPoolLease(t *testing.T) {
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
-		DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+		DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 		DialUpstream:      upstream.dialer(),
 		StartControl:      startTestControl,
 		AcceptTimeout:     500 * time.Millisecond,
@@ -1203,7 +1203,7 @@ func TestWorkerAcceptDelayCountsTowardMonotonicTTL(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
 			Now:               nowWall,
@@ -1298,7 +1298,7 @@ func TestWorkerCallerReleaseReasonNeverPersisted(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
 			Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -1405,7 +1405,7 @@ func TestWorkerRejectsPhoneDisappearingOrReconnectingUnderPoolLock(t *testing.T)
 					Transport:         lend.TransportRelay,
 					StateDir:          stateDir,
 					ConfiguredBrokers: []string{brokerURL},
-					DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+					DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 						devMu.Lock()
 						defer devMu.Unlock()
 						return append([]lend.DeviceOption(nil), curDevs...), nil
@@ -1494,7 +1494,7 @@ func TestWorkerCleanupFailurePropagatedAndStillClosesSockets(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
 			PoolLockTimeout:   120 * time.Millisecond,
@@ -1574,7 +1574,7 @@ func TestWorkerRIDLockTimeoutPreservesInodeWithoutUnlink(t *testing.T) {
 			Transport:           lend.TransportRelay,
 			StateDir:            stateDir,
 			ConfiguredBrokers:   []string{brokerURL},
-			DiscoverDevices:     func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:     func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:        upstream.dialer(),
 			StartControl:        startTestControl,
 			DispatchLockTimeout: 80 * time.Millisecond,
@@ -1675,7 +1675,7 @@ func TestWorkerPublishFailureUnblocksControlHandlerAndCleansPartialLease(t *test
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      racyControl,
 			Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -1809,7 +1809,7 @@ func TestWorkerDataPlaneRejectsReplacementADBTransport(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      dialUpstream,
 			StartControl:      startTestControl,
 			Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -1895,7 +1895,7 @@ func TestWorkerAnchorsOfferDualDeadlineBeforeOnRIDLocked(t *testing.T) {
 		ConfiguredBrokers: []string{brokerURL},
 		Now:               nowFn,
 		NowMono:           nowMono,
-		DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
+		DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return nil, nil },
 		DialUpstream:      func(context.Context) (net.Conn, error) { return nil, io.EOF },
 		StartControl:      startTestControl,
 		Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
