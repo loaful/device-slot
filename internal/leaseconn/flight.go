@@ -17,10 +17,12 @@ import (
 // finds the Host's socket starts the Host, and QUIC drops the others.
 const (
 	// The two sides' sockets open within some milliseconds of what the first
-	// flight needs to the broker, so the first copies follow closely.
-	flightGap    = 5 * time.Millisecond
-	flightMaxGap = 100 * time.Millisecond // three flights of 2.4 KB each: 0.6 Mbit/s
-	// flightCopies, 1.3 s of them, stay below what a room socket takes before
+	// flight needs to the broker, so one copy follows soon. A copy for the three
+	// connections is 7.5 KB, which an uplink of 1 Mbit/s carries in 60 ms: more
+	// of them early on would hold up the handshake itself.
+	flightSoon  = 25 * time.Millisecond
+	flightEvery = 100 * time.Millisecond
+	// flightCopies, 1.5 s of them, stay below what a room socket takes before
 	// anything was heard on it. A Host that comes later is heard first.
 	flightCopies = 16
 	// flightWritten is how long after its start what a connection sends is its
@@ -71,7 +73,7 @@ func (c *Conn) repeatFlight(k route.Class) (stop func()) {
 	}
 	c.run(func() {
 		defer pc.flight.Store(nil)
-		gap := flightGap
+		gap := flightSoon
 		for range flightCopies {
 			wait, done := context.WithTimeout(ctx, gap)
 			heard := met(wait)
@@ -80,7 +82,7 @@ func (c *Conn) repeatFlight(k route.Class) (stop func()) {
 				break
 			}
 			again()
-			gap = min(2*gap, flightMaxGap)
+			gap = flightEvery
 		}
 		if !met(ctx) {
 			return
