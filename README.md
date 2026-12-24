@@ -66,11 +66,10 @@ A remote lend has two sides: the **Owner** (the Mac that owns the attached devic
 
 ### 1. Owner setup (macOS, once)
 
-Set `DEVICE_SLOT_BROKER` to your team's relay broker URL and run `lend setup`:
+Run `lend setup` with your team's relay broker URL:
 
 ```sh
-export DEVICE_SLOT_BROKER="https://relay.example.com/slot"
-device-slot lend setup --broker "$DEVICE_SLOT_BROKER"
+device-slot lend setup --broker https://relay.example.com/slot
 ```
 
 `lend setup` does four things:
@@ -101,18 +100,20 @@ Optional setup flags:
 
 ### 2. Caller borrows a device
 
+Save your team's relay broker URL once on the Caller's machine too (`device-slot lend setup --broker <url>`). Every command that needs a broker uses the saved one; pass `--broker <url>` to use another for one command, or to pick one when several are saved.
+
 Start a borrow session in one command:
 
 ```sh
 # Interactive preview UI + hold (opens the local browser preview immediately
 # in a waiting state, prints lend_link on stderr, and switches to Live on Grant)
-device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ui
+device-slot --json borrow --ui
 
 # Headless task session (for SSH or cloud executors without a local browser)
-device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 15m --hold
+device-slot --json borrow --ttl 15m --hold
 
 # One-shot command (releases automatically when the command exits)
-device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 15m \
+device-slot --json borrow --ttl 15m \
   -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
 ```
 
@@ -266,7 +267,7 @@ You can run the broker in two ways:
 Inspect active rendezvous and data channels on a running broker:
 
 ```sh
-device-slot broker status --broker https://relay.example.com/slot
+device-slot broker status
 ```
 
 ## Commands

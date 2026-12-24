@@ -62,7 +62,7 @@ echo "Before you start, have ready:"
 echo "  1. a stock macOS session with Gatekeeper enabled (spctl --status),"
 echo "  2. one physical Android phone and a USB cable (ideally able to toggle USB debugging for the unauthorized check),"
 echo "  3. your team's relay broker URL, and"
-echo '  4. a remote Caller (or second terminal) that can run `device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" ...` and send links in your real 1:1 chat.'
+echo '  4. a remote Caller (or second terminal) that can run `device-slot --json borrow ...` and send links in your real 1:1 chat.'
 read -r -p "Ready? [y/N] " go
 [ "$go" = y ] || exit 1
 
@@ -84,9 +84,8 @@ read -r -p "Team relay broker URL (e.g. https://relay.example.com/slot): " BROKE
 } >> "$REC"
 
 say "1. One-line install and lend setup (Gatekeeper on)"
-echo "If testing a fresh Homebrew install, set DEVICE_SLOT_BROKER to your team's broker URL and run:"
-echo '  export DEVICE_SLOT_BROKER="https://relay.example.com/slot" # replace with your team broker URL'
-echo '  brew install loaful/tap/device-slot && device-slot lend setup --broker "$DEVICE_SLOT_BROKER"'
+echo "If testing a fresh Homebrew install, run:"
+echo "  brew install loaful/tap/device-slot && device-slot lend setup --broker $BROKER"
 ask "One-line install" "Did the one-line install + lend setup succeed on a stock Mac with Gatekeeper enabled (no unexpected Gatekeeper block)?"
 run_cmd "lend setup --dry-run" "$DS" --json lend setup --broker "$BROKER" --dry-run
 run_cmd "lend setup" "$DS" --json lend setup --broker "$BROKER"
@@ -94,9 +93,9 @@ run_cmd "lend setup --dry-run (post-setup idempotency)" "$DS" --json lend setup 
 ask "lend setup & applet" "Did lend setup install/verify ~/Applications/device-slot Approver.app, report GUI adb health, and record keep_awake=true?"
 
 say "2. Chat click on the web link (web_url) and direct link (direct_url)"
-echo "On the Caller, set DEVICE_SLOT_BROKER to the team broker URL and start a borrow:"
-echo "  export DEVICE_SLOT_BROKER=\"$BROKER\""
-echo '  device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 5m -- sh -c '\''adb shell getprop ro.product.model && adb logcat -d -t 200'\'''
+echo "On the Caller, save the broker once and start a borrow:"
+echo "  device-slot lend setup --broker $BROKER"
+echo '  device-slot --json borrow --ttl 5m -- sh -c '\''adb shell getprop ro.product.model && adb logcat -d -t 200'\'''
 echo "Send its web_url and caller_fingerprint in your real 1:1 chat, then click the web link."
 ask "Chat click (web link)" "Did clicking web_url in chat open the /open#v=2 bridge page, launch device-slot Approver.app, and open the local 127.0.0.1 lend page (without leaving #boot= in the URL bar)?"
 echo "Click Cancel on the lend page (the invitation remains unconsumed)."
@@ -128,8 +127,8 @@ echo "  - Turn on VoiceOver (Cmd+F5) and verify heading, [UNVERIFIED REMOTE CALL
 ask "Keyboard & VoiceOver focus" "Did keyboard focus order, Cancel default, and VoiceOver reading work cleanly on the loopback lend page? (Note any issue that would motivate the native picker fallback.)"
 
 say "6. Grant, countdown, tab close, and Finder reopen"
-echo "In Caller terminal 1 (with DEVICE_SLOT_BROKER=\"$BROKER\" exported), start a long-lived task-mode holder (leave it running in that terminal):"
-echo '  device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 5m --hold'
+echo "In Caller terminal 1, start a long-lived task-mode holder (leave it running in that terminal):"
+echo '  device-slot --json borrow --ttl 5m --hold'
 echo "Click its link, verify fingerprint, leave Keep Mac awake checked, and click Grant."
 echo "After Grant, Caller terminal 1 prints one JSON envelope on stdout with data.adb_server_socket,"
 echo "data.android_serial, and data.device_slot_lease, and keeps running to serve the scoped socket."
@@ -156,8 +155,8 @@ run_cmd "lend status after caller release" "$DS" --json lend status
 ask "Caller release" "Did the lend page transition live to 'Caller released', did Caller terminal 1 log borrow_ended(caller_released) and exit 0, did caffeinate exit immediately (never re-armed), and did Finder reopen report nothing currently lent?"
 
 say "9. Stop from the lend page"
-echo "In Caller terminal 1 (with DEVICE_SLOT_BROKER=\"$BROKER\" exported), start a second holder:"
-echo '  device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 5m --hold'
+echo "In Caller terminal 1, start a second holder:"
+echo '  device-slot --json borrow --ttl 5m --hold'
 echo "Click its link, uncheck Keep Mac awake (or test after 'lend setup --keep-awake off'), and click Grant."
 echo "In Caller terminal 2 (same DEVICE_SLOT_STATE_DIR/HOME), replace the previous session's env vars with holder 2's printed JSON fields and verify one scoped read succeeds BEFORE clicking Stop:"
 echo '  export ADB_SERVER_SOCKET="<holder2 data.adb_server_socket>" ANDROID_SERIAL="<holder2 data.android_serial>" DEVICE_SLOT_LEASE="<holder2 data.device_slot_lease>"'
