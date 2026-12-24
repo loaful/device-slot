@@ -46,6 +46,7 @@ func newOfferSandbox(t *testing.T) *offerSandbox {
 		simJSON:       fmt.Sprintf(`{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-0","platform":"iOS","name":"iOS 27.0"}],"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[{"udid":%q,"name":"iPhone 17 Pro","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"}]}}`, offerSimUDID),
 		devicectlJSON: fmt.Sprintf(`{"info":{"outcome":"success","jsonVersion":4},"result":{"devices":[{"identifier":%q,"connectionProperties":{"pairingState":"paired","tunnelState":"connected","transportType":"wired"},"deviceProperties":{"name":"Lab iPhone","developerModeStatus":"enabled"},"hardwareProperties":{"deviceType":"iPhone","marketingName":"Example iPhone","platform":"iOS","reality":"physical","udid":%q}}]}}`, offerPhysID, offerPhysUDID),
 	})
+	firstRuns(adbPath, filepath.Join(sb.xcrunDir, "xcrun"))
 	simSet := filepath.Join(sb.tmp, "sims")
 	if err := os.MkdirAll(simSet, 0o755); err != nil {
 		t.Fatal(err)
