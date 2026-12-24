@@ -367,16 +367,17 @@ func cadence(onRelay bool) time.Duration {
 // pace fits the credit window to the route when that has changed.
 func (l *hostLane) pace(r *laneRun) {
 	on := l.lane.OnRelay()
+	// Under the lock: a subscription that takes over this one's window gets it
+	// with the note of its route, both from before the change or both from after.
 	r.mu.Lock()
-	sub, was := r.live, r.onRelay
-	r.onRelay = on
-	r.mu.Unlock()
-	if sub == nil || was == on {
+	defer r.mu.Unlock()
+	if r.live == nil || r.onRelay == on {
 		return
 	}
-	sub.SetCadence(cadence(on))
+	r.onRelay = on
+	r.live.SetCadence(cadence(on))
 	if rtt := l.lane.Link.RTT(); rtt > 0 {
-		sub.UpdateRTT(rtt)
+		r.live.UpdateRTT(rtt)
 	}
 }
 

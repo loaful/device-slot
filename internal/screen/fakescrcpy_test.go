@@ -62,6 +62,7 @@ type fakeScrcpyInstance struct {
 	videoConn    net.Conn
 	controlConn  net.Conn
 	wrapperConn  net.Conn
+	lastWords    string // under the upstream's mu
 	secondReady  chan struct{}
 	secondOnce   sync.Once
 	ctrlMsgs     [][]byte
@@ -570,7 +571,9 @@ func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 		p.alive = false
 		f.killedPIDs = append(f.killedPIDs, pid)
 	}
+	lastWords := inst.lastWords
 	f.mu.Unlock()
+	_, _ = io.WriteString(conn, lastWords)
 	inst.stop()
 }
 

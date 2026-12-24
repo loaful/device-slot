@@ -33,11 +33,10 @@ func TestCaptureDeathRestartsOnTheSameLocalConnection(t *testing.T) {
 			up.SetContinuous(20*time.Millisecond, 512)
 			pair, lc := startStreaming(t, routes, up)
 
-			// The output and the video come over connections of their own, and
-			// the end of the one may arrive before the last of the other.
+			// The output and the video come over connections of their own: this
+			// line comes when the Host has seen the video end and cleans up.
+			up.LastWordsForTest(t, crashLine)
 			up.CrashScrcpyForTest(t)
-			time.Sleep(20 * time.Millisecond)
-			up.LogScrcpyForTest(t, crashLine)
 			recs, _ := waitLiveOn(lc, "2")
 
 			if n := countType(recs, screen.RecordEnd); n != 0 {

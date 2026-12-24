@@ -252,12 +252,14 @@ func (*cadenceSub) next(context.Context) (subscriberEvent, bool) { return subscr
 // resubscribed hands out next, which inherits the window of the one before.
 type resubscribed struct {
 	hostCapture
-	next *cadenceSub
+	next      *cadenceSub
+	meanwhile func()
 }
 
 func (c resubscribed) unsubscribe(hostSub) {}
 func (c resubscribed) subscribe(_, _ bool, prev hostSub) (hostSub, error) {
 	c.next.SetCadence(time.Duration(prev.(*cadenceSub).now.Load()))
+	c.meanwhile()
 	return c.next, nil
 }
 
@@ -270,7 +272,9 @@ func TestAWindowTakenOverFollowsTheRoute(t *testing.T) {
 	old, next, done := &cadenceSub{}, &cadenceSub{}, make(chan struct{})
 	close(done)
 	old.SetCadence(CreditCadenceDirect)
-	r := &laneRun{l: l, c: resubscribed{next: next}, live: old, liveDone: done}
+	r := &laneRun{l: l, live: old, liveDone: done}
+	// The route is also looked at while no subscription runs.
+	r.c = resubscribed{next: next, meanwhile: func() { l.pace(r) }}
 	r.follow(true, false)
 	l.pace(r)
 	if got := time.Duration(next.now.Load()); got != CreditCadenceRelay {
