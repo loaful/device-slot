@@ -472,6 +472,7 @@ func (s *MJPEGSession) retireSubscriber(sub *MJPEGSubscriber) {
 	s.mu.Unlock()
 	sub.mu.Lock()
 	sub.closed = true
+	sub.pendingFrame = nil // its successor begins with the newest one
 	sub.lastSentData = nil
 	sub.mu.Unlock()
 	sub.signal()

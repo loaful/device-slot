@@ -98,7 +98,9 @@ func TestMovingPictureIsSentSmallWhereBytesAreShort(t *testing.T) {
 
 // TestMJPEGWindowHoldsThePicturesAskedFor: at a round trip of 500 ms the window
 // has room for what WebDriverAgent takes until a credit is back, and on the
-// relay for no more than it is asked for there.
+// relay for no more than it is asked for there. A picture that was given up
+// takes no room. A second stream request keeps the window: its size, and what
+// is in flight.
 func TestMJPEGWindowHoldsThePicturesAskedFor(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -112,24 +114,59 @@ func TestMJPEGWindowHoldsThePicturesAskedFor(t *testing.T) {
 			lc.link.SetRTT(500 * time.Millisecond)
 			lc.hello("1")
 			lc.stream()
-			got := 0
-			for ; got < 2*tc.want; got++ {
-				sess.IngestFrame(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, byte(got+1))})
+			seed := byte(0)
+			// next offers a new picture and returns the group that comes, nil
+			// when none does.
+			next := func() tunnel.Group {
+				seed++
+				sess.IngestFrame(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, seed)})
 				ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
-				g, err := lc.link.AcceptGroup(ctx)
-				cancel()
-				if err != nil {
-					break // nothing is credited, and the window is full
-				}
-				for range 2 { // the hello and the picture
-					if _, err := screen.ReadRawRecord(g); err != nil {
-						t.Fatal(err)
-					}
+				defer cancel()
+				g, _ := lc.link.AcceptGroup(ctx)
+				return g
+			}
+			for i := range tc.want + 1 {
+				g := next()
+				if g == nil {
+					t.Fatalf("no picture after %d were given up", i)
 				}
 				g.Cancel()
 			}
-			if got != tc.want {
+			var seq uint64 // of the last picture
+			fill := func() (n int) {
+				for ; n < 2*tc.want; n++ {
+					g := next()
+					if g == nil {
+						break // nothing is credited, and the window is full
+					}
+					var rec screen.RawRecord
+					for range 2 { // the hello and the picture
+						var err error
+						if rec, err = screen.ReadRawRecord(g); err != nil {
+							t.Fatal(err)
+						}
+					}
+					g.Cancel()
+					f, err := screen.DecodeVideoRecord(rec.Body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					seq = f.Seq
+				}
+				return n
+			}
+			if got := fill(); got != tc.want {
 				t.Errorf("%d pictures were sent before a credit, want %d", got, tc.want)
+			}
+			lc.send(screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"})
+			lc.send(screen.RecordControl, screen.ControlMessage{Op: "echo", Nonce: 7})
+			lc.waitFor(5*time.Second, "the second stream request served", func(r []screen.RawRecord) bool { return lastAck(r).EchoNonce == 7 })
+			if got := fill(); got != 0 {
+				t.Errorf("a second stream request let %d more pictures out, want 0", got)
+			}
+			lc.send(screen.RecordControl, screen.ControlMessage{Op: "credit", Seq: seq, StreamGen: "1"})
+			if got := fill(); got != tc.want {
+				t.Errorf("%d pictures were sent after a second stream request, want %d", got, tc.want)
 			}
 			_ = lc.end()
 		})

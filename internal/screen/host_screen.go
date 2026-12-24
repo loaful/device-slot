@@ -496,6 +496,10 @@ func (c *mjpegCapture) subscribe(shotOnly, fresh bool, prev hostSub) (hostSub, e
 	if err != nil {
 		return nil, err
 	}
+	if p, ok := prev.(mjpegSub); ok {
+		// A new request keeps what is still in flight charged.
+		sub.credits.inherit(p.credits)
+	}
 	hello := c.Info() // of the frame that may be queued already
 	sub.mu.Lock()
 	if sub.pendingHello == nil {
@@ -557,7 +561,9 @@ func (s mjpegSub) next(ctx context.Context) (subscriberEvent, bool) {
 }
 
 func (s mjpegSub) keyWaits() bool { return false }
-func (s mjpegSub) lost()          {}
+
+// lost: each picture is a group of its own, so only that one is gone.
+func (s mjpegSub) lost() { s.credits.Unsend() }
 
 func applyPathPresetWithRetry(ctx context.Context, sess *MJPEGSession, path tunnel.PathKind) error {
 	err := sess.ApplyPathPreset(ctx, path)
