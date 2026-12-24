@@ -306,10 +306,39 @@ func (h *HostScreen) RunningForTest() bool {
 	return len(h.running) > 0
 }
 
+// ServerLogForTest is what the running captures have read of their servers'
+// output.
+func (h *HostScreen) ServerLogForTest() (lines []string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, c := range h.running {
+		if a, ok := c.(androidCapture); ok {
+			a.mu.Lock()
+			lines = append(lines, a.serverLog...)
+			a.mu.Unlock()
+		}
+	}
+	return lines
+}
+
+// LogScrcpyForTest makes the running scrcpy-server log line.
+func (f *FakeUpstreamForTest) LogScrcpyForTest(t *testing.T, line string) {
+	t.Helper()
+	f.inner.mu.Lock()
+	inst := f.inner.lastInst
+	f.inner.mu.Unlock()
+	if inst == nil {
+		t.Fatal("no scrcpy-server to log")
+	}
+	if _, err := io.WriteString(inst.wrapperConn, line+"\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // CrashScrcpyForTest ends the running scrcpy-server the way a device-side
-// encoder failure does: it logs line, its process dies, and both its sockets
-// close while the device stays online.
-func (f *FakeUpstreamForTest) CrashScrcpyForTest(t *testing.T, line string) {
+// encoder failure does: its process dies, and both its sockets close while the
+// device stays online.
+func (f *FakeUpstreamForTest) CrashScrcpyForTest(t *testing.T) {
 	t.Helper()
 	f.inner.mu.Lock()
 	inst := f.inner.lastInst
@@ -320,12 +349,7 @@ func (f *FakeUpstreamForTest) CrashScrcpyForTest(t *testing.T, line string) {
 	if p := f.inner.procs[inst.pid]; p != nil {
 		p.alive = false
 	}
-	wc := inst.wrapperConn
 	f.inner.mu.Unlock()
-	if line != "" {
-		_, _ = io.WriteString(wc, line+"\n")
-		time.Sleep(50 * time.Millisecond) // the log line precedes the socket EOF
-	}
 	inst.stop()
 }
 
