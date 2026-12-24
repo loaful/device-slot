@@ -590,13 +590,15 @@ func PrepareControlPointerBind(dir, ptrPath, wantLeaseID, wantRID, tempPrefix st
 
 // WriteControlPointerAtomic atomically writes a 0600 JSON control pointer file
 // inside dir. If a concurrent Close() removed an empty dir between prepare and
-// publish, dir is safely recreated and re-validated before writing.
+// publish, dir is safely recreated and re-validated before writing. It does not
+// wait for the disk: the socket it names is gone after a power loss, and the
+// pointer is written while somebody waits for the lease.
 func WriteControlPointerAtomic(dir, filename string, ptr ControlPointer) error {
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := ensureControlPointerDir(dir); err != nil {
 			return err
 		}
-		err := writeJSONAtomic(dir, filename, ptr)
+		err := replaceJSON(dir, filename, ptr, func(*os.File) error { return nil })
 		if err == nil {
 			return nil
 		}
