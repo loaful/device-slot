@@ -73,7 +73,9 @@ type Event struct {
 	At   time.Duration
 	What string // "suspect", "moved", "settled", "dial", "dial_given_up", "opened", "serve", "room_left"
 	Slot string
-	Peer bool // suspect: learned from the peer, not from this side's own silence
+	// Peer: suspect was learned from the peer, not from this side's own silence.
+	// dial: the direct or TURN route in use still answers this side.
+	Peer bool
 }
 
 // Status is what the lease shows of its routes.
@@ -694,7 +696,7 @@ func (s *Selector) decide(now time.Duration) {
 			s.move(now, k, false)
 			break
 		}
-		own := p.link == nil || p.moved != never || p.silence(now) > p.limit()
+		own := p.gone(now)
 		quiet := own || p.peerAge > p.limit()
 		lost, _ := p.loss.share(now)
 		lossy := max(lost, p.peerLoss) >= lossLeave
@@ -717,7 +719,6 @@ func (s *Selector) decide(now time.Duration) {
 			if now-s.quietSince >= outageCounted {
 				s.reconnects++
 			}
-			s.observe(now, "back", p.slot, false)
 			s.reset(p.slot)
 		}
 		s.badQuiet = quiet
@@ -919,6 +920,7 @@ func (s *Selector) dialRoom(now time.Duration) {
 	// A side hangs up once the peer has left the room too; closing earlier
 	// would lose its last acknowledgements.
 	peerLeft := s.peerSeen && s.peer.serving != Relay
+	answered := s.choice != None && s.choice != Relay && !s.probes[s.choice].gone(now)
 	for c := Class(0); c < Classes; c++ {
 		ln, p := &s.lanes[c], &s.probes[laneSlot(c)]
 		if s.cfg.Mode == DirectOnly && c != Interactive {
@@ -936,7 +938,7 @@ func (s *Selector) dialRoom(now time.Duration) {
 		dead := p.link == nil || p.moved != never || p.suspect != never
 		switch {
 		case wanted && dead && ln.dialing == nil && now >= ln.retryAt:
-			s.observe(now, "dial", p.slot, false)
+			s.observe(now, "dial", p.slot, answered)
 			s.dials++
 			ln.dial = s.dials
 			d := s.cfg.Dial(c, ln.dial)

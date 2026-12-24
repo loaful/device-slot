@@ -124,14 +124,10 @@ func TestLabWrongCallerKey(t *testing.T) {
 	// machine it may look for the room before it learns why, but only while its
 	// own direct route is silent.
 	l.mu.Lock()
-	silent := false
+	direct := false
 	for _, e := range l.events[labHost] {
-		switch {
-		case e.What == "suspect" && e.Slot == "direct":
-			silent = !e.Peer
-		case e.What == "back" && e.Slot == "direct":
-			silent = false
-		case e.What == "dial" && !silent:
+		direct = direct || e.What == "serve" && e.Slot == "direct"
+		if e.What == "dial" && (e.Peer || !direct) {
 			t.Errorf("the Owner's side dialed the relay beside a direct route that answers: %+v", l.events[labHost])
 		}
 	}
