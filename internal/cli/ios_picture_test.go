@@ -439,7 +439,7 @@ func borrowPicture(t *testing.T, job pictureJob, p picturePath, msgs *messageCou
 			OpenLease: openLease, StateDir: dir(), ConfiguredBrokers: []string{brokerURL},
 			Transport: p.transport, Direct: l.direct(labHost), StartControl: startControlAdapter,
 			HostDriver: ioshost.Driver{
-				Ops: ios.Runner{},
+				Ops: ios.Runner{}, Getenv: os.Getenv,
 				StartWDA: func(context.Context, ioshost.WDAStartRequest) (ioshost.WDAHandle, error) {
 					return ioshost.WDAHandle{Source: src, SessionID: sid, Window: win}, nil
 				},
