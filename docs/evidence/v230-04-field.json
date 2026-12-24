@@ -1,8 +1,8 @@
 {
  "recorded_at": "2026-12-24T04:04:49Z",
  "commit": "870b74f",
- "changed_since": {
-  "commit": "93f4e51",
+ "changed_after_that_commit": {
+  "up_to": "93f4e51",
   "what": [
    "internal/adbbridge/bridge.go: how the lender joins the clean-up of ended captures. Only the first capture, one after a crash, and those of a phone with one encoder start behind that join; the changes measured here do not",
    "internal/route/route.go: a comment",

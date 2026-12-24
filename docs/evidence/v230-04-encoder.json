@@ -2,7 +2,7 @@
  "recorded_at": "2026-12-24",
  "device": "Pixel 9",
  "setup": "USB on the Host Mac, screen on and unlocked, Settings in motion; the phone's own adb server on that Mac, no network between. Milliseconds. Each restart goes from the direct tier (854x1920, 8 Mbit/s) to the relay's (456x1024, 1 Mbit/s) and ends with the first keyframe read on the Host",
- "medians": "A median is the mean of the two middle values. Of what is called upper_middle, and of low_after_high_ended, only the upper of the two was kept when the samples of the single runs were deleted, so it cannot be corrected; min and max are of all runs",
+ "medians": "A median is the mean of the two middle values. Of what is called upper_middle only the upper of the two was kept when the samples of the single runs were deleted, so it cannot be corrected; min and max are of all runs",
  "restart_v220": {
   "what": "as v2.2.0 does it: the old capture is confirmed gone, the jar is pushed and read back, the server starts",
   "runs": 20,
@@ -119,7 +119,7 @@
    "high_alone": 41.35,
    "high_beside_low": 43.6,
    "low_beside_high": 20.2,
-   "low_after_high_ended": 22.7
+   "low_after_high_ended_upper_middle": 22.7
   },
   "fps_each": {
    "high_alone": [
