@@ -1,0 +1,356 @@
+{
+  "recorded_at": "2026-12-24T04:30:50Z",
+  "commit": "f86154313ced30a66b69b3cddc1c177187aae17f",
+  "rows": [
+    {
+      "id": "1",
+      "side": "caller",
+      "case": "direct, new address",
+      "runs": 5,
+      "picture_ms_max": 87,
+      "input_ms_max": 109,
+      "picture_ms": [
+        70,
+        70,
+        79,
+        72,
+        87
+      ],
+      "input_ms": [
+        94,
+        98,
+        108,
+        98,
+        109
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "1",
+      "side": "host",
+      "case": "direct, new address",
+      "runs": 5,
+      "picture_ms_max": 84,
+      "input_ms_max": 115,
+      "picture_ms": [
+        79,
+        78,
+        74,
+        84,
+        82
+      ],
+      "input_ms": [
+        104,
+        105,
+        105,
+        114,
+        115
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "2",
+      "side": "caller",
+      "case": "direct, no address for 4 s",
+      "runs": 5,
+      "picture_ms_max": 4115,
+      "input_ms_max": 4119,
+      "picture_ms": [
+        4096,
+        4112,
+        4111,
+        4112,
+        4115
+      ],
+      "input_ms": [
+        4109,
+        4115,
+        4114,
+        4119,
+        4114
+      ],
+      "commands": 180,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "2",
+      "side": "host",
+      "case": "direct, no address for 4 s",
+      "runs": 5,
+      "picture_ms_max": 4108,
+      "input_ms_max": 4122,
+      "picture_ms": [
+        4073,
+        4108,
+        4098,
+        4093,
+        4098
+      ],
+      "input_ms": [
+        4078,
+        4122,
+        4103,
+        4105,
+        4118
+      ],
+      "commands": 180,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "11",
+      "side": "caller",
+      "case": "upgrade from the relay to direct",
+      "runs": 5,
+      "picture_ms_max": 95,
+      "input_ms_max": 114,
+      "picture_ms": [
+        40,
+        39,
+        52,
+        95,
+        91
+      ],
+      "input_ms": [
+        55,
+        62,
+        60,
+        114,
+        105
+      ],
+      "commands": 500,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "11",
+      "side": "host",
+      "case": "upgrade from the relay to direct",
+      "runs": 5,
+      "picture_ms_max": 94,
+      "input_ms_max": 106,
+      "picture_ms": [
+        48,
+        45,
+        39,
+        85,
+        94
+      ],
+      "input_ms": [
+        54,
+        56,
+        67,
+        106,
+        106
+      ],
+      "commands": 500,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    }
+  ],
+  "upgrade": {
+    "early_ms_max": 1206,
+    "late_ms_max": 12886,
+    "runs": [
+      {
+        "before": "never direct",
+        "opened_after_ms": 2000,
+        "took_ms": 1075
+      },
+      {
+        "before": "never direct",
+        "opened_after_ms": 6000,
+        "took_ms": 1155
+      },
+      {
+        "before": "never direct",
+        "opened_after_ms": 10000,
+        "took_ms": 1105
+      },
+      {
+        "before": "never direct",
+        "opened_after_ms": 14000,
+        "took_ms": 1175
+      },
+      {
+        "before": "never direct",
+        "opened_after_ms": 19000,
+        "took_ms": 11606
+      },
+      {
+        "before": "never direct",
+        "opened_after_ms": 27000,
+        "took_ms": 3611
+      },
+      {
+        "before": "never direct",
+        "opened_after_ms": 34000,
+        "took_ms": 11615
+      },
+      {
+        "before": "never direct",
+        "opened_after_ms": 41000,
+        "took_ms": 4613
+      },
+      {
+        "before": "lost",
+        "opened_after_ms": 2000,
+        "took_ms": 1079
+      },
+      {
+        "before": "lost",
+        "opened_after_ms": 6000,
+        "took_ms": 1080
+      },
+      {
+        "before": "lost",
+        "opened_after_ms": 10000,
+        "took_ms": 1074
+      },
+      {
+        "before": "lost",
+        "opened_after_ms": 14000,
+        "took_ms": 1077
+      },
+      {
+        "before": "lost",
+        "opened_after_ms": 19000,
+        "took_ms": 12886
+      },
+      {
+        "before": "lost",
+        "opened_after_ms": 27000,
+        "took_ms": 4890
+      },
+      {
+        "before": "lost",
+        "opened_after_ms": 34000,
+        "took_ms": 12878
+      },
+      {
+        "before": "lost",
+        "opened_after_ms": 41000,
+        "took_ms": 5884
+      },
+      {
+        "before": "both moved",
+        "opened_after_ms": 5000,
+        "took_ms": 1206
+      },
+      {
+        "before": "both moved",
+        "opened_after_ms": 9000,
+        "took_ms": 1118
+      },
+      {
+        "before": "both moved",
+        "opened_after_ms": 13000,
+        "took_ms": 1043
+      },
+      {
+        "before": "both moved",
+        "opened_after_ms": 17001,
+        "took_ms": 1136
+      },
+      {
+        "before": "both moved",
+        "opened_after_ms": 22000,
+        "took_ms": 9662
+      },
+      {
+        "before": "both moved",
+        "opened_after_ms": 30000,
+        "took_ms": 1612
+      },
+      {
+        "before": "both moved",
+        "opened_after_ms": 37000,
+        "took_ms": 9673
+      },
+      {
+        "before": "both moved",
+        "opened_after_ms": 44000,
+        "took_ms": 2825
+      }
+    ]
+  },
+  "idle_move": {
+    "runs": 10,
+    "relay_sockets_dialed": 30,
+    "relay_sockets_opened": 0,
+    "command_ms_max": 10
+  },
+  "attacks": [
+    {
+      "name": "forged ping",
+      "runs": 2,
+      "frames": 8,
+      "bytes_in": 504,
+      "bytes_out": 0,
+      "route_changes": 0
+    },
+    {
+      "name": "replayed ping",
+      "runs": 2,
+      "frames": 8,
+      "bytes_in": 504,
+      "bytes_out": 0,
+      "route_changes": 0
+    },
+    {
+      "name": "ping of a move, held back",
+      "runs": 2,
+      "frames": 32,
+      "bytes_in": 2016,
+      "bytes_out": 126,
+      "route_changes": 0
+    },
+    {
+      "name": "ping of a move, from a filtered address",
+      "runs": 2,
+      "frames": 32,
+      "bytes_in": 2016,
+      "bytes_out": 0,
+      "route_changes": 0
+    },
+    {
+      "name": "ping of a move, from a filtered port",
+      "runs": 2,
+      "frames": 32,
+      "bytes_in": 2016,
+      "bytes_out": 0,
+      "route_changes": 0
+    },
+    {
+      "name": "ping of another lease",
+      "runs": 2,
+      "frames": 32,
+      "bytes_in": 2016,
+      "bytes_out": 0,
+      "route_changes": 0
+    }
+  ]
+}

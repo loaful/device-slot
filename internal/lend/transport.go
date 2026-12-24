@@ -597,19 +597,31 @@ type RoundRequest struct {
 // RoundFunc runs one ICE round until ctx ends.
 type RoundFunc func(ctx context.Context, r RoundRequest) (UDPRoute, *tunnel.PathAttribution, error)
 
-// UDPRoute is one UDP route between the two sides of a lease, pinned to its
-// sockets. It carries opaque frames.
+// UDPRoute is one UDP route between the two sides of a lease, on sockets of its
+// own. It carries opaque frames.
 type UDPRoute interface {
-	route.Link
+	route.UDPLink
+	// Path is the kind of route this is now: another way may be another kind.
 	Path() tunnel.PathKind
-	Read([]byte) (int, error)
+	// Read returns the next frame and the way it came on, nil for the settled
+	// one.
+	Read([]byte) (int, route.Way, error)
+	// Rebind moves the sockets to the addresses this side has now, and says
+	// whether the peer may be found again over them.
+	Rebind() bool
+	// Adopt lets the route also be found where the later round that left u, a
+	// route without a settled way, looked for it. u is the route's then; it
+	// stays the caller's when Adopt says no.
+	Adopt(u UDPRoute) bool
 }
 
 // DirectProvider finds UDP routes after Accept. Implemented exclusively by
 // internal/p2p and injected from internal/cli.
 type DirectProvider interface {
 	// Round runs one ICE round, controlling on the Caller. The attribution is
-	// never nil once sockets were involved.
+	// never nil once sockets were involved. A round that found no path yet may
+	// return, beside its error, a route without a settled way: the sides know
+	// each other's addresses, and may ask there again.
 	Round(ctx context.Context, p RoundParams) (UDPRoute, *tunnel.PathAttribution, error)
 	// LocalInterfaces digests the local addresses a round would gather from,
 	// "" while there is none. It opens no socket.
