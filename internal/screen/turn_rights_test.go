@@ -1,6 +1,11 @@
 package screen
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"github.com/loaful/device-slot/internal/tunnel"
+)
 
 func TestDefaultsForPathTurnUDPUsesRelayCap(t *testing.T) {
 	relayDef := DefaultsForPath(PathRelay)
@@ -18,7 +23,7 @@ func TestDefaultsForPathTurnUDPUsesRelayCap(t *testing.T) {
 		t.Fatalf("unknown path must fail safe to relay cap %+v, got %+v", relayDef, unknownDef)
 	}
 
-	got, err := ResolveEncoderOptions(PathTurnUDP, EncoderOptions{
+	got, err := ResolveEncoderOptions(PathTurnUDP, tunnel.ScreenOpenRequest{
 		MaxSize:      1920,
 		MaxFPS:       60,
 		VideoBitRate: 8_000_000,
@@ -79,4 +84,63 @@ func indexString(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func TestRelaySettingsAskedByTheCaller(t *testing.T) {
+	low := EncoderOptions{MaxSize: 1024, MaxFPS: 20, VideoBitRate: 1_000_000}
+	high := EncoderOptions{MaxSize: 1024, MaxFPS: 60, VideoBitRate: 2_000_000}
+	direct := EncoderOptions{MaxSize: 1920, MaxFPS: 60, VideoBitRate: 8_000_000}
+	ask := func(fps, rate int) tunnel.ScreenOpenRequest {
+		return tunnel.ScreenOpenRequest{RelayMaxFPS: fps, RelayVideoBitRate: rate}
+	}
+	for _, tc := range []struct {
+		name               string
+		ask                tunnel.ScreenOpenRequest
+		relay, slow, plain EncoderOptions // plain: on a direct path
+	}{
+		// The same twice: a relay that falls behind has nothing to step down to.
+		{"nothing", ask(0, 0), low, low, direct},
+		{"the ceilings", ask(60, 2_000_000), high, low, direct},
+		{"more than the ceilings", ask(61, 8_000_000), high, low, direct},
+		{"frames alone", ask(60, 0), EncoderOptions{1024, 60, 1_000_000}, low, direct},
+		{"bits alone", ask(0, 2_000_000), EncoderOptions{1024, 20, 2_000_000}, low, direct},
+		{"less than the default", ask(5, 100_000), EncoderOptions{1024, 5, 100_000}, EncoderOptions{1024, 5, 100_000}, direct},
+		{"a lower picture everywhere", tunnel.ScreenOpenRequest{MaxSize: 720, MaxFPS: 30, VideoBitRate: 1_500_000, RelayMaxFPS: 60, RelayVideoBitRate: 2_000_000},
+			EncoderOptions{720, 30, 1_500_000}, EncoderOptions{720, 20, 1_000_000}, EncoderOptions{720, 30, 1_500_000}},
+	} {
+		for path, want := range map[PathClass]EncoderOptions{
+			PathRelay: tc.relay, PathTurnUDP: tc.relay, PathSlow: tc.slow, "unknown_future_tier": tc.slow, PathDirect: tc.plain,
+		} {
+			if got, err := ResolveEncoderOptions(path, tc.ask); err != nil || got != want {
+				t.Errorf("%s on %s = %+v, %v, want %+v", tc.name, path, got, err, want)
+			}
+		}
+	}
+	for _, bad := range []tunnel.ScreenOpenRequest{ask(-1, 0), ask(0, -1)} {
+		if _, err := ResolveEncoderOptions(PathRelay, bad); err == nil {
+			t.Errorf("%+v is accepted", bad)
+		}
+	}
+}
+
+// The relay carries more moves only for a picture that shows them.
+func TestRelayPacerFollowsThePicture(t *testing.T) {
+	for _, tc := range []struct {
+		ask tunnel.ScreenOpenRequest
+		gap time.Duration
+	}{
+		{tunnel.ScreenOpenRequest{}, 50 * time.Millisecond},
+		{tunnel.ScreenOpenRequest{RelayVideoBitRate: 2_000_000}, 50 * time.Millisecond},
+		{tunnel.ScreenOpenRequest{RelayMaxFPS: 20}, 50 * time.Millisecond},
+		{tunnel.ScreenOpenRequest{RelayMaxFPS: 60}, 25 * time.Millisecond},
+		{tunnel.ScreenOpenRequest{RelayMaxFPS: 60, MaxFPS: 15}, 50 * time.Millisecond},
+		{tunnel.ScreenOpenRequest{RelayMaxFPS: -1}, 50 * time.Millisecond},
+	} {
+		var pc proxyPacer
+		now := time.Now()
+		pc.follow(tc.ask)
+		if first, wait := pc.claim(now, false), pc.claim(now, false); first != 0 || wait != tc.gap {
+			t.Errorf("%+v: the second move waits %v, want %v", tc.ask, wait, tc.gap)
+		}
+	}
 }

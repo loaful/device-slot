@@ -20,6 +20,7 @@ import (
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/store"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 func TestEmbeddedJarPinnedSHA256AndNotice(t *testing.T) {
@@ -64,7 +65,7 @@ func TestCallerADBPolicyStillRefusesScrcpySockets(t *testing.T) {
 
 func TestEncoderOptionsClampingAndFixedArgs(t *testing.T) {
 	// Caller trying to raise above direct defaults gets clamped to direct defaults.
-	enc, err := ResolveEncoderOptions(PathDirect, EncoderOptions{MaxSize: 4096, MaxFPS: 120, VideoBitRate: 50_000_000})
+	enc, err := ResolveEncoderOptions(PathDirect, tunnel.ScreenOpenRequest{MaxSize: 4096, MaxFPS: 120, VideoBitRate: 50_000_000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +73,7 @@ func TestEncoderOptionsClampingAndFixedArgs(t *testing.T) {
 		t.Fatalf("direct clamp failed: got %+v", enc)
 	}
 	// Caller trying to raise above relay defaults gets clamped to relay defaults.
-	enc, err = ResolveEncoderOptions(PathRelay, EncoderOptions{MaxSize: 1920, MaxFPS: 60, VideoBitRate: 8_000_000})
+	enc, err = ResolveEncoderOptions(PathRelay, tunnel.ScreenOpenRequest{MaxSize: 1920, MaxFPS: 60, VideoBitRate: 8_000_000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,14 +81,14 @@ func TestEncoderOptionsClampingAndFixedArgs(t *testing.T) {
 		t.Fatalf("relay clamp failed: got %+v", enc)
 	}
 	// Caller lowering below defaults is honored.
-	enc, err = ResolveEncoderOptions(PathRelay, EncoderOptions{MaxSize: 720, MaxFPS: 15, VideoBitRate: 500_000})
+	enc, err = ResolveEncoderOptions(PathRelay, tunnel.ScreenOpenRequest{MaxSize: 720, MaxFPS: 15, VideoBitRate: 500_000})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if enc.MaxSize != 720 || enc.MaxFPS != 15 || enc.VideoBitRate != 500_000 {
 		t.Fatalf("relay lower failed: got %+v", enc)
 	}
-	if _, err := ResolveEncoderOptions(PathDirect, EncoderOptions{MaxSize: -1}); err == nil {
+	if _, err := ResolveEncoderOptions(PathDirect, tunnel.ScreenOpenRequest{MaxSize: -1}); err == nil {
 		t.Fatalf("expected negative option error")
 	}
 

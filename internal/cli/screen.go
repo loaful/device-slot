@@ -367,11 +367,12 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 	if !screen.ValidRights(rights) {
 		return nil, screenServeInfo{}, nil, registry.UsageFor(env.Program, verbPath, "--rights must be view, interact, or debug; got %q", rights)
 	}
-	enc, err := screen.ResolveEncoderOptions(screen.PathDirect, screen.EncoderOptions{
+	ask := tunnel.ScreenOpenRequest{
 		MaxSize:      in.Int("max-size"),
 		MaxFPS:       in.Int("max-fps"),
 		VideoBitRate: in.Int("bit-rate"),
-	})
+	}
+	enc, err := screen.ResolveEncoderOptions(screen.PathDirect, ask)
 	if err != nil {
 		return nil, screenServeInfo{}, nil, err
 	}
@@ -483,7 +484,7 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 		StateDir: rt.StateDir,
 		Rights:   rights,
 		Path:     screen.PathDirect,
-		Encoder:  enc,
+		Encoder:  ask,
 		Now:      env.Now,
 	})
 	if err != nil {

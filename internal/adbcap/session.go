@@ -39,6 +39,9 @@ type rpcRequest struct {
 	MaxSize      int    `json:"max_size,omitempty"`
 	MaxFPS       int    `json:"max_fps,omitempty"`
 	VideoBitRate int    `json:"video_bit_rate,omitempty"`
+
+	RelayMaxFPS       int `json:"relay_max_fps,omitempty"`
+	RelayVideoBitRate int `json:"relay_video_bit_rate,omitempty"`
 }
 
 type rpcResponse struct {
@@ -53,6 +56,10 @@ type rpcResponse struct {
 	Targets      []adbbridge.DevToolsTarget `json:"targets,omitempty"`
 	Allowed      bool                       `json:"allowed,omitempty"`
 	ScreenRights string                     `json:"screen_rights,omitempty"`
+
+	// What open_screen asked for the relay, from a Host that knows it.
+	RelayMaxFPS       int `json:"relay_max_fps,omitempty"`
+	RelayVideoBitRate int `json:"relay_video_bit_rate,omitempty"`
 }
 
 // HostSessionOptions configures ServeHostSession.
@@ -528,7 +535,7 @@ func handleHostOpenScreen(h *HostSession, ctx context.Context, st tunnel.Stream,
 		replyRPCErr(st, err)
 		return
 	}
-	if req.MaxSize < 0 || req.MaxFPS < 0 || req.VideoBitRate < 0 {
+	if min(req.MaxSize, req.MaxFPS, req.VideoBitRate, req.RelayMaxFPS, req.RelayVideoBitRate) < 0 {
 		replyRPCErr(st, envelope.New(envelope.CodeInvalidInput, "screen encoder options must be non-negative"))
 		return
 	}
@@ -536,12 +543,15 @@ func handleHostOpenScreen(h *HostSession, ctx context.Context, st tunnel.Stream,
 		replyRPCErr(st, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", h.bridge.LeaseInfo().Serial))
 		return
 	}
-	if err := writeRPC(st, rpcResponse{OK: true, ScreenRights: h.screenRights}); err != nil {
+	if err := writeRPC(st, rpcResponse{OK: true, ScreenRights: h.screenRights, RelayMaxFPS: req.RelayMaxFPS, RelayVideoBitRate: req.RelayVideoBitRate}); err != nil {
 		return
 	}
 	_ = h.screen.Serve(ctx, &tunnel.ScreenLane{
 		Control: st, Link: h.transport, Rights: h.screenRights,
-		Asked: tunnel.ScreenOpenRequest{MaxSize: req.MaxSize, MaxFPS: req.MaxFPS, VideoBitRate: req.VideoBitRate},
+		Asked: tunnel.ScreenOpenRequest{
+			MaxSize: req.MaxSize, MaxFPS: req.MaxFPS, VideoBitRate: req.VideoBitRate,
+			RelayMaxFPS: req.RelayMaxFPS, RelayVideoBitRate: req.RelayVideoBitRate,
+		},
 	}, h.screenHandler)
 }
 
@@ -958,10 +968,12 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 	}
 	st, resp, err := startRemoteRPC(r, ctx, "", rpcRequest{
 		Op: "open_screen", MaxSize: req.MaxSize, MaxFPS: req.MaxFPS, VideoBitRate: req.VideoBitRate,
+		RelayMaxFPS: req.RelayMaxFPS, RelayVideoBitRate: req.RelayVideoBitRate,
 	})
 	if err != nil {
 		return nil, err
 	}
+	req.RelayMaxFPS, req.RelayVideoBitRate = resp.RelayMaxFPS, resp.RelayVideoBitRate
 	lane := &tunnel.ScreenLane{Control: st, Link: r.transport, Rights: resp.ScreenRights, Asked: req}
 	r.screen.Set(lane)
 	return lane, nil

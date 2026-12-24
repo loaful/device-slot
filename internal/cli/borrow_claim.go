@@ -35,6 +35,8 @@ func borrowClaimVerb(program string) *registry.Verb {
 			{Name: "direct-timeout", Kind: registry.FlagDuration, Default: "5s", MinDur: lend.MinDirectTimeout, MaxDur: lend.MaxDirectTimeout, Help: "budget for direct ICE/QUIC setup before auto fallback or direct failure (1s..30s, default 5s)"},
 			{Name: "stun", Kind: registry.FlagString, Input: sanitize.SingleLine, Default: lend.DefaultSTUNURI, Help: "local STUN server URI (stun:host[:port]) for bounded srflx gathering; never sent to or accepted from peer"},
 			{Name: "no-stun", Kind: registry.FlagBool, Help: "disable STUN gathering and use host candidates only (cannot be combined with --stun)"},
+			relayMaxFPSFlag,
+			relayBitRateFlag,
 			{Name: "dry-run", Kind: registry.FlagBool, Help: "read and check the link (grammar, clock, trusted broker) and print its terms without contacting the broker"},
 		},
 		Guardrails: []string{
@@ -70,6 +72,8 @@ type claimPreview struct {
 	Hold           bool        `json:"hold"`
 	UI             bool        `json:"ui,omitempty"`
 	Command        []string    `json:"command,omitempty"`
+	RelayMaxFPS    int         `json:"relay_max_fps,omitempty"`
+	RelayBitRate   int         `json:"relay_bit_rate,omitempty"`
 }
 
 func runBorrowClaim(env *registry.Env, in registry.Input) (_ registry.Result, runErr error) {
@@ -178,6 +182,7 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (_ registry.Result, ru
 			DryRun: true, Broker: broker, Platform: o.Platform, DeviceKind: o.DeviceKind, Rights: o.Rights,
 			Screen: o.HasScreen(), TTLSec: o.TTLSec, ClaimExpiresAt: time.Unix(o.ExpiresAtUnix, 0).UTC().Format(time.RFC3339),
 			Transport: string(transportMode), Hold: hold, UI: ui, Command: tail,
+			RelayMaxFPS: in.Int(relayMaxFPSFlag.Name), RelayBitRate: in.Int(relayBitRateFlag.Name),
 		})
 	}
 
@@ -265,6 +270,7 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (_ registry.Result, ru
 		hold:          hold,
 		ui:            ui,
 		requireScreen: o.RequireScreen,
+		screenAsk:     screenAskOf(env, in),
 		tail:          tail,
 		resolvedPath:  resolvedPath,
 		stateDir:      stateDir,
