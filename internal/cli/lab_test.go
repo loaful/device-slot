@@ -261,6 +261,10 @@ type labTURNRoute struct{ lend.UDPRoute }
 
 func (labTURNRoute) Path() tunnel.PathKind { return tunnel.PathTurnUDP }
 
+// An allocation knows only the address it was made from.
+func (labTURNRoute) Seek()        {}
+func (labTURNRoute) Rebind() bool { return false }
+
 func (d labDirect) Round(ctx context.Context, p lend.RoundParams) (lend.UDPRoute, *tunnel.PathAttribution, error) {
 	if d.begin != nil {
 		d.begin()
