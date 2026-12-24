@@ -20,7 +20,7 @@ before=${1:-}
 rounds=${ROUNDS:-5}
 minidle=${MIN_IDLE:-60}
 
-[ -z "$(git status --porcelain -- cmd internal go.mod go.sum third_party tests)" ] ||
+[ -z "$(git status --porcelain -- . ':!docs/evidence')" ] ||
 	{ echo "commit the code first: the record names its commit" >&2; exit 2; }
 after=$(git rev-parse HEAD)
 
