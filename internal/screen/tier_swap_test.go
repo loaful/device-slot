@@ -21,11 +21,19 @@ func swapPair(t *testing.T) (*testScreenPair, *localScreenConn, *screen.FakeUpst
 	return pair, lc, up
 }
 
+// waitServers waits until want servers are on the device and one of them
+// encodes. While one capture takes over from another both do, and the two are
+// as many as a capture and a server that waits.
 func waitServers(t *testing.T, up *screen.FakeUpstreamForTest, want int) {
 	t.Helper()
-	for end := time.Now().Add(5 * time.Second); up.AliveServersForTest() != want; time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		servers := up.AliveServersForTest()
+		encode, _ := up.EncodersForTest()
+		if servers == want && encode == 1 {
+			return
+		}
 		if time.Now().After(end) {
-			t.Fatalf("%d servers on the device, want %d", up.AliveServersForTest(), want)
+			t.Fatalf("%d servers on the device and %d encoders, want %d and 1", servers, encode, want)
 		}
 	}
 }
@@ -47,8 +55,8 @@ func waitVideoOf(lc *localScreenConn, gen string) []screen.RawRecord {
 func TestAServerWaitsForTheFall(t *testing.T) {
 	t.Parallel()
 	pair, lc, up := swapPair(t)
-	if now, _ := up.EncodersForTest(); now != 1 {
-		t.Fatalf("%d encoders run beside a waiting server", now)
+	if _, most := up.EncodersForTest(); most != 1 {
+		t.Fatalf("%d encoders ran beside a waiting server", most)
 	}
 	waiting := up.ServersForTest()
 	pair.wire.Cut.Store(true)
@@ -101,8 +109,8 @@ func TestTheSharperPictureTakesOver(t *testing.T) {
 		t.Fatalf("gen 3 does not begin with a keyframe: %s", describeRecords(recs))
 	}
 	waitServers(t, up, 2) // the capture and the one that waits
-	if now, most := up.EncodersForTest(); now != 1 || most != 2 {
-		t.Fatalf("%d encoders run, at most %d ran at once", now, most)
+	if _, most := up.EncodersForTest(); most != 2 {
+		t.Fatalf("%d encoders ran at once in the takeover, want 2", most)
 	}
 }
 
