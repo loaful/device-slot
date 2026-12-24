@@ -22,6 +22,7 @@ type watched struct {
 	mu             sync.Mutex
 	opened, closed int
 	hold           chan struct{} // non-nil: requests wait for it
+	mute           int           // so many requests from now on are never answered
 }
 
 func (w *watched) Accept() (net.Conn, error) {
@@ -62,6 +63,10 @@ func startBroker(t *testing.T) (*watched, string) {
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		w.mu.Lock()
 		hold := w.hold
+		if w.mute > 0 {
+			w.mute--
+			hold = make(chan struct{})
+		}
 		w.mu.Unlock()
 		if hold != nil {
 			select {
@@ -179,6 +184,28 @@ func TestAbandonedDialClosesItsConnection(t *testing.T) {
 	eventually(t, 5*time.Second, "three dials under way", func() bool { _, live := w.counts(); return live == 3 })
 	s.sel.Close()
 	eventually(t, 2*time.Second, "the abandoned connections closed", func() bool { _, live := w.counts(); return live == 0 })
+}
+
+// A lease needs all of its sockets within the 20 s it has to start. One request
+// that is never answered costs a part of them, and the socket that takes its
+// place stays open.
+func TestARequestWithoutAnAnswerIsMadeAgain(t *testing.T) {
+	t.Parallel()
+	w, url := startBroker(t)
+	w.mute = 6 // the first of every socket
+	secret := bytes.Repeat([]byte{4}, 32)
+	a, b := startSide(t, url, secret, true, route.RelayOnly), startSide(t, url, secret, false, route.RelayOnly)
+	met := func() bool {
+		return a.sel.Status().Met == [route.Classes]bool{true, true, true} && b.sel.Status().Met == [route.Classes]bool{true, true, true}
+	}
+	eventually(t, dialBound/2, "every socket of both sides", met)
+	if opened, live := w.counts(); opened != 12 || live != 6 {
+		t.Errorf("%d connections were made and %d are open, want 12 and 6", opened, live)
+	}
+	time.Sleep(answerBound + 500*time.Millisecond)
+	if opened, live := w.counts(); opened != 12 || live != 6 {
+		t.Errorf("later %d connections were made and %d are open, want 12 and 6", opened, live)
+	}
 }
 
 func TestADialSaysWhenTheBrokerMayHaveTheRequest(t *testing.T) {

@@ -25,6 +25,11 @@ import (
 const (
 	// dialBound ends a dial that neither opens nor fails.
 	dialBound = 20 * time.Second
+	// answerBound ends one whose connection is there while the broker does not
+	// answer the request on it: the selector dials again. A lease has 20 s to
+	// start and needs every socket of the room, so that one lost answer must not
+	// take them all.
+	answerBound = 5 * time.Second
 	// readLimit is above the largest message a peer composes.
 	readLimit = 64 << 10
 )
@@ -87,7 +92,10 @@ var lanes = [route.Classes]string{
 func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) route.Dialing {
 	ctx, cancel := context.WithTimeout(context.Background(), dialBound)
 	var asked atomic.Bool
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { asked.Store(true) }})
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		asked.Store(true)
+		time.AfterFunc(answerBound, cancel) // means nothing to an open socket
+	}})
 	go func() {
 		defer cancel()
 		ws, resp, err := websocket.Dial(ctx, r.endpoint+"&lane="+lanes[c], &websocket.DialOptions{
