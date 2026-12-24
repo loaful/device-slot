@@ -266,5 +266,14 @@
     "before_fps_median": 20,
     "before_tap_ack_ms_median": 403.1,
     "before_picture_age_ms_median": 214.1
+  },
+  "phone_session": {
+    "script": "scripts/record-relay-picture-phone.py",
+    "rows": [
+      "before",
+      "relay-400ms",
+      "deployed"
+    ],
+    "measured": false
   }
 }

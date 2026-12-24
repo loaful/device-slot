@@ -73,7 +73,7 @@ stays, so a late release of an ended stay cannot free the next one.
 | --- | --- | --- |
 | `ROOM_MAX_LIFETIME_SEC` | `14400` (4 h) | Wall-clock life. |
 | `ROOM_MAX_UNPAIRED_SEC` | `60` | Wall-clock life of a stay that only one role ever joined. Once both have been in it, `ROOM_MAX_LIFETIME_SEC` applies, also if one leaves again. |
-| `ROOM_MAX_MESSAGES` | `1500000` | Messages, dropped ones included. A two-hour relay lease is about 1,170,000 while something moves all the time. |
+| `ROOM_MAX_MESSAGES` | `1500000` | Messages, dropped ones included. A two-hour relay lease is about 1,240,000 while something moves all the time. |
 | `ROOM_MAX_BYTES` | `4294967296` (4 GiB) | Bytes. |
 
 These caps cannot be disabled. `internal/broker` has the same defaults.
