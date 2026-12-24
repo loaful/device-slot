@@ -1,0 +1,632 @@
+{
+ "recorder": "python3 -I scripts/record-relay-setup.py record",
+ "definitions": "Every lease is the shipped commands from outside: `lend offer`, then `borrow claim --hold --transport relay`, each version against its own `broker serve`. Between them and the broker stands a TCP path with a delay: a round trip between the two sides crosses it four times, and a new connection takes two round trips to the broker more, for TCP and TLS. setup_ms runs from the start of `borrow claim` to its hold envelope: the lease can be used. The path also reads the room. A start waits for a repeated first flight when the first packet that the Host gets on one of the three connections is not, byte for byte, one that the Caller sent there within 100 ms of its first: QUIC sends a lost flight again after 200 ms, in new packets. The control is the new version with its own repetition taken out, which must show such starts.",
+ "commits": {
+  "base": "c22246822f3bad26c00e71a0a57d4cfe522742fe",
+  "v220": "f2e926742fe16758bf690beabbe062427e405fb1",
+  "after": "5fa1d653785ce043b967635e309b9a7632a2768a"
+ },
+ "rtt_ms": 400,
+ "recorded_at": {
+  "setup": "2026-12-24T04:11:54Z",
+  "order": "2026-12-24T04:15:54Z",
+  "short": "2026-12-24T04:17:17Z",
+  "auto": "2026-12-24T04:17:46Z"
+ },
+ "base": {
+  "runs": 40,
+  "failed": 0,
+  "setup_ms_median": 3547.3,
+  "first_flight_repeats": 0,
+  "first_flight_late_ms_max": 8.5,
+  "caller_ahead_ms_median": 206.8,
+  "setup_ms": [
+   3417.5,
+   3547.6,
+   3460.9,
+   3530.8,
+   3562.2,
+   3569.2,
+   3461.6,
+   3477.4,
+   3660.8,
+   3579.1,
+   3676.1,
+   3831.0,
+   3491.0,
+   3587.0,
+   3545.5,
+   3538.8,
+   3509.6,
+   3573.9,
+   3572.0,
+   3600.9,
+   3423.6,
+   3537.0,
+   3467.1,
+   3547.1,
+   3572.2,
+   3569.8,
+   3496.6,
+   3468.2,
+   3612.4,
+   3569.9,
+   3720.2,
+   3777.4,
+   3486.4,
+   3729.7,
+   3541.3,
+   3489.7,
+   3528.2,
+   3595.5,
+   3528.2,
+   3580.2
+  ]
+ },
+ "v220": {
+  "runs": 40,
+  "failed": 0,
+  "setup_ms_median": 3085.9,
+  "setup_ms": [
+   3019.0,
+   3062.9,
+   3123.8,
+   3085.0,
+   3075.6,
+   3130.4,
+   3068.8,
+   3030.1,
+   3023.3,
+   3030.4,
+   3083.1,
+   3102.6,
+   3169.0,
+   3096.1,
+   3123.8,
+   3115.8,
+   3171.0,
+   3248.0,
+   3285.4,
+   3197.5,
+   3030.0,
+   3040.7,
+   3082.2,
+   3054.9,
+   3046.6,
+   3127.2,
+   3008.4,
+   3000.0,
+   3015.0,
+   3033.4,
+   3057.7,
+   3097.6,
+   3198.6,
+   3086.9,
+   3057.7,
+   3095.6,
+   3245.1,
+   3280.3,
+   3258.4,
+   3111.2
+  ]
+ },
+ "after": {
+  "runs": 40,
+  "failed": 0,
+  "setup_ms_median": 3022.9,
+  "first_flight_repeats": 0,
+  "first_flight_late_ms_max": 36.0,
+  "caller_ahead_ms_median": 207.45,
+  "setup_ms": [
+   3069.3,
+   2984.7,
+   2938.6,
+   3049.7,
+   3088.5,
+   2977.1,
+   3001.7,
+   2950.6,
+   2964.7,
+   3163.1,
+   2999.7,
+   3002.3,
+   3020.7,
+   3110.1,
+   2991.0,
+   3063.4,
+   3025.2,
+   3051.8,
+   3053.8,
+   2996.8,
+   3102.5,
+   3031.6,
+   2961.8,
+   3047.1,
+   3079.2,
+   2999.4,
+   3025.6,
+   2963.4,
+   2934.8,
+   3124.9,
+   2983.7,
+   3046.4,
+   3051.5,
+   2988.4,
+   2998.1,
+   3081.5,
+   2984.0,
+   3078.2,
+   3053.9,
+   2999.0
+  ]
+ },
+ "order": [
+  {
+   "id": "caller-first",
+   "hold_ms": "host=300",
+   "runs": 24,
+   "failed": 0,
+   "setup_ms_median": 3362.0,
+   "first_flight_repeats": 0,
+   "first_flight_late_ms_max": 70.1,
+   "caller_ahead_ms_median": 508.04999999999995,
+   "setup_ms": [
+    3372.6,
+    3399.9,
+    3361.5,
+    3350.0,
+    3351.4,
+    3345.8,
+    3371.3,
+    3440.7,
+    3345.1,
+    3445.5,
+    3346.2,
+    3354.7,
+    3362.5,
+    3381.7,
+    3337.5,
+    3403.2,
+    3417.7,
+    3356.4,
+    3391.1,
+    3434.3,
+    3297.8,
+    3373.3,
+    3323.1,
+    3333.1
+   ]
+  },
+  {
+   "id": "host-first",
+   "hold_ms": "caller=600",
+   "runs": 24,
+   "failed": 0,
+   "setup_ms_median": 3613.8,
+   "first_flight_repeats": 0,
+   "first_flight_late_ms_max": 7.4,
+   "caller_ahead_ms_median": -389.0,
+   "setup_ms": [
+    3592.3,
+    3605.2,
+    3621.6,
+    3659.4,
+    3664.8,
+    3666.4,
+    3609.1,
+    3584.2,
+    3697.7,
+    3685.0,
+    3594.6,
+    3590.9,
+    3612.0,
+    3605.6,
+    3631.6,
+    3624.7,
+    3665.2,
+    3615.5,
+    3592.0,
+    3568.2,
+    3681.6,
+    3713.6,
+    3583.3,
+    3578.2
+   ]
+  }
+ ],
+ "control": {
+  "hold_ms": "host=300",
+  "runs": 24,
+  "failed": 0,
+  "setup_ms_median": 3599.7,
+  "first_flight_repeats": 24,
+  "first_flight_late_ms_max": 326.1,
+  "caller_ahead_ms_median": 507.8,
+  "setup_ms": [
+   3624.9,
+   3603.4,
+   3625.9,
+   3626.3,
+   3599.4,
+   3633.0,
+   3599.9,
+   3687.8,
+   3564.4,
+   3670.0,
+   3536.4,
+   3587.3,
+   3581.7,
+   3582.5,
+   3623.5,
+   3608.7,
+   3589.1,
+   3582.1,
+   3548.2,
+   3667.5,
+   3592.1,
+   3656.2,
+   3545.7,
+   3582.4
+  ]
+ },
+ "short": [
+  {
+   "rtt_ms": 20,
+   "runs": 24,
+   "base_ms_median": 374.9,
+   "after_ms_median": 267.0,
+   "base": {
+    "runs": 24,
+    "failed": 0,
+    "setup_ms_median": 374.9,
+    "first_flight_repeats": 0,
+    "first_flight_late_ms_max": 5.8,
+    "caller_ahead_ms_median": 13.8,
+    "setup_ms": [
+     470.9,
+     381.0,
+     463.1,
+     471.3,
+     382.3,
+     453.1,
+     336.9,
+     322.6,
+     318.2,
+     366.0,
+     377.9,
+     344.7,
+     493.0,
+     339.3,
+     345.2,
+     410.9,
+     430.4,
+     369.8,
+     364.0,
+     349.2,
+     410.3,
+     470.2,
+     329.0,
+     371.9
+    ]
+   },
+   "after": {
+    "runs": 24,
+    "failed": 0,
+    "setup_ms_median": 267.0,
+    "first_flight_repeats": 0,
+    "first_flight_late_ms_max": 7.9,
+    "caller_ahead_ms_median": 13.0,
+    "setup_ms": [
+     286.3,
+     288.4,
+     268.9,
+     586.5,
+     326.5,
+     281.7,
+     238.1,
+     235.7,
+     232.1,
+     291.9,
+     265.1,
+     235.1,
+     284.5,
+     256.2,
+     251.9,
+     423.7,
+     238.2,
+     283.8,
+     338.0,
+     257.6,
+     238.6,
+     251.5,
+     320.0,
+     244.3
+    ]
+   }
+  },
+  {
+   "rtt_ms": 100,
+   "runs": 24,
+   "base_ms_median": 1016.5,
+   "after_ms_median": 819.7,
+   "base": {
+    "runs": 24,
+    "failed": 0,
+    "setup_ms_median": 1016.5,
+    "first_flight_repeats": 0,
+    "first_flight_late_ms_max": 5.5,
+    "caller_ahead_ms_median": 54.2,
+    "setup_ms": [
+     1042.5,
+     1058.4,
+     982.2,
+     1051.3,
+     1075.4,
+     1012.6,
+     1027.2,
+     980.2,
+     1138.9,
+     999.8,
+     1011.5,
+     1010.6,
+     1006.5,
+     1046.4,
+     1010.4,
+     1032.7,
+     992.0,
+     1018.8,
+     1014.2,
+     973.2,
+     1038.5,
+     1000.4,
+     1021.0,
+     1063.3
+    ]
+   },
+   "after": {
+    "runs": 24,
+    "failed": 0,
+    "setup_ms_median": 819.7,
+    "first_flight_repeats": 0,
+    "first_flight_late_ms_max": 10.1,
+    "caller_ahead_ms_median": 53.3,
+    "setup_ms": [
+     866.3,
+     811.9,
+     798.0,
+     792.5,
+     813.5,
+     803.7,
+     856.5,
+     828.0,
+     934.2,
+     840.6,
+     820.7,
+     818.2,
+     870.9,
+     799.1,
+     795.3,
+     818.6,
+     795.9,
+     843.2,
+     842.2,
+     827.0,
+     918.5,
+     858.4,
+     805.9,
+     807.8
+    ]
+   }
+  }
+ ],
+ "auto": {
+  "what": "TestRelaySetupAuto in internal/cli: auto mode, the Host's round begins late_ms late",
+  "runs": 20,
+  "started_direct_base": 11,
+  "started_direct_after": 15,
+  "base": [
+   {
+    "late_ms": 0,
+    "path": "direct_lan",
+    "setup_ms": 825
+   },
+   {
+    "late_ms": 100,
+    "path": "direct_lan",
+    "setup_ms": 963
+   },
+   {
+    "late_ms": 200,
+    "path": "direct_lan",
+    "setup_ms": 1039
+   },
+   {
+    "late_ms": 300,
+    "path": "direct_lan",
+    "setup_ms": 1169
+   },
+   {
+    "late_ms": 400,
+    "path": "direct_lan",
+    "setup_ms": 1247
+   },
+   {
+    "late_ms": 500,
+    "path": "direct_lan",
+    "setup_ms": 1357
+   },
+   {
+    "late_ms": 600,
+    "path": "direct_lan",
+    "setup_ms": 1455
+   },
+   {
+    "late_ms": 700,
+    "path": "direct_lan",
+    "setup_ms": 1548
+   },
+   {
+    "late_ms": 800,
+    "path": "direct_lan",
+    "setup_ms": 3037
+   },
+   {
+    "late_ms": 900,
+    "path": "direct_lan",
+    "setup_ms": 3126
+   },
+   {
+    "late_ms": 1000,
+    "path": "direct_lan",
+    "setup_ms": 3208
+   },
+   {
+    "late_ms": 1100,
+    "path": "relay",
+    "setup_ms": 2506
+   },
+   {
+    "late_ms": 1200,
+    "path": "relay",
+    "setup_ms": 2585
+   },
+   {
+    "late_ms": 1300,
+    "path": "relay",
+    "setup_ms": 2641
+   },
+   {
+    "late_ms": 1400,
+    "path": "relay",
+    "setup_ms": 2591
+   },
+   {
+    "late_ms": 1500,
+    "path": "relay",
+    "setup_ms": 2583
+   },
+   {
+    "late_ms": 1600,
+    "path": "relay",
+    "setup_ms": 2594
+   },
+   {
+    "late_ms": 1700,
+    "path": "relay",
+    "setup_ms": 2600
+   },
+   {
+    "late_ms": 1800,
+    "path": "relay",
+    "setup_ms": 2607
+   },
+   {
+    "late_ms": 1900,
+    "path": "relay",
+    "setup_ms": 2674
+   }
+  ],
+  "after": [
+   {
+    "late_ms": 0,
+    "path": "direct_lan",
+    "setup_ms": 814
+   },
+   {
+    "late_ms": 100,
+    "path": "direct_lan",
+    "setup_ms": 915
+   },
+   {
+    "late_ms": 200,
+    "path": "direct_lan",
+    "setup_ms": 1006
+   },
+   {
+    "late_ms": 300,
+    "path": "direct_lan",
+    "setup_ms": 1105
+   },
+   {
+    "late_ms": 400,
+    "path": "direct_lan",
+    "setup_ms": 1209
+   },
+   {
+    "late_ms": 500,
+    "path": "direct_lan",
+    "setup_ms": 1298
+   },
+   {
+    "late_ms": 600,
+    "path": "direct_lan",
+    "setup_ms": 1401
+   },
+   {
+    "late_ms": 700,
+    "path": "direct_lan",
+    "setup_ms": 1519
+   },
+   {
+    "late_ms": 800,
+    "path": "direct_lan",
+    "setup_ms": 1774
+   },
+   {
+    "late_ms": 900,
+    "path": "direct_lan",
+    "setup_ms": 1775
+   },
+   {
+    "late_ms": 1000,
+    "path": "direct_lan",
+    "setup_ms": 2002
+   },
+   {
+    "late_ms": 1100,
+    "path": "direct_lan",
+    "setup_ms": 2002
+   },
+   {
+    "late_ms": 1200,
+    "path": "direct_lan",
+    "setup_ms": 2149
+   },
+   {
+    "late_ms": 1300,
+    "path": "direct_lan",
+    "setup_ms": 2154
+   },
+   {
+    "late_ms": 1400,
+    "path": "relay",
+    "setup_ms": 2131
+   },
+   {
+    "late_ms": 1500,
+    "path": "direct_lan",
+    "setup_ms": 2267
+   },
+   {
+    "late_ms": 1600,
+    "path": "relay",
+    "setup_ms": 2312
+   },
+   {
+    "late_ms": 1700,
+    "path": "relay",
+    "setup_ms": 2311
+   },
+   {
+    "late_ms": 1800,
+    "path": "relay",
+    "setup_ms": 2317
+   },
+   {
+    "late_ms": 1900,
+    "path": "relay",
+    "setup_ms": 2326
+   }
+  ]
+ }
+}
