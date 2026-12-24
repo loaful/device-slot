@@ -18,7 +18,9 @@ PHONE_BROKER  the deployed broker, for the row `deployed` only
 
 The result goes to stdout. With --record it also goes into
 docs/evidence/relay-picture.json, as `today` (the row `before`) and `field`.
-It holds figures only: no serial, address, broker or lease.
+It holds figures only: no serial, address, broker or lease. Why a row missed 30
+(`missed_because`) and what holds the row `before` (`today.limited_by`) are
+findings: whoever reads the figures writes them down by hand.
 """
 import argparse
 import asyncio
@@ -114,7 +116,7 @@ class Host:
         command = "PATH=$PATH:/opt/homebrew/bin:/usr/local/bin; " + command
         argv = ["bash", "-c", command]
         if self.target:
-            argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.target, command]
+            argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", self.target, command]
         if "input" not in kw:
             kw["stdin"] = subprocess.DEVNULL
         return subprocess.run(argv, capture_output=True, **kw)
@@ -136,13 +138,26 @@ class Host:
         for name, path in builds.items():
             self.run(f"mkdir -p {self.dir}/state && cat > {self.dir}/{name} && chmod 700 {self.dir}/{name}", input=Path(path).read_bytes(), check=True)
 
-    def give_back(self):
+    def give_back(self, limit=120):
+        """Removes the folder and releases the phone. The way to the host may be
+        down for a while; what is still there after limit seconds is named."""
+        left = {}
         if self.dir:
-            self.run(f"rm -rf {shlex.quote(self.dir)}")
+            left["folder"] = f"rm -rf {shlex.quote(self.dir)}"
         if self.lease:
-            got = self.answer(f"device-slot --json release {shlex.quote(self.serial)} --owner {OWNER} --lease {self.lease['lease_id']} --fence {self.lease['fence']}")
-            if not got["ok"]:
-                print("the phone is still leased to " + OWNER, file=sys.stderr)
+            left["phone"] = f"device-slot --json release {shlex.quote(self.serial)} --owner {OWNER} --lease {self.lease['lease_id']} --fence {self.lease['fence']}"
+        until = time.monotonic() + limit
+        while True:
+            left = {what: command for what, command in left.items() if self.run(command).returncode}
+            if not left:
+                return
+            if time.monotonic() > until:
+                break
+            time.sleep(2)
+        print("NOT CLEANED UP. Run this on the machine the phone is plugged into:", *left.values(), sep="\n    ", file=sys.stderr)
+        if self.lease:
+            print(f"The pool takes the phone back by itself at {self.lease['expires_at']}.", file=sys.stderr)
+        fail("left behind: " + ", ".join(left))
 
     def offer(self, build, broker):
         return self.answer(
@@ -153,7 +168,8 @@ class Host:
     def idle(self):
         """Waits until the lease is off the phone."""
         for _ in range(40):
-            if not self.run(f"ls {self.dir}/state/leases").stdout.strip():
+            r = self.run(f"ls {self.dir}/state/leases")
+            if r.returncode == 0 and not r.stdout.strip():
                 return
             time.sleep(0.5)
         fail("a lease did not leave the phone within 20 s")
@@ -406,12 +422,14 @@ def main():
                     fail(f"{row}: three leases did not start: " + "; ".join(failures))
             out.append(summary(row, runs, failures))
     finally:
-        host.give_back()
+        for s in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(s, signal.SIG_IGN)  # nothing cuts the cleanup short
         for child in children:
             child.terminate()
         shutil.rmtree(scratch)
         if out:
             print(json.dumps(out, indent=2))
+        host.give_back()
     if args.record:
         record(out, 5)
 
