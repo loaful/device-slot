@@ -43,6 +43,7 @@ func testBinaries(t *testing.T) (deviceSlotBin string) {
 			builtBinErr = fmt.Errorf("go build failed: %v\n%s", err, out)
 			return
 		}
+		firstRuns(bin)
 		builtBinDir = dir
 	})
 	if builtBinErr != nil {
@@ -97,6 +98,19 @@ func TestMain(m *testing.M) {
 		_ = os.RemoveAll(builtBinDir)
 	}
 	os.Exit(code)
+}
+
+// firstRuns runs each program once and does not care how that ends. macOS holds
+// back the first run of a new program while it asks Apple about it, for 3 s
+// when there is no answer, and no bound on device-slot is about that.
+func firstRuns(programs ...string) {
+	var wg sync.WaitGroup
+	for _, p := range programs {
+		cmd := exec.Command(p)
+		cmd.Env = []string{"PATH=/usr/bin:/bin"} // no HOME: nothing of the user's is in reach
+		wg.Go(func() { _ = cmd.Run() })
+	}
+	wg.Wait()
 }
 
 type fakeADBOpts struct {

@@ -245,7 +245,11 @@ func stopDetached(t *testing.T, s *screenDetachSandbox, d map[string]any) {
 	if c := s.call(t, args...); c.code != 0 {
 		t.Fatalf("stop_argv: %s %s", c.stdout, c.stderr)
 	}
-	waitFor(t, 5*time.Second, func() bool { _, ok := s.lease(t, "emulator-5554"); return !ok })
+	// Whoever waits for the slot may have it at once: this lease is what ends.
+	waitFor(t, 5*time.Second, func() bool {
+		rec, ok := s.lease(t, "emulator-5554")
+		return !ok || rec.LeaseID != d["lease_id"]
+	})
 }
 
 // TestScreenServeUIForeground: --ui without --detach keeps the foreground
