@@ -253,7 +253,7 @@ func (s *Selector) AddressChanged() {
 func (s *Selector) UseRoom() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.closed && s.cfg.Mode == Auto {
+	if !s.closed && s.cfg.Mode != DirectOnly {
 		s.want = true
 		s.step(s.cfg.Now())
 	}
