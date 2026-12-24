@@ -14,12 +14,17 @@ byte for byte, one that the Caller sent there within 100 ms of its first: QUIC
 sends a lost flight again after 200 ms, in new packets. The control is the new
 version with its own repetition taken out, which must show such starts.
 
-`record` builds the three versions from git and takes some minutes. `leases`
-runs leases of any binaries and prints one JSON line each. Run with python3 -I.
+`record` builds the versions from git and records the parts it is told, or all
+of them, some minutes each. A part is written as soon as it is done, beside the
+parts already recorded of the same code. `leases` runs leases of any binaries
+and prints one JSON line each. Run with python3 -I.
 """
 import argparse, asyncio, datetime, json, os, shutil, signal, statistics, subprocess, sys, tempfile, time
 
 BASE, V220 = "c222468", "v2.2.0"
+CODE = ("cmd", "internal", "go.mod", "go.sum", "third_party")
+PARTS = {"setup": ("base", "v220", "after"), "order": ("after", "control"), "short": ("base", "after"), "auto": ("base", "after")}
+BENCHES = 2  # at once
 FIRST_FLIGHT_S = 0.1  # internal/leaseconn/flight.go: flightWritten
 FRAME_HEADER = 25  # internal/route/frame.go: headerBytes
 SERIAL = "USB-SETUP-1"
@@ -299,13 +304,33 @@ async def leases(a):
         await bench.close()
 
 
+def without_copies(flight):
+    with open(flight) as f:
+        src = f.read()
+    if src.count("range f.sent()") != 1:
+        sys.exit("the control no longer fits flight.go")
+    with open(flight, "w") as f:
+        f.write(src.replace("range f.sent()", "range f.sent()[:0]"))
+
+
 def record(a):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     git = lambda *args: subprocess.run(["git", "-C", root, *args], check=True, stdout=subprocess.PIPE).stdout
-    if git("status", "--porcelain", "--", "cmd", "internal", "go.mod", "go.sum", "third_party"):
+    if git("status", "--porcelain", "--", *CODE):
         sys.exit("commit the code first: the record names its commit")
+    after = git("log", "-1", "--format=%H", "--", *CODE).decode().strip()
+    revs = {"base": BASE, "v220": V220, "after": after, "control": after}
+    commits = {v: git("rev-parse", revs[v] + "^{commit}").decode().strip() for v in ("base", "v220", "after")}
+    file = root + "/docs/evidence/relay-setup.json"
+    out = {}
+    if os.path.exists(file):
+        with open(file) as f:
+            out = json.load(f)
+    if out.get("commits") != commits:
+        out = {"recorder": "python3 -I scripts/record-relay-setup.py record", "definitions": " ".join(__doc__.split("\n\n", 1)[1].split("\n\n`record`")[0].split()),
+               "commits": commits, "rtt_ms": 400, "recorded_at": {}}
     tmp = tempfile.mkdtemp(prefix="ds-relay-setup-")
-    commits, procs = {}, []
+    procs = []
 
     def each(cmds):
         """Runs the commands at once and returns their output."""
@@ -316,13 +341,13 @@ def record(a):
         return out
 
     def run(versions, runs, rtt=400, hold=None):
-        """runs leases of each version in turn, from four benches at once."""
+        """runs leases of each version in turn, from BENCHES benches at once."""
         cmd = [sys.executable, "-I", os.path.abspath(__file__), "leases", "--rtt", str(rtt)]
         for v in versions:
             cmd += ["--bin", "%s=%s/%s" % (v, tmp, v)]
         for h in hold or []:
             cmd += ["--hold", h]
-        n = [runs // 4 + (i < runs % 4) for i in range(4)]
+        n = [runs // BENCHES + (i < runs % BENCHES) for i in range(BENCHES)]
         got = [json.loads(l) for o in each([(cmd + ["--runs", str(k)], {}) for k in n if k]) for l in o.splitlines()]
         res = {}
         for v in versions:
@@ -339,44 +364,45 @@ def record(a):
         print(rtt, hold or "", {v: (r["setup_ms_median"], r["failed"], r.get("first_flight_repeats")) for v, r in res.items()}, file=sys.stderr)
         return res
 
-    try:
-        for v, rev in (("base", BASE), ("v220", V220), ("after", "HEAD"), ("control", "HEAD")):
-            commits[v] = git("rev-parse", rev + "^{commit}").decode().strip()
-            os.mkdir(tmp + "/src-" + v)
-            subprocess.run(["tar", "-x", "-C", tmp + "/src-" + v], input=git("archive", rev), check=True)
-        flight = tmp + "/src-control/internal/leaseconn/flight.go"
-        with open(flight) as f:
-            src = f.read()
-        if src.count("range f.sent()") != 1:
-            sys.exit("the control no longer fits flight.go")
-        with open(flight, "w") as f:
-            f.write(src.replace("range f.sent()", "range f.sent()[:0]"))
-        auto = "/internal/cli/relay_auto_test.go"
-        shutil.copy(tmp + "/src-after" + auto, tmp + "/src-base" + auto)
-        each([(["go", "build", "-trimpath", "-o", tmp + "/" + v, "./cmd/device-slot"], {"cwd": tmp + "/src-" + v}) for v in commits])
-        each([(["go", "test", "-c", "-o", tmp + "/auto-" + v, "./internal/cli"], {"cwd": tmp + "/src-" + v}) for v in ("base", "after")])
-
-        out = {"recorded_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-               "recorder": "python3 -I scripts/record-relay-setup.py record", "definitions": " ".join(__doc__.split("\n\n", 1)[1].split("\n\n`record`")[0].split()),
-               "commits": {v: commits[v] for v in ("base", "v220", "after")}, "rtt_ms": 400}
-        out |= run(["base", "v220", "after"], a.runs)
-        out["order"] = [{"id": i, "hold_ms": h} | run(["after"], 20, hold=[h])["after"] for i, h in (("caller-first", "host=300"), ("host-first", "caller=600"))]
-        out["control"] = run(["control"], 20, hold=["host=300"])["control"]
-        out["short"] = []
-        for rtt in (20, 100):
-            r = run(["base", "after"], a.runs, rtt)
-            out["short"].append({"rtt_ms": rtt, "runs": min(x["runs"] for x in r.values()), "base_ms_median": r["base"]["setup_ms_median"], "after_ms_median": r["after"]["setup_ms_median"], **r})
-        each([([tmp + "/auto-" + v, "-test.run", "^TestRelaySetupAuto$"],
-               {"cwd": tmp + "/src-" + v + "/internal/cli", "env": os.environ | {"DEVICE_SLOT_RELAY_AUTO": tmp + "/" + v + ".json"}}) for v in ("base", "after")])
+    def auto():
+        test = "/internal/cli/relay_auto_test.go"
+        shutil.copy(tmp + "/src-after" + test, tmp + "/src-base" + test)
         got = {}
-        for v in ("base", "after"):
-            with open(tmp + "/" + v + ".json") as f:
+        for v in PARTS["auto"]:
+            src, res = tmp + "/src-" + v, tmp + "/auto-" + v + ".json"
+            each([(["go", "test", "-trimpath", "-count=1", "-run", "^TestRelaySetupAuto$", "./internal/cli"], {"cwd": src, "env": os.environ | {"DEVICE_SLOT_RELAY_AUTO": res}})])
+            with open(res) as f:
                 got[v] = json.load(f)
         direct = {v: sum(r["path"].startswith("direct") for r in rs) for v, rs in got.items()}
-        out["auto"] = {"what": "TestRelaySetupAuto in internal/cli: auto mode, the Host's round begins late_ms late", "runs": min(map(len, got.values())),
-                       "started_direct_base": direct["base"], "started_direct_after": direct["after"], **got}
-        with open(root + "/docs/evidence/relay-setup.json", "w") as f:
-            f.write(json.dumps(out, indent=1) + "\n")
+        print("auto, on direct", direct, file=sys.stderr)
+        return {"what": "TestRelaySetupAuto in internal/cli: auto mode, the Host's round begins late_ms late", "runs": min(map(len, got.values())),
+                "started_direct_base": direct["base"], "started_direct_after": direct["after"], **got}
+
+    try:
+        for v in ("base", "v220", "after", "control"):
+            if any(v in PARTS[p] for p in a.parts):
+                os.mkdir(tmp + "/src-" + v)
+                subprocess.run(["tar", "-x", "-C", tmp + "/src-" + v], input=git("archive", revs[v]), check=True)
+                if v == "control":
+                    without_copies(tmp + "/src-control/internal/leaseconn/flight.go")
+                each([(["go", "build", "-trimpath", "-o", tmp + "/" + v, "./cmd/device-slot"], {"cwd": tmp + "/src-" + v})])
+        for part in a.parts:
+            if part == "setup":
+                out |= run(PARTS[part], a.runs)
+            elif part == "order":
+                out["order"] = [{"id": i, "hold_ms": h} | run(["after"], a.runs, hold=[h])["after"] for i, h in (("caller-first", "host=300"), ("host-first", "caller=600"))]
+                out["control"] = {"hold_ms": "host=300"} | run(["control"], a.runs, hold=["host=300"])["control"]
+            elif part == "short":
+                out["short"] = []
+                for rtt in (20, 100):
+                    r = run(PARTS[part], a.runs, rtt)
+                    out["short"].append({"rtt_ms": rtt, "runs": min(x["runs"] for x in r.values()), "base_ms_median": r["base"]["setup_ms_median"], "after_ms_median": r["after"]["setup_ms_median"], **r})
+            else:
+                out["auto"] = auto()
+            out["recorded_at"][part] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            with open(file + ".new", "w") as f:
+                f.write(json.dumps(out, indent=1) + "\n")
+            os.replace(file + ".new", file)
     finally:
         for p in procs:
             if p.poll() is None:
@@ -389,7 +415,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(required=True)
     r = sub.add_parser("record")
-    r.add_argument("--runs", type=int, default=40, help="of each version")
+    r.add_argument("parts", nargs="*", default=list(PARTS), help=" ".join(PARTS))
+    r.add_argument("--runs", type=int, default=24, help="of each version")
     r.set_defaults(do=record)
     l = sub.add_parser("leases")
     l.add_argument("--bin", action="append", required=True, help="version=path")
@@ -398,6 +425,8 @@ def main():
     l.add_argument("--hold", action="append", default=[], help="role=ms added to that side's room sockets")
     l.set_defaults(do=lambda a: asyncio.run(leases(a)))
     a = ap.parse_args()
+    if set(getattr(a, "parts", [])) - set(PARTS):
+        ap.error("parts are " + " ".join(PARTS))
     a.do(a)
 
 
