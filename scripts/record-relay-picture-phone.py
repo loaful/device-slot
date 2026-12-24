@@ -207,6 +207,8 @@ class Viewer:
         self.down, self.first = None, []
         self.ended = False
         self.ids = 0
+        # Of the stream, which goes on from one watch to the next.
+        self.data, self.seen, self.credited, self.credited_at, self.echoed_at = b"", 0, 0, 0.0, 0.0
 
     def send(self, kind, message):
         body = json.dumps(message).encode()
@@ -259,28 +261,27 @@ class Viewer:
         return None
 
     def watch(self, until):
-        data, seen, credited, credited_at, echoed_at = b"", 0, 0, 0.0, 0.0
         while not self.ended and (now := time.monotonic()) < until:
             try:
                 got = self.sock.recv(1 << 18)
                 self.ended = not got
-                data += got
-            except TimeoutError:
+                self.data += got
+            except socket.timeout:  # TimeoutError only from Python 3.10 on
                 pass
-            while len(data) >= 5 and len(data) >= 4 + (n := struct.unpack(">I", data[:4])[0]):
-                seq = self.record(data[4], data[5 : 4 + n], now)
-                data = data[4 + n :]
+            while len(self.data) >= 5 and len(self.data) >= 4 + (n := struct.unpack(">I", self.data[:4])[0]):
+                seq = self.record(self.data[4], self.data[5 : 4 + n], now)
+                self.data = self.data[4 + n :]
                 if seq == 0:
-                    credited = 0
-                seen = seen if seq is None else seq
+                    self.credited = 0
+                self.seen = self.seen if seq is None else seq
             if not self.hello or self.ended:
                 continue
             gen = self.hello["stream_gen"]
-            if seen > credited and now - credited_at > 0.03:
-                credited, credited_at = seen, now
-                self.send(RECORD_ACK, {"seq": seen, "ok": True, "stream_gen": gen})
-            if now - echoed_at > 1:
-                echoed_at = now
+            if self.seen > self.credited and now - self.credited_at > 0.03:
+                self.credited, self.credited_at = self.seen, now
+                self.send(RECORD_ACK, {"seq": self.seen, "ok": True, "stream_gen": gen})
+            if now - self.echoed_at > 1:
+                self.echoed_at = now
                 self.echoes[1000 + int(now * 1000) % 10**9] = now
                 self.send(RECORD_CONTROL, {"op": "echo", "nonce": 1000 + int(now * 1000) % 10**9, "stream_gen": gen})
 
