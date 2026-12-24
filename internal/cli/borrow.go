@@ -101,7 +101,7 @@ func borrowVerbs(program string) []*registry.Verb {
 			PassThroughArgs: true,
 			Output:          registry.OutputPassthrough,
 			Flags: []registry.Flag{
-				{Name: "broker", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)"},
+				{Name: "broker", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "relay broker URL (https/wss; loopback http/ws for tests; default: the only saved one); used for this borrow and not saved"},
 				{Name: "open-origin", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)"},
 				{Name: "platform", Kind: registry.FlagString, Input: sanitize.Name, Default: "all", Help: "filter remote devices by platform: all (default), android, or ios"},
 				{Name: "kind", Kind: registry.FlagString, Input: sanitize.Name, Default: "any", Help: "filter remote devices by kind class: any (default), physical, or simulator (matches Android emulators and iOS simulators)"},
@@ -119,6 +119,7 @@ func borrowVerbs(program string) []*registry.Verb {
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate flags, broker URL, open origin, and command without contacting the broker or creating files"},
 			},
 			Guardrails: []string{
+				brokerOrder,
 				"opens /v1/lend wait BEFORE emitting one JSON lend_link event on stderr with web_url, direct_url, and caller_fingerprint",
 				"zero interface enumeration, DNS, UDP, or STUN before Grant/Accept; forced --transport relay never constructs ICE on either side",
 				"keeps Csk, I, Xc, session, and ticket strictly in process memory (zero secrets written to disk)",
@@ -131,11 +132,12 @@ func borrowVerbs(program string) []*registry.Verb {
 				"detached mode (`borrow --detach`) prints web_url (one bearer for the phone owner), offer_expires_at, caller_fingerprint, rights, and request_id once the worker's /v1/lend wait is open; never the rid; refuses -- <cmd>",
 			},
 			Examples: []string{
+				program + " borrow --ui",
 				program + " borrow --broker https://relay.example.com/slot --ui",
-				program + " borrow --broker https://relay.example.com/slot -- adb devices",
-				program + " borrow --broker https://relay.example.com/slot --rights info -- adb get-state",
-				program + " borrow --broker https://relay.example.com/slot --hold",
-				program + " --json borrow --broker https://relay.example.com/slot --detach",
+				program + " borrow -- adb devices",
+				program + " borrow --rights info -- adb get-state",
+				program + " borrow --hold",
+				program + " --json borrow --detach",
 			},
 			Run:  runBorrow,
 			Text: textBorrowPreview,
@@ -839,19 +841,13 @@ func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr 
 		return registry.Result{}, registry.UsageFor(env.Program, path, "provide --ui, --hold, or -- <cmd> [args...]")
 	}
 
-	rawBroker := strings.TrimSpace(in.Str("broker"))
-	if rawBroker == "" {
-		rawBroker = strings.TrimSpace(env.Getenv("DEVICE_SLOT_BROKER"))
+	broker, err := resolveBroker(env, path, in.Str("broker"))
+	if err != nil {
+		return registry.Result{}, err
 	}
-	var canonBroker string
-	var err error
-	if rawBroker != "" {
-		canonBroker, err = lend.NormalizeBrokerURL(rawBroker)
-		if err != nil {
-			return registry.Result{}, err
-		}
-	} else {
-		return registry.Result{}, registry.UsageFor(env.Program, path, "--broker <url> (or DEVICE_SLOT_BROKER) is required")
+	canonBroker, err := lend.NormalizeBrokerURL(broker)
+	if err != nil {
+		return registry.Result{}, err
 	}
 
 	rawOpenOrigin := strings.TrimSpace(in.Str("open-origin"))
