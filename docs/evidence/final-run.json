@@ -1412,8 +1412,8 @@
       "commit": "18b777d1b33eceed256d7e50835019a1f0e7233f",
       "released": "v2.3.0",
       "released_commit": "c8545c14b10090519ef3f1149c9e25c52de2b502",
-      "cause": "One start of 21 of this build ended with broker_unreachable; the median is 8 % earlier than that of v2.3.0, 5.7 s against 6.2 s. The cause of that failure is not proven: only the code was kept, not the message, and the phase it failed in is not known. It took about 24 s (the ssh log of the lending Mac), so it was not a connection that failed at once. The time fits the 20 s that a lease has for the relay to come up, after the steps before it. One mechanism that fits was found in the code of both builds: a room socket whose request the broker never answered was dialed again only after 20 s, so that one such request of the six ended the start. In 200 simulated starts of either build with one request of eight unanswered 109 failed. That requests do get lost was seen: in 40 minutes of bare WebSocket probes an hour later 52 of 280 from the borrowing Mac failed and none of 300 from the lending Mac at the same time, through the same broker. The trouble is on the borrowing Mac's side then; which part of its way is at fault was not isolated. In 60 starts each over the deployed broker, in turn, neither build failed, and 17 of each took over 5 s, 31 of these 34 in the same two periods of about three minutes. The probes that ran during the second of these periods did not fail, so its cause is open.",
-      "follow_up": "Fixed after the session: the first unanswered request is given up after 5 s and made again (internal/roomroute, TestARequestWithoutAnAnswerIsMadeAgain); of the same simulated starts 1 of 200 fails. Not measured on the phone again. To find the cause if it happens again, keep the message of the failed claim. Open: the wait for the answer to the first request of a claim (/v1/lend) has no limit; a socket that opens and then stays silent is replaced after 5 s, and starts after it took up to 18.7 s in the simulation."
+      "cause": "One start of 21 of this build ended with broker_unreachable; the median is 8 % earlier than that of v2.3.0, 5.7 s against 6.2 s. The cause of that failure is not proven: only the code was kept, not the message, and the phase it failed in is not known. It took about 24 s (the ssh log of the lending Mac), so the claim as a whole did not fail at once; whether a retry inside it would have helped is open. The time fits the 20 s that a lease has for the relay to come up, after the steps before it. One mechanism that fits was found in the code of both builds: a room socket whose request the broker never answered was dialed again only after 20 s, so that one such request of the six ended the start. In 200 simulated starts of either build with one request of eight unanswered 109 failed. Connections from the borrowing Mac do fail at times: in 40 minutes of bare WebSocket probes an hour later 52 of 280 attempts from it failed, 51 with a closed TLS connection and one with a timeout, and none of 300 from the lending Mac at the same time, through the same broker. That is another failure than an unanswered request, and which part of the way is at fault was not isolated. In 60 starts each over the deployed broker, in turn, neither build failed, and 17 of each took over 5 s, 31 of these 34 in the same two periods of about three minutes. The probes that ran during the second of these periods did not fail, so its cause is open.",
+      "follow_up": "Fixed after the session: the first unanswered request is given up after 5 s and made again (internal/roomroute, TestARequestWithoutAnAnswerIsMadeAgain); of the same simulated starts 25 of 200 fail: a start is still lost when the second request of the same socket goes unanswered too. Not measured on the phone again. To find the cause if it happens again, keep the message of the failed claim. Open: the wait for the answer to the first request of a claim (/v1/lend) has no limit; a socket that opens and then stays silent is replaced after 5 s, and starts after it took up to 18.7 s in the simulation."
     }
   ],
   "causes": {
@@ -1498,12 +1498,19 @@
             "p90_ms": 856,
             "max_ms": 859
           },
-          "after_the_fix": {
+          "first_version_of_the_fix": {
             "started": 199,
             "of": 200,
             "median_ms": 6104,
             "p90_ms": 11400,
             "max_ms": 18103
+          },
+          "after_the_fix": {
+            "started": 175,
+            "of": 200,
+            "median_ms": 855,
+            "p90_ms": 6243,
+            "max_ms": 17851
           }
         },
         "one_socket_silent": {
@@ -1521,12 +1528,19 @@
             "p90_ms": 17844,
             "max_ms": 18109
           },
-          "after_the_fix": {
+          "first_version_of_the_fix": {
             "started": 194,
             "of": 200,
             "median_ms": 7045,
             "p90_ms": 17866,
             "max_ms": 18695
+          },
+          "after_the_fix": {
+            "started": 194,
+            "of": 200,
+            "median_ms": 7042,
+            "p90_ms": 17844,
+            "max_ms": 18091
           }
         },
         "no_fault": {
@@ -1544,15 +1558,28 @@
             "p90_ms": 852,
             "max_ms": 856
           },
-          "after_the_fix": {
+          "first_version_of_the_fix": {
             "started": 200,
             "of": 200,
             "median_ms": 847,
             "p90_ms": 854,
             "max_ms": 862
+          },
+          "after_the_fix": {
+            "started": 200,
+            "of": 200,
+            "median_ms": 845,
+            "p90_ms": 850,
+            "max_ms": 854
           }
         },
-        "note": "the times are of the starts that came up"
+        "note": "the times are of the starts that came up",
+        "revisions": {
+          "v2.3.0": "c8545c1",
+          "before_the_fix": "this build without the fix",
+          "first_version_of_the_fix": "92681bd, which ended every unanswered request after 5 s",
+          "after_the_fix": "59f2a83, which ends the first one after 5 s and gives the next its full 20 s, so that a broker that is only slow still gets through"
+        }
       }
     },
     "relay_picture_gaps": {
@@ -1868,5 +1895,83 @@
     ],
     "cause": "four of the five wrote new programs and timed their first run. macOS asks Apple about each new program and holds it back for 3 s when there is no answer: during the first gate 65 of 1227 such looks took over 2.5 s, against 1 of about 1700 before 08:44 the same day. The fifth, TestScreenServeDetachHonorsWait, waited for a slot to be free that the next in line may take at once; it failed since the tests build the command with the race detector.",
     "repair": "1f61a7b: a new program is run once before its time counts, and the test waits for the lease that ends. No bound was changed."
+  },
+  "second_run": {
+    "commit": "59f2a83c99c56729a92f32d09ab94ee270c2509d",
+    "what": "every part ran once, and three of them failed, so tests of it had to be repaired",
+    "suites": [
+      {
+        "id": "quic-patch",
+        "exit": 0,
+        "seconds": 19,
+        "load": [
+          7.3,
+          8.3
+        ],
+        "recorded_at": "2026-12-24T19:54:00Z"
+      },
+      {
+        "id": "gate",
+        "exit": 0,
+        "seconds": 2021,
+        "load": [
+          6.9,
+          3.8
+        ],
+        "recorded_at": "2026-12-24T20:28:00Z"
+      },
+      {
+        "id": "all-tests",
+        "exit": 1,
+        "seconds": 1567,
+        "load": [
+          4.7,
+          4.5
+        ],
+        "recorded_at": "2026-12-24T20:54:28Z"
+      },
+      {
+        "id": "reentry-record",
+        "exit": 0,
+        "seconds": 157,
+        "load": [
+          5.0,
+          5.1
+        ],
+        "recorded_at": "2026-12-24T20:57:25Z"
+      },
+      {
+        "id": "browser",
+        "exit": 1,
+        "seconds": 67,
+        "load": [
+          6.5,
+          5.0
+        ],
+        "recorded_at": "2026-12-24T20:58:52Z"
+      },
+      {
+        "id": "worker",
+        "exit": 0,
+        "seconds": 31,
+        "load": [
+          5.6,
+          5.0
+        ],
+        "recorded_at": "2026-12-24T20:59:44Z"
+      }
+    ],
+    "failed": {
+      "all-tests, quiet": [
+        "TestPhysicalXcodebuildRunnerStopKillsProcessGroupAndTerminatesPostBarrier"
+      ],
+      "load tests, while other programs used this Mac (load 15 to 40)": {
+        "TestScreenServeDetachWithUI": "3 of 20",
+        "TestLendOfferHoldsNoCallerDescriptor": "1 of 20",
+        "TestLendGUIUnattendedPickerEndToEnd": "1 of 20"
+      }
+    },
+    "cause": "No product code. The iOS stop test took a process that the kernel was already taking down for one that had survived: in 520 stops 19 such grandchildren were still listed when Stop returned, all of them exiting, gone within 0.4 ms. The two --detach tests judged 2 s under the race detector while the Mac was busy (3.0 to 4.4 s). The page test let its page give up 150 ms after it opened, which can come before the host has joined the caller; the caller then has nothing to come back from. The browser suite passed all of its 141 tests, and the record did not recognise its last line.",
+    "repair": "d9f3197: the iOS test asks whether a process can still run, at the same moment; 2 s are judged without the race detector, now in the gate too; the page gives up after 3 s in that test; the record knows the line. No bound on the product was changed."
   }
 }
