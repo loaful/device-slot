@@ -117,3 +117,19 @@ func TestTheHandshakeOutlivesNewsOfThePeer(t *testing.T) {
 		}
 	}
 }
+
+// Nobody waits for the next tick once the room is let in, under forced relay
+// no more than in auto mode.
+func TestLettingTheRoomInDialsItAtOnce(t *testing.T) {
+	for mode, want := range map[Mode]int{RelayOnly: Classes, Auto: Classes, DirectOnly: 0} {
+		keys, _ := testKeys(t)
+		dials := 0
+		s := New(Config{Caller: true, Mode: mode, Keys: keys, Now: func() time.Duration { return time.Second },
+			Dial:        func(Class, uint64) Dialing { dials++; return Dialing{Cancel: func() {}} },
+			PathChanged: func(Class, int64) {}})
+		s.UseRoom()
+		if dials != want {
+			t.Errorf("mode %v: %d sockets dialed, want %d", mode, dials, want)
+		}
+	}
+}
