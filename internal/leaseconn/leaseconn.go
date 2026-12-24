@@ -381,7 +381,13 @@ func (c *Conn) quicConfig(k route.Class) *quic.Config {
 // Handshake makes the three connections over whatever route appears, and
 // commits the lease. After an error the lease has ended.
 func (c *Conn) Handshake(ctx context.Context) error {
+	c.mu.Lock()
+	if err := c.ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return err // Close may have joined everything already
+	}
 	c.wg.Add(1)
+	c.mu.Unlock()
 	defer c.wg.Done()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -600,7 +606,9 @@ func (c *Conn) end(cause tunnel.CloseCause) {
 		c.RecordCause(cause, tunnel.PhaseTeardown)
 		_ = c.CloseDataLane()
 		c.finish()
-		c.cancel()
+		c.mu.Lock()
+		c.cancel() // from here on no Handshake begins
+		c.mu.Unlock()
 		code := closeDone
 		if _, ok := c.TerminalNotice(); ok {
 			code = closeHeard

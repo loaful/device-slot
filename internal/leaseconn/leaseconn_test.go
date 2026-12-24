@@ -478,6 +478,21 @@ func TestLeavingConfirmsTheTerminalMessage(t *testing.T) {
 	}
 }
 
+// Close joins a handshake that runs and refuses one that comes later.
+func TestCloseMeetsAHandshake(t *testing.T) {
+	t.Parallel()
+	for range 40 {
+		p := newPair(t, lend.TransportAuto, nil)
+		p.add(t, newWire(tunnel.PathDirectLAN))
+		shook := make(chan error, 1)
+		go func() { shook <- p.caller.Handshake(context.Background()) }()
+		_ = p.caller.Close()
+		if err := <-shook; err == nil {
+			t.Fatal("a closed side made a lease")
+		}
+	}
+}
+
 func TestCloseDoesNotWaitForAStalledRoute(t *testing.T) {
 	t.Parallel()
 	p := newPair(t, lend.TransportRelay, nil)
