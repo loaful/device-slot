@@ -289,7 +289,9 @@ func (l *hostLane) watch(r *laneRun, tier PathClass) (captureEnd, startedCapture
 				if tier == PathDirect && !turn.IsZero() && now.Sub(turn) >= tierHold {
 					return captureLower, startedCapture{}
 				}
-				if tier == PathRelay && overloaded && l.h.src.differ(l.lane.Asked, PathRelay, PathSlow) {
+				// A sharper one that still starts is waited for: it ends as soon as
+				// it is up, and no other place would end it.
+				if tier == PathRelay && overloaded && sharper == nil && l.h.src.differ(l.lane.Asked, PathRelay, PathSlow) {
 					l.h.slow.Store(true)
 					return captureLower, startedCapture{}
 				}

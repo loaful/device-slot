@@ -1,9 +1,12 @@
 package screen
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -139,5 +142,91 @@ func TestAnOverloadOutlivesTheCapture(t *testing.T) {
 	}
 	if why := watch(overloadTimes); why != captureOver {
 		t.Fatalf("a slow lease changed its tier again: %v", why)
+	}
+}
+
+// movingLink is a link whose route a test changes.
+type movingLink struct {
+	tunnel.ScreenLink
+	path atomic.Value
+}
+
+func (l *movingLink) Path() tunnel.PathKind { return l.path.Load().(tunnel.PathKind) }
+func (l *movingLink) RTT() time.Duration    { return 0 }
+
+// pacedSub overflows when a test says so.
+type pacedSub struct {
+	hostSub
+	n atomic.Uint64
+}
+
+func (s *pacedSub) overflows() uint64        { return s.n.Load() }
+func (*pacedSub) SetCadence(_ time.Duration) {}
+
+type slowSource struct {
+	tieredSource
+	began, release chan struct{}
+	late           *lateCapture
+}
+
+func (*slowSource) pairs() bool { return true }
+func (s *slowSource) beside(context.Context, *tunnel.ScreenLane, uint64, PathClass) (hostCapture, error) {
+	close(s.began)
+	<-s.release
+	return s.late, nil
+}
+
+type lateCapture struct {
+	hostCapture
+	detached atomic.Bool
+}
+
+func (c *lateCapture) detach(uint64, envelope.Code) { c.detached.Store(true) }
+
+type stillCapture struct{ endingCapture }
+
+func (stillCapture) idle() (time.Time, bool) { return time.Time{}, false }
+
+// The relay turns out too slow while the sharper picture of a direct route that
+// is gone again still starts: the step down leaves no capture behind.
+func TestAnOverloadLeavesNoSharperCapture(t *testing.T) {
+	src := &slowSource{began: make(chan struct{}), release: make(chan struct{}), late: &lateCapture{}}
+	h := &HostScreen{src: src}
+	link := &movingLink{}
+	link.path.Store(tunnel.PathRelay)
+	sub := &pacedSub{}
+	l := &hostLane{h: h, lane: &tunnel.ScreenLane{Link: link}, ctx: t.Context()}
+	c := stillCapture{endingCapture{done: make(chan struct{})}}
+	got := make(chan captureEnd, 1)
+	go func() {
+		why, _ := l.watch(&laneRun{l: l, c: c, live: sub, onRelay: true}, l.below())
+		got <- why
+	}()
+	time.Sleep(3 * laneTick)
+	sub.n.Store(overloadTimes - 1)
+	time.Sleep(3 * laneTick)
+	link.path.Store(tunnel.PathDirectLAN)
+	select {
+	case <-src.began:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no sharper capture was started")
+	}
+	link.path.Store(tunnel.PathRelay)
+	time.Sleep(3 * laneTick)
+	sub.n.Store(overloadTimes)
+	time.AfterFunc(5*laneTick, func() { close(src.release) })
+	select {
+	case why := <-got:
+		if why != captureLower || !h.slow.Load() {
+			t.Fatalf("the relay's overload ended the capture with %v, slow %t", why, h.slow.Load())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the relay's picture did not step down")
+	}
+	l.aside.Wait()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.running) != 0 || !src.late.detached.Load() {
+		t.Fatalf("%d captures run that no lane serves", len(h.running))
 	}
 }
