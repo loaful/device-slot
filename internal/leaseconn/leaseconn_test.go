@@ -479,7 +479,37 @@ func TestLeavingConfirmsTheTerminalMessage(t *testing.T) {
 	}
 }
 
-// Close joins a handshake that runs and refuses one that comes later.
+// Close joins a handshake that runs.
+func TestCloseJoinsAHandshake(t *testing.T) {
+	t.Parallel()
+	began, release := make(chan struct{}), make(chan struct{})
+	p := newPair(t, lend.TransportAuto, func(c *Config) {
+		if c.Caller {
+			c.CheckFence = func(string, uint64) error {
+				close(began)
+				<-release
+				return nil
+			}
+		}
+	})
+	shook, closed := make(chan error, 1), make(chan struct{})
+	go func() { shook <- p.caller.Handshake(context.Background()) }()
+	<-began
+	go func() { _ = p.caller.Close(); close(closed) }()
+	<-p.caller.ctx.Done()
+	select {
+	case <-closed:
+		t.Error("Close left a handshake behind")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-shook; err == nil {
+		t.Error("a closed side made a lease")
+	}
+	<-closed
+}
+
+// A handshake that comes with Close or after it is joined or refused.
 func TestCloseMeetsAHandshake(t *testing.T) {
 	t.Parallel()
 	for range 40 {

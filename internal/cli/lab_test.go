@@ -49,6 +49,11 @@ type labConfig struct {
 	FrameEvery           time.Duration // default 33 ms
 	KeyBytes, DeltaBytes int           // default 24 and 4 KB, about 1 Mbit/s
 
+	// Of the direct tier alone, when they differ from the above.
+	HighKeyBytes, HighDeltaBytes int
+	Launch, Encode               time.Duration // of the phone's screen server, until it listens and until its first frame
+	OneEncoder                   bool          // the phone runs no second encoder
+
 	CleanupDelay time.Duration // of each verification of the screen's cleanup
 	AtVideo      func()        // when the Host has opened the capture
 
@@ -178,6 +183,8 @@ func beginLab(t testing.TB, cfg labConfig) *lab {
 	}
 	l.dev = startLabDevice(t, &labDevice{
 		frameEvery: cfg.FrameEvery, keyBytes: cfg.KeyBytes, deltaBytes: cfg.DeltaBytes,
+		highKeyBytes: cfg.HighKeyBytes, highDeltaBytes: cfg.HighDeltaBytes,
+		launch: cfg.Launch, encode: cfg.Encode, oneEncoder: cfg.OneEncoder,
 		cleanupDelay: cfg.CleanupDelay, atVideo: cfg.AtVideo,
 	})
 	l.sinks = &labSinks{addr: l.dev.ln.Addr().String()}
