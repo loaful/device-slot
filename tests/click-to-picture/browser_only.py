@@ -36,7 +36,7 @@ def lease(binary, stream):
                     raise RuntimeError("screen ui ended")
                 found = re.search(r'"(http://127[^"]+#boot=[^"]+)"', line)
                 page = found and found.group(1)
-            r = subprocess.run(["node", f"{HERE}/press.mjs"], env={**os.environ, "URL": page}, capture_output=True, text=True, timeout=600)
+            r = subprocess.run(["node", os.path.join(HERE, "press.mjs")], env={**os.environ, "URL": page}, capture_output=True, text=True, timeout=600)
             return json.loads(r.stdout or json.dumps({"error": r.stderr[-400:]}))
         finally:
             ui.send_signal(signal.SIGINT)

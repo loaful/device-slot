@@ -9,7 +9,7 @@ the display, on a real phone that another Mac lends, and splits it into stages:
 | `phone_encoder` | | the last byte of the changed picture is back at the Host |
 | `network` | | the picture's WebSocket message is in the page |
 | `decode` | | `VideoDecoder` gives the frame |
-| `draw` | | the display shows the new colour |
+| `draw` | | the display shows the new colour, on this picture or a later one |
 
 Nothing in the product is changed for it, and nothing reads pixels in the page
 while a press is timed. The colours of the decoded frames are looked up after
@@ -38,10 +38,14 @@ the presses, with a second decoder.
    see that it is unlocked, and install the marker app.
 3. Run a copy of this folder, not the folder itself: each lease loads the
    scripts again, so an edit during a run would change the later leases.
-   `run.py candidates.jsonl 4 base=./ds worker-canvas=./ds-worker low-latency=./ds,low-latency:int=1 …`
+   `PRESSES=60 run.py /tmp/…/candidates.jsonl 4 base=./ds worker-canvas=./ds-worker low-latency=./ds,low-latency:int=1 operating-rate=./ds,operating-rate:int=120`,
+   then `PRESSES=60 SWIPE_S=8 run.py /tmp/…/final.jsonl 4 before=./ds after=…`.
 4. `report.py candidates.jsonl` prints the verdicts;
    with the final run and the notes it writes `docs/evidence/click-to-picture.json`.
+   It holds the rules, and writes nothing for an arm that is not what its name
+   says or has fewer than 100 presses.
 5. Uninstall the marker app, give the phone back, and remove the scratch folders.
 
-The log of a run names the devices and holds the borrower's addresses. Keep it
-out of the repository; only the report goes in.
+The log of a run names the devices and holds the borrower's addresses, so
+`run.py` does not write it into a repository. Only the report goes in, and it can
+hold no other texts than the few it knows.

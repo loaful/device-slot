@@ -90,7 +90,7 @@ const hookId = await send("Page.addScriptToEvaluateOnNewDocument", { source: hoo
 await send("Fetch.enable", { patterns: [{ urlPattern: "*.js", requestStage: "Response" }] });
 await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
 await send("Page.navigate", { url: env.URL });
-const out = { browser: (await send("Browser.getVersion")).product, asked: presses };
+const out = { press_ms: PRESS_MS, browser: (await send("Browser.getVersion")).product, asked: presses };
 let probe = null;
 try {
   for (const end = Date.now() + 30_000; ; await sleep(100)) {
@@ -156,7 +156,7 @@ try {
   out.colours = await atDecoder(async (l) => {
     const seen = [];
     const c = new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true });
-    const VD = Object.getPrototypeOf(VideoDecoder);
+    const VD = Object.getPrototypeOf(VideoDecoder), Chunk = Object.getPrototypeOf(EncodedVideoChunk);
     const d = new VD({
       output: (f) => {
         c.drawImage(f, f.displayWidth / 2, f.displayHeight * 0.2, 1, 1, 0, 0, 1, 1);
@@ -167,7 +167,7 @@ try {
     });
     d.configure(l.config);
     const first = l.chunks.findIndex((k) => k.type === "key");
-    for (const k of l.chunks.slice(first)) d.decode(new EncodedVideoChunk({ type: k.type, timestamp: k.ts, data: k.data }));
+    for (const k of l.chunks.slice(first)) d.decode(new Chunk({ type: k.type, timestamp: k.ts, data: k.data }));
     await d.flush();
     d.close();
     return seen;

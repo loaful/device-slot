@@ -5,22 +5,7 @@
     report.py CANDIDATES.jsonl          prints the verdicts only
 
 CANDIDATES has the arms `base` and one per candidate; FINAL has `before` and
-`after`. NOTES.json is copied in front (device, commit, setup).
-
-The rules, fixed before the recording:
-- A lease counts as a whole or not at all. `fault` in run.py says when not: it
-  goes by how the lease went (one capture of one size on the direct path, no
-  error in the page, clocks that agree within 3 ms), never by its times. Such a
-  lease is in `leases_left_out` with its reason, and another takes its place.
-- Every press of a lease that counts is counted. One whose picture did not come
-  before the next press is in `missed`.
-- A median is the mean of the two middle values; the 99th percentile is the
-  value at rank ceil(0.99 n).
-- A candidate's gain is taken over the stages it can change: phone_encoder for
-  an encoder option, decode + draw for the page. The other stages are the same
-  code in both arms, so their noise is not its gain. The gain of the whole
-  press stands beside it.
-- A candidate stays for a gain of 10 ms at the median or the 99th percentile.
+`after`. NOTES.json holds the few facts that `NOTES` below allows.
 """
 import json
 import math
@@ -28,8 +13,42 @@ import random
 import re
 import sys
 
+RULES = [
+    "The rules were fixed, in tests/click-to-picture, before the recording.",
+    "A lease counts as a whole or not at all: it ran one capture of one size on the direct path, with no error in the page, a "
+    "whole log, and clocks that agree within 3 ms. It is never left out for its times. leases_left_out has the others, and "
+    "another lease takes the place of each.",
+    "A candidate that is to stay, or the after, must not have lost more leases to an error in the page or a changed capture "
+    "than what it is compared with. Otherwise nothing is written.",
+    "Every press that the driver made in a lease that counts is counted. One whose picture did not come before the next press, "
+    "or cannot be told from another, is in missed. In total_ms_p50 and total_ms_p99 it takes as long as the time to the next press.",
+    "A median is the mean of the two middle values, and the 99th percentile is the value at rank ceil(0.99 n).",
+    "A candidate's gain is taken over the stages that it can change: phone_encoder for an encoder option, decode + draw for the "
+    "page. The other stages are the same code in both arms, so their noise is not its gain. whole_press_gain stands beside it.",
+    "A gain is taken twice, with the missed presses as slow as the time to the next press and without them, and the smaller one holds.",
+    "A candidate stays for a gain of 10 ms at the median or at the 99th percentile.",
+    "gain_..._95 is where the gain lies in 95 of 100 draws of as many presses from the same ones.",
+    "decode ends when the first picture with the new colour leaves the decoder, and draw when the display shows that colour. If "
+    "the page shows a later picture instead, the wait for it is in draw.",
+    "before is the released code. Hooks at the page's edges and a recorder in front of the Host's adb server time it.",
+]
 STAGES = ("input", "phone_encoder", "network", "decode", "draw")
 CHANGES = {"worker-canvas": ("decode", "draw"), "low-latency": ("phone_encoder",), "operating-rate": ("phone_encoder",)}
+BLAME = ("page_error", "capture_changed")  # what a candidate itself can cause
+LEAST = 100
+OPTION = r"[a-z-]+:int=\d{1,5}"
+# Every string that the file may hold. Anything else stops the writing.
+CLOSED = [re.compile(p) for p in (
+    r"\d{3,4}x\d{3,4}", rf"{OPTION}(,{OPTION})*", "insertable-stream-video|bitmap-canvas|worker-canvas", "direct_lan",
+    "not_lent|browser_failed|page_error|capture_changed|log_incomplete|clock_moved|not_direct", "|".join(STAGES), "|".join(CHANGES),
+)]
+NOTES = {
+    "device": lambda v: v == "Pixel 9", "android": lambda v: v in range(10, 30), "browser": lambda v: re.fullmatch(r"Chrome \d{3}", v),
+    "display_hz_browser": lambda v: v in (60, 120), "commit": lambda v: re.fullmatch("[0-9a-f]{40}", v),
+    "recordings_set_aside": lambda v: all(
+        set(x) == {"reason", "leases"} and type(x["leases"]) is int
+        and x["reason"] in ("recorder_ended_before_the_cleanup", "browser_lost_and_clock_jump", "fault_in_the_split", "usb_dropped") for x in v),
+}
 
 
 def median(v):
@@ -48,35 +67,44 @@ def r1(x):
 
 def load(path):
     arms = {}
-    for line in open(path):
-        r = json.loads(line)
-        arms.setdefault(r["arm"], []).append(r)
+    with open(path) as f:
+        for line in f:
+            r = json.loads(line)
+            arms.setdefault(r["arm"], []).append(r)
     return arms
 
 
-def left_out(leases):
-    return [r["fault"] for r in leases if r["fault"]]
+def counted(leases):
+    return [r for r in leases if not r["fault"]]
 
 
-def presses(leases):
-    return [p for r in leases for p in r["presses"]]
+def took(leases, stages, missed=True):
+    """What `stages` took together at every press, a missed one as long as it was waited for."""
+    out = []
+    for r in counted(leases):
+        out += [sum(p[s] for s in stages) for p in r["presses"]]
+        out += [r["browser"]["press_ms"]] * len(r["missed"]) if missed else []
+    return out
 
 
 def summary(leases):
-    ps = presses(leases)
-    good = [r for r in leases if not r["fault"]]
-    size = sorted({f"{h['w']}x{h['h']}" for r in good for h in r["host"] if h["k"] == "size"})
+    good = counted(leases)
+    ps = [p for r in good for p in r["presses"]]
+    total = took(leases, ("total",))
     out = {
-        "presses": len(ps), "missed": sum(len(r["missed"]) for r in leases), "leases": len(good), "leases_left_out": left_out(leases),
-        "total_ms_p50": r1(median([p["total"] for p in ps])), "total_ms_p99": r1(p99([p["total"] for p in ps])),
+        "presses": len(ps), "missed": sum(len(r["missed"]) for r in good), "leases": len(good),
+        "leases_left_out": [r["fault"] for r in leases if r["fault"]],
+        "total_ms_p50": r1(median(total)), "total_ms_p99": r1(p99(total)),
         "stages_ms_median": {s: r1(median([p[s] for p in ps])) for s in STAGES},
         "stages_ms_p99": {s: r1(p99([p[s] for p in ps])) for s in STAGES},
-        "picture": size, "codec_options": sorted({h["codec_options"] for r in good for h in r["host"] if h["k"] == "launch"}),
+        "picture": sorted({f"{h['w']}x{h['h']}" for r in good for h in r["host"] if h["k"] == "size"}),
+        "codec_options": sorted({h["codec_options"] for r in good for h in r["host"] if h["k"] == "launch"}),
         "renderer": sorted({r["browser"]["renderer"] for r in good}), "paths": sorted({r["path"] for r in good}),
         "picture_bytes_median": round(median([p["bytes"] for p in ps])),
         "clock_error_ms_max": r1(max(c["rtt_ns"] for r in good for c in r["clock"]) / 2e6),
         "leases_on_a_busy_mac": sum(not r["quiet"] for r in good),
-        "idle_percent_here_and_there": [r1(median([r["idle_percent"][i] for r in good])) for i in (0, 1)],
+        "idle_percent_browser_mac": [r1(r["idle_percent"][0]) for r in good],
+        "idle_percent_host_mac": [r1(r["idle_percent"][1]) for r in good],
     }
     parts = [p for p in ps if "app" in p]
     if parts:
@@ -85,59 +113,100 @@ def summary(leases):
         # injection of the event, and the encoder.
         out["phone_ms_median"] = {"app": r1(median([p["app"] for p in parts])), "compose": r1(median([p["compose"] for p in parts])),
                                   "cable_inject_encode": r1(median([p["phone_encoder"] - p["app"] - p["compose"] for p in parts]))}
-    fps = [r["browser"]["swipe_fps"] for r in good if r["browser"].get("swipe_fps")]
+    fps = [r["browser"]["swipe_fps"] for r in good if r["browser"].get("swipe_fps") is not None]
     if fps:
         out.update(swipe_fps_median=r1(median(fps)), swipes=len(fps))
     return out
 
 
-def gains(base, arm, stages):
-    took = lambda leases: [sum(p[s] for s in stages) for p in presses(leases)]
-    a, b = took(base), took(arm)
-    return r1(median(a) - median(b)), r1(p99(a) - p99(b))
+def gain(base, arm, stages, of):
+    """The smaller of the gains with and without the missed presses, in the precision that the file and the verdict use."""
+    return round(min(of(took(base, stages, m)) - of(took(arm, stages, m)) for m in (True, False)), 3)
 
 
 def spread(base, arm, stages, of):
-    """Where the gain lies in 95 of 100 draws of as many presses from the same ones."""
-    took = lambda leases: [sum(p[s] for s in stages) for p in presses(leases)]
-    a, b, rnd = took(base), took(arm), random.Random(1)
+    a, b, rnd = took(base, stages), took(arm, stages), random.Random(1)
     v = sorted(of(rnd.choices(a, k=len(a))) - of(rnd.choices(b, k=len(b))) for _ in range(2000))
     return [r1(v[50]), r1(v[1949])]
 
 
+def blamed(leases):
+    return sum(r["fault"] in BLAME for r in leases)
+
+
 def candidates(arms):
-    base, out = [r for r in arms["base"] if not r["fault"]], []
+    base, out = arms["base"], []
     for name, leases in arms.items():
         if name == "base":
             continue
-        p50, p99_ = gains(base, leases, CHANGES[name])
-        t50, t99 = gains(base, leases, STAGES)
-        s = summary(leases)
-        out.append({"id": name, "presses": s["presses"], "kept": p50 >= 10 or p99_ >= 10, "gain_p50_ms": p50, "gain_p99_ms": p99_,
-                    "gain_p50_ms_95": spread(base, leases, CHANGES[name], median), "gain_p99_ms_95": spread(base, leases, CHANGES[name], p99),
-                    "gain_over": list(CHANGES[name]), "whole_press_gain_p50_ms": t50, "whole_press_gain_p99_ms": t99, **s})
+        of, s = CHANGES[name], summary(leases)
+        p50, p99_ = gain(base, leases, of, median), gain(base, leases, of, p99)
+        kept = p50 >= 10 or p99_ >= 10
+        if kept and blamed(leases) > blamed(base):
+            raise SystemExit(f"undecided: {name} gains, but lost more leases than base to what it may cause itself")
+        out.append({"id": name, "presses": s["presses"], "kept": kept, "gain_p50_ms": p50, "gain_p99_ms": p99_,
+                    "gain_p50_ms_95": spread(base, leases, of, median), "gain_p99_ms_95": spread(base, leases, of, p99),
+                    "gain_over": list(of), "whole_press_gain_p50_ms": gain(base, leases, ("total",), median),
+                    "whole_press_gain_p99_ms": gain(base, leases, ("total",), p99), **s})
     # The same code against itself says how much of a gain is chance.
-    halves = {s: gains(base[::2], base[1::2], CHANGES[s]) for s in arms if s != "base"}
-    return {"base": summary(base), "candidates": out, "base_against_itself_ms": {k: {"p50": a, "p99": b} for k, (a, b) in halves.items()}}
+    good = counted(base)
+    alone = {n: {"p50": gain(good[::2], good[1::2], CHANGES[n], median), "p99": gain(good[::2], good[1::2], CHANGES[n], p99)}
+             for n in arms if n != "base" and len(good) > 1}
+    return {"base": summary(base), "candidates": out, "base_against_itself_ms": alone}
+
+
+def check(c, before, after):
+    """Stops when an arm is not what its name says, or has too little."""
+    by = {x["id"]: x for x in c["candidates"]}
+    if set(by) != set(CHANGES):
+        raise SystemExit(f"not written: the candidates are {sorted(by)}")
+    for name, s in {"base": c["base"], "before": before, "after": after, **by}.items():
+        if s["presses"] < LEAST or len(s["picture"]) != 1 or s["picture"] != c["base"]["picture"] or len(s["codec_options"]) != 1:
+            raise SystemExit(f"not written: {name} has {s['presses']} presses, {s['picture']}, {s['codec_options']}")
+        if name == "after":
+            continue  # whatever was kept
+        extra = [o.split(":")[0] for o in s["codec_options"][0].split(",")[1:]]
+        if extra != ([name] if CHANGES.get(name) == ("phone_encoder",) else []) or (s["renderer"] == ["worker-canvas"]) != (name == "worker-canvas"):
+            raise SystemExit(f"not written: {name} ran with {extra} and {s['renderer']}")
+    for name, s in ("before", before), ("after", after):
+        if s.get("swipes") != s["leases"]:
+            raise SystemExit(f"not written: {name} has {s.get('swipes')} swipes in {s['leases']} leases")
+
+
+def closed(value, at="file"):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            closed(v, k)
+    elif isinstance(value, list):
+        for v in value:
+            closed(v, at)
+    elif isinstance(value, str) and not any(p.fullmatch(value) for p in CLOSED):
+        raise SystemExit(f"not written: {at} holds a text that it may not")
 
 
 def main():
     c = candidates(load(sys.argv[1]))
     if len(sys.argv) == 2:
         for x in c["candidates"]:
-            print(x["id"], "kept" if x["kept"] else "not kept", x["gain_p50_ms"], x["gain_p99_ms"], x["presses"], "presses", x["picture"], x["codec_options"])
-        print("base against itself", c["base_against_itself_ms"])
+            print(x["id"], "kept" if x["kept"] else "not kept", x["gain_p50_ms"], x["gain_p50_ms_95"], x["gain_p99_ms"], x["gain_p99_ms_95"],
+                  x["presses"], "presses", x["missed"], "missed", x["leases_left_out"], x["picture"], x["codec_options"])
+        print("base", c["base"]["presses"], "presses", c["base"]["missed"], "missed", c["base"]["leases_left_out"], "against itself", c["base_against_itself_ms"])
         return
     final = load(sys.argv[2])
-    out = {**json.load(open(sys.argv[3])), "before": summary(final["before"]), "after": summary(final["after"]),
-           "candidates": c["candidates"], "candidates_base": c["base"], "base_against_itself_ms": c["base_against_itself_ms"],
-           "rules": [" ".join(x.split()) for x in __doc__.split("recording:\n- ")[1].split("\n- ")]}
-    text = json.dumps(out, indent=1) + "\n"
-    # No address, URL, path of a home, or serial number of a phone leaves with it.
-    found = re.search(r"\d+\.\d+\.\d+\.\d+|[a-z]+://|/Users/|/tmp/|\b(?=[0-9A-Z]*\d)(?=[0-9A-Z]*[A-Z])[0-9A-Z]{10,}\b|sl-[0-9a-f]{8}", text)
-    if found:
-        raise SystemExit(f"not written: it holds {found.group(0)!r}")
-    open(sys.argv[4], "w").write(text)
+    if blamed(final["after"]) > blamed(final["before"]):
+        raise SystemExit("undecided: after lost more leases than before to what it may cause itself")
+    before, after = summary(final["before"]), summary(final["after"])
+    check(c, before, after)
+    out = {"before": before, "after": after, "candidates": c["candidates"], "candidates_base": c["base"],
+           "base_against_itself_ms": c["base_against_itself_ms"]}
+    closed(out)
+    with open(sys.argv[3]) as f:
+        notes = json.load(f)
+    if set(notes) != set(NOTES) or not all(NOTES[k](v) for k, v in notes.items()):
+        raise SystemExit("not written: the notes hold what they may not")
+    text = json.dumps({**notes, **out, "rules": RULES}, indent=1) + "\n"
+    with open(sys.argv[4], "w") as f:
+        f.write(text)
 
 
 if __name__ == "__main__":

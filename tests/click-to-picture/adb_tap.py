@@ -24,8 +24,8 @@ import threading
 import time
 
 OPTIONS = b"video_codec_options=i-frame-interval:int=4"  # the direct tier's
-LISTEN, ADB, LOG = int(sys.argv[1]), int(sys.argv[2]), open(sys.argv[3], "a", buffering=1)
-EXTRA = sys.argv[4].encode() if len(sys.argv) > 4 else b""
+LISTEN = ADB = LOG = None
+EXTRA = b""
 lock = threading.Lock()
 
 
@@ -76,6 +76,38 @@ class Frames:
             self.first = now
 
 
+class Touches:
+    """Reads what goes into scrcpy's control socket, message by message."""
+
+    # The lengths of the messages that device-slot sends (internal/screen/scrcpy_proto.go).
+    LENGTH = {0: 14, 2: 32, 3: 21, 4: 2, 17: 1}
+
+    def __init__(self):
+        self.buf, self.lost = bytearray(), False
+
+    def feed(self, data, now):
+        if self.lost:
+            return
+        self.buf += data
+        while self.buf:
+            kind = self.buf[0]
+            if kind == 1:  # text
+                if len(self.buf) < 5:
+                    return
+                n = 5 + struct.unpack(">I", self.buf[1:5])[0]
+            else:
+                n = self.LENGTH.get(kind)
+            if n is None:
+                self.lost = True
+                note(k="lost", t=now, kind=kind)
+                return
+            if len(self.buf) < n:
+                return
+            if kind == 2:
+                note(k="touch", t=now, action=self.buf[1])
+            del self.buf[:n]
+
+
 def down(up, client, state):
     frames = None
     try:
@@ -108,14 +140,14 @@ def serve(client):
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     state = {"scrcpy": False, "okay": 0}
     threading.Thread(target=down, args=(up, client, state), daemon=True).start()
-    buf, raw = bytearray(), False
+    buf, raw, touches = bytearray(), False, Touches()
     try:
         while data := client.recv(1 << 16):
             now = time.monotonic_ns()
             if raw:
                 up.sendall(data)
-                if state["scrcpy"] and data[0] == 2:
-                    note(k="touch", t=now, action=data[1])
+                if state["scrcpy"]:
+                    touches.feed(data, now)
                 continue
             buf += data
             while not raw and len(buf) >= 4:
@@ -132,6 +164,8 @@ def serve(client):
                 up.sendall(b"%04x" % len(service) + service)
             if raw and buf:
                 up.sendall(buf)
+                if state["scrcpy"]:
+                    touches.feed(buf, now)
     except OSError:
         pass
     finally:
@@ -141,11 +175,19 @@ def serve(client):
             pass
 
 
-sock = socket.socket()
-sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-sock.bind(("127.0.0.1", LISTEN))
-sock.listen(64)
-print("listening", flush=True)
-while True:
-    conn, _ = sock.accept()
-    threading.Thread(target=serve, args=(conn,), daemon=True).start()
+def main():
+    global LISTEN, ADB, LOG, EXTRA
+    LISTEN, ADB, LOG = int(sys.argv[1]), int(sys.argv[2]), open(sys.argv[3], "a", buffering=1)
+    EXTRA = sys.argv[4].encode() if len(sys.argv) > 4 else b""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", LISTEN))
+    sock.listen(64)
+    print("listening", flush=True)
+    while True:
+        conn, _ = sock.accept()
+        threading.Thread(target=serve, args=(conn,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()

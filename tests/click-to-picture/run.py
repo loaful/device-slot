@@ -39,9 +39,10 @@ URL = f"http://127.0.0.1:{BROKER}/slot"
 STAGES = ("input", "phone_encoder", "network", "decode", "draw")
 COLOURS = {"red": (208, 32, 32), "green": (32, 160, 32), "blue": (32, 64, 208), "yellow": (208, 192, 32)}
 ORDER = list(COLOURS)
+PHONE = "/%s/ && /model:%s / {print $1}" % ("usb:" if HOST else "^emulator-5554 ", MODEL)
 REMOTE = (f"cd {DIR} && export PATH=/opt/homebrew/bin:$PATH && "
           # A phone can leave adb's list for a moment.
-          f"for i in $(seq 1 30); do S=$(adb devices -l | awk '/{"usb:" if HOST else "^emulator-5554 "}/ && /model:{MODEL} /{{print $1}}'); [ -n \"$S\" ] && break; sleep 1; done; ")
+          f"for i in $(seq 1 30); do S=$(adb devices -l | awk '{PHONE}'); [ -n \"$S\" ] && break; sleep 1; done; ")
 
 
 def colour(rgb):
@@ -140,11 +141,29 @@ def between(points, at):
     return x + (y - x) * (at - a) / (b - a) if b != a else x
 
 
-def split_page(b):
+def pictures(b):
+    """Which WebSocket record each decoded chunk came in: {chunk's ts: record}.
+
+    The page may drop a record before its decoder. A chunk that could have come
+    in more than one record is left out, and its press is missed.
+    """
+    came, i = {}, 0
+    for f in b["feed"]:
+        same = [j for j in range(i, len(b["ws"])) if b["ws"][j]["id"] == f["id"] and b["ws"][j]["t"] <= f["t"] + 1]
+        if len(same) == 1:
+            came[f["ts"]] = b["ws"][same[0]]
+        if same:
+            i = same[-1] + 1
+    return came
+
+
+def split_page(b, wanted=None):
     """What the browser's log says of each press, in milliseconds of this Mac's clock.
 
-    A press's picture is the first one decoded after it that shows the next
-    colour. Returns the presses, and those of which some part did not show.
+    `wanted` has the colour that the phone took on at each press. Without it, it
+    is the one after the colour on the display. A press's picture is the first
+    one decoded after it with that colour. Returns the presses, and those of
+    which some part did not show.
     """
     downs = b["down"]
     ends = [(downs[0], b["clock"][0]), (downs[-1], b["clock"][1])]
@@ -152,21 +171,13 @@ def split_page(b):
     shown = [(s["t"] / 1e6, colour(s["rgb"])) for s in b["shown"]]
     colours = {c["ts"]: colour(c["rgb"]) for c in b["colours"] if "rgb" in c}
     outs = {o["ts"]: page(o["t"]) for o in b["out"]}
-    # Each chunk goes with the record it came in: same kind, same order, and the
-    # same length but for parameter sets.
-    came, i = {}, 0
-    for f in b["feed"]:
-        while i < len(b["ws"]) and (b["ws"][i]["key"] != f["key"] or (not f["key"] and b["ws"][i]["n"] != f["n"])):
-            i += 1
-        if i < len(b["ws"]):
-            came[f["ts"]] = b["ws"][i]
-            i += 1
+    came = pictures(b)
     rows, missed = [], []
     for n, d in enumerate(downs):
         at = page(d)
-        until = page(downs[n + 1]) if n + 1 < len(downs) else at + int(os.environ.get("PRESS_MS", 1400))
+        until = page(downs[n + 1]) if n + 1 < len(downs) else at + b["press_ms"]
         before = [c for t, c in shown if t < at]
-        want = ORDER[(ORDER.index(before[-1]) + 1) % 4] if before else None
+        want = wanted[n] if wanted else ORDER[(ORDER.index(before[-1]) + 1) % 4] if before else None
         ts = next((t for t in sorted(outs) if at < outs[t] < until and colours.get(t) == want), None)
         seen = next((t for t, c in shown if at < t < until and c == want), None)
         if ts is None or seen is None or ts not in came:
@@ -175,6 +186,8 @@ def split_page(b):
         w = came[ts]
         rows.append({"n": n, "at": at, "until": until, "came": page(w["t"]), "pts": w["pts"], "bytes": w["n"],
                      "decode": round(outs[ts] - page(w["t"]), 3), "draw": round(seen - outs[ts], 3), "total": round(seen - at, 3)})
+    # A press that the driver made and the page never saw is missed as well.
+    missed += [{"n": n, "colour": None, "decoded": None, "shown": None} for n in range(len(downs), b["asked"])]
     return rows, missed
 
 
@@ -189,12 +202,19 @@ def split(r):
     for line in r["phone"]:
         w = line.split()
         if w and w[0] in ("press", "draw"):
-            phone.setdefault(int(w[1]), {}).update({w[k]: int(w[k + 1]) for k in range(2, len(w) - 1, 2)})
+            phone.setdefault(int(w[1]), {"press": int(w[1])}).update({w[k]: int(w[k + 1]) for k in range(2, len(w) - 1, 2)})
     # Every touch of the lease is a press in the phone's log, a swipe's too, so
-    # the two go together in their order when the phone has them all.
+    # the two go together in their order when the phone has them all. The app
+    # changes its colour with every press, whether or not a picture shows it.
     logged = [phone[k] for k in sorted(phone)]
-    marks = dict(zip(touches, logged)) if len(logged) == len(touches) else {}
-    seen, missed = split_page(r["browser"])
+    b = r["browser"]
+    marks, wanted = {}, None
+    if len(logged) == len(touches) and all("event_us" in m for m in logged):
+        marks = dict(zip(touches, logged))
+        downs = [d + b["clock"][0] for d in b["down"]] + [float("inf")]
+        of = [next((marks[t] for t in touches if d - 5 < t < e), None) for d, e in zip(downs, downs[1:])]
+        wanted = [m and ORDER[m["press"] % 4] for m in of]
+    seen, missed = split_page(b, wanted)
     gone = {m["n"] for m in missed}
     rows = []
     for p in seen:
@@ -228,12 +248,14 @@ def fault(r):
     clocks = [c["offset_ns"] for c in r["clock"]]
     if r.get("error") and not b:
         return "not_lent"
-    if "swipe_fps" not in b and "colours" not in b:
+    if b.get("error") or any(not b.get(k) for k in ("down", "ws", "feed", "out", "colours", "shown", "clock")):
         return "browser_failed"
     if b.get("errors"):
         return "page_error"
     if sum(h["k"] == "launch" for h in host) != 1 or len({(h["w"], h["h"]) for h in host if h["k"] == "size"}) != 1:
         return "capture_changed"
+    if any(h["k"] == "lost" for h in host):
+        return "log_incomplete"
     if len(clocks) != 2 or abs(clocks[1] - clocks[0]) > 3e6:
         return "clock_moved"
     if r.get("path") != "direct_lan" and HOST:
@@ -253,6 +275,8 @@ def quiet():
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so that the lease still ends below
     path, wanted = sys.argv[1], int(sys.argv[2])
+    if subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(path)), "rev-parse"], capture_output=True).returncode == 0:
+        raise SystemExit("OUT names the devices and their addresses: it does not go into a repository")
     arms = []
     for a in sys.argv[3:]:
         name, rest = a.split("=", 1)
