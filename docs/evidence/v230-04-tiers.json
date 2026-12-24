@@ -3,7 +3,32 @@
   "commit": "f2af0f4c433e8d187a78dbf02fc5e2c231cf9289",
   "where": "TestPictureTiers of the commit on a second Mac that was about 75 percent idle; on the Mac the code was written on other work left the times without meaning",
   "hold_ms": 800,
-  "hold_why": "It was 700 ms. The selector sees a stall of 650 ms as up to 790 ms of silence: up to one 50 ms ping interval before it, one after it, and a round trip of 40 ms. TestNoPhaseOfAShortStallEndsTheHold tries 60 combinations of phase and round trip: 700 ms gives the picture up in 35 of them, 750 ms in 15, 780 ms in 6, 800 ms in none. Now that the restart takes 0.25 s on a Pixel 9 and not 1.39 s, the hold is the largest part of the gap, so it is no longer than those stalls need",
+  "hold_why": "It was 700 ms. The selector sees a stall of 650 ms as up to 790 ms of silence: up to one 50 ms ping interval before it, one after it, and a round trip of 40 ms. hold_sweep has what a shorter hold does. Now that the restart takes 0.25 s on a Pixel 9 and not 1.39 s, the hold is the largest part of the gap, so it is no longer than those stalls need",
+  "hold_sweep": {
+    "what": "TestNoPhaseOfAShortStallEndsTheHold in internal/route, a simulation without real time: a 650 ms stall at 20 phases and round trips of 2, 10 and 40 ms, with pictureHold in route.go set to each value in turn. The test in the repository runs the value in use",
+    "each": [
+      {
+        "hold_ms": 700,
+        "runs": 60,
+        "encoder_given_up": 35
+      },
+      {
+        "hold_ms": 750,
+        "runs": 60,
+        "encoder_given_up": 15
+      },
+      {
+        "hold_ms": 780,
+        "runs": 60,
+        "encoder_given_up": 6
+      },
+      {
+        "hold_ms": 800,
+        "runs": 60,
+        "encoder_given_up": 0
+      }
+    ]
+  },
   "up": {
     "runs": 6,
     "gap_ms": [
