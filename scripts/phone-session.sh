@@ -17,29 +17,31 @@
 # OLD         the released device-slot (default: the installed one)
 #
 # The rows go into docs/evidence as they are done. No program here starts, stops
-# or restarts an adb server: adb is asked only when a server of its version runs,
-# and is given it by address, so that it starts none. The network of neither Mac is touched.
+# or restarts an adb server: scripts/adb-socket.py takes the place of adb. The
+# network of neither Mac is touched.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 export WORK=${WORK:-/tmp/agent-scratch/ds-phone-session}
 : "${PHONE_HOST:?the ssh name of the other Mac}"
-LIMIT_MIN=60
+LIMIT=3600
 say() { echo "$(date +%T) $*"; }
 die() { say "STOP: $*"; exit 1; }
-far() { ssh -o BatchMode=yes -o ConnectTimeout=8 -o ControlPath=none "$PHONE_HOST" 'export PATH=/opt/homebrew/bin:$PATH; adb() { [ "$(printf 000chost:version | nc -w 2 127.0.0.1 5037)" = "OKAY0004$(printf %04x "$(command adb version | sed -n "1s/.*1[.]0[.]//p")")" ] || return 1; command adb -L tcp:127.0.0.1:5037 "$@"; }; S=$(adb devices -l | awk "/usb:/ && /model:Pixel_9 /{print \$1}"); '"$1"; }
+far() { ssh -o BatchMode=yes -o ConnectTimeout=8 -o ControlPath=none "$PHONE_HOST" "$1"; }
+far_adb() { far "python3 -I - $*" < "$root/scripts/adb-socket.py"; } # no adb program runs there
+far_shell() { far_adb "-s $PHONE_SERIAL shell '$1'"; }
 broker() { python3 -I -c 'import json,os;print(json.load(open(os.path.expanduser("~/.device-slot/lend/config.json")))["brokers"][0])'; }
 
 serials() {
-  PHONE_SERIAL=$(far 'echo "$S"') || die "the other Mac does not answer"
+  PHONE_SERIAL=$(far_adb devices -l | awk '/usb:/ && /model:Pixel_9 / {print $1}')
   [ -n "$PHONE_SERIAL" ] || die "no Pixel 9 on USB there, or no adb server runs"
   PHONE_BROKER=$(broker)
   export PHONE_SERIAL PHONE_BROKER
 }
 
-fits() { # fits MINUTES: whether a part of that length still ends within the limit
+fits() { # fits MINUTES: whether a part that may take so long ends within the limit
   [ -f "$WORK/began" ] || date +%s > "$WORK/began"
-  local gone=$((($(date +%s) - $(cat "$WORK/began")) / 60))
-  [ $((gone + $1)) -le $LIMIT_MIN ] || die "$gone minutes are gone, and the next part takes $1"
+  local gone=$(($(date +%s) - $(cat "$WORK/began")))
+  [ $((gone + $1 * 60)) -le $LIMIT ] || die "$gone seconds are gone, and the next part may take $1 minutes"
 }
 
 prepare() {
@@ -71,25 +73,26 @@ with open(p,"rb") as f:
 print("NOT READY: adb there, last ten minutes:" if any(seen.values()) else "adb there is healthy:",seen)
 raise SystemExit(any(seen.values()))
 P' || bad=1
-  far 'adb -s $S shell "dumpsys window | grep -m1 -o mDreamingLockscreen=[a-z]*; dumpsys power | grep -m1 -o mWakefulness=.*; dumpsys battery | grep -E \"level|temperature\""; uptime' | tr '\n' ' '; echo
-  far 'adb -s $S shell "dumpsys window" | grep mDreamingLockscreen=true >/dev/null && exit 1; exit 0' || no "the Pixel 9 is locked"
-  far 'ls ~/.device-slot/leases ~/.device-slot/cleanup_pending 2>/dev/null | grep -qF "$S" && exit 1; exit 0' || no "the Pixel 9 is leased or parked"
+  far_shell "dumpsys window | grep -o -E mDreamingLockscreen=[a-z]+; dumpsys power | grep -E ^.*mWakefulness=; dumpsys battery | grep -E \"level|temperature\"" | sort -u | tr '\n' ' '; echo
+  far_shell "dumpsys window" | grep -q mDreamingLockscreen=false || no "the Pixel 9 is locked"
+  far "ls ~/.device-slot/leases ~/.device-slot/cleanup_pending 2>/dev/null | grep -qF '$PHONE_SERIAL'" && no "the Pixel 9 is leased or parked"
+  say "load here and there: $(sysctl -n vm.loadavg) $(far 'sysctl -n vm.loadavg')"
   curl -fs -o /dev/null -m 10 "${PHONE_BROKER%/}/healthz" || no "the broker does not answer"
   [ $bad = 0 ] && say "READY"
   return $bad
 }
 
 relay() {
-  fits 22; serials # its own limit is 20 minutes, and 2 for giving the phone back
+  serials; fits 23 # its own limit is 20 minutes, and 2 for giving the phone back
   (cd "$root" && scripts/record-relay-picture-phone.py --before "$WORK/b/old" --after "$WORK/b/new" ${rows:+--rows "$rows"} --record > "$WORK/relay.json" 2> "$WORK/relay.log")
 }
 
 field() {
-  fits 37; serials # 35 and 2
+  serials; fits 36 # 33 and 2
   (cd "$root" && scripts/record-field.py --old "$WORK/b/old" --new "$WORK/b/new" ${rows:+--rows "$rows"} --out "$WORK/field.json" --record >/dev/null 2> "$WORK/field.log")
 }
 
-[ $# -gt 0 ] || { sed -n '2,21p' "$0"; exit 2; }
+[ $# -gt 0 ] || { sed -n '2,20p' "$0"; exit 2; }
 [ "$1" = prepare ] || caffeinate -ims -w $$ &
 for part in "$@"; do
   rows= && [[ $part == *:* ]] && rows=${part#*:} part=${part%%:*}

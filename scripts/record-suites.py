@@ -32,7 +32,7 @@ SUITES = {
     "worker": ("deploy/cf-broker", ["npm", "test"], r"^\s*Tests\s+[1-9]\d* passed", 2),
 }
 # What would change what a command does.
-DRIVEN_BY = ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEOVERRIDES", "GOFLAGS", "GOWORK", "GOMAXPROCS", "NODE_OPTIONS")
+DRIVEN_BY = ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEOVERRIDES", "GOFLAGS", "GOMAXPROCS", "NODE_OPTIONS")
 root = pathlib.Path(__file__).resolve().parent.parent
 out = root / "docs/evidence/final-run.json"
 
@@ -52,6 +52,7 @@ def main():
     logs = pathlib.Path(os.environ.get("LOGS") or tempfile.mkdtemp(prefix="ds-suites.", dir="/tmp"))
     commit, failed = source(), False
     env = {k: v for k, v in os.environ.items() if k not in DRIVEN_BY and not k.startswith(("npm_config_", "DEVICE_SLOT_"))}
+    env |= {"GOENV": "off", "GOWORK": "off"}
     for name in names:
         folder, command, line, times = SUITES[name]
         began, load = time.monotonic(), round(os.getloadavg()[0], 1)

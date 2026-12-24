@@ -62,7 +62,8 @@ GATES = {
     "picture-direct": "at least 95 % of the pictures a second of the released build in the same session, nothing broken",
     "relay-start": "the median start is at most 5 % later than that of the released build in the same session, every lease starts",
 }
-LIMIT_MIN = 35  # then the session ends as after an error
+RELEASED = "v2.3.0"
+LIMIT_MIN = 33  # then the session ends as after an error
 HELLO, VIDEO, ACK, CONTROL, END = 1, 2, 4, 5, 6
 
 
@@ -270,6 +271,8 @@ def borrow(job):
         out["path_at_start"] = data["path"]
         adb = Adb(data["adb_server_socket"].partition(":")[2], data["android_serial"])
         out["model"] = adb.shell("getprop ro.product.model")
+        if not out["model"]:
+            return {"failed": "first command: no answer"}
         out["first_command_ms"] = round((time.monotonic() - began) * 1000)
         if not job["watch"]:
             out.update(broken=[], hash_errors=0)
@@ -456,10 +459,10 @@ def main():
     commit = {}
     for name, path in builds.items():
         commit[name] = json.loads(subprocess.run([path, "--json", "version"], capture_output=True, check=True).stdout)["data"]["commit"]
-    tags = subprocess.run(["git", "tag", "--points-at", commit["old"]], cwd=HERE.parent, capture_output=True, text=True).stdout.split()
-    if not tags or commit["old"] == commit["new"]:
-        parser.error("--old is not a released build")
-    names = {"commit": commit["new"], "released": tags[0]}
+    released = subprocess.run(["git", "rev-parse", RELEASED + "^{commit}"], cwd=HERE.parent, capture_output=True, text=True, check=True).stdout.strip()
+    if commit["old"] != released or commit["new"] == released:
+        parser.error("--old is not the released build, or --new is")
+    names = {"commit": commit["new"], "released": RELEASED, "released_commit": released}
 
     # A signal ends the session as an error does: the phone goes back.
     for s in (signal.SIGTERM, signal.SIGALRM):
