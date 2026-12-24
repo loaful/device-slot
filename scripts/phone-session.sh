@@ -89,7 +89,7 @@ field() {
   (cd "$root" && scripts/record-field.py --old "$WORK/b/old" --new "$WORK/b/new" ${rows:+--rows "$rows"} --out "$WORK/field.json" --record >/dev/null 2> "$WORK/field.log")
 }
 
-[ $# -gt 0 ] || { sed -n '2,22p' "$0"; exit 2; }
+[ $# -gt 0 ] || { sed -n '2,21p' "$0"; exit 2; }
 [ "$1" = prepare ] || caffeinate -ims -w $$ &
 for part in "$@"; do
   rows= && [[ $part == *:* ]] && rows=${part#*:} part=${part%%:*}
