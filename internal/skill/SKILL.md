@@ -20,7 +20,7 @@ Route first on where the device is, who needs the screen, and whether the run is
 | Local device on a GUI Mac | `device-slot --json screen serve --serial <serial> --ui --detach` (Android, or booted iOS simulator / physical iOS after `lend setup --ios`) and report `data.stop_argv`. If a `screen.sock` is already served, attach `screen ui` to it. |
 | Pure automated CLI | Scoped CLI (`exec --scoped`, `borrow --hold` or `-- <cmd>`), minimum `--rights`, no UI. |
 
-- **Remote Caller** (you need to view, click, or `adb`-debug a remote physical Android phone owned by a human Provider): follow the **Caller SOP** below (`borrow --ui` opens the preview page and mints the Provider link in **one command**). Never run `lease`, `lend setup` (including `--dry-run`), or `lend accept`, and never scan local host config files to guess a broker URL.
+- **Remote Caller** (you need to view, click, or `adb`-debug a remote physical Android phone owned by a human Provider): follow the **Caller SOP** below (`borrow --ui` opens the preview page and mints the Provider link in **one command**). Never run `lease` or `lend accept`, run `lend setup` only to save a missing broker URL (step 1), and never scan local host config files to guess one.
 - **Provider helper** (you run on the phone owner's Mac that lends USB Android phones, or a headless executor that pre-authorizes with `lend offer`): read [`references/provider.md`](references/provider.md) (or `device-slot skill show provider`). Only the owner grants, approves, denies, or confirms on the device host; an agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
 - **Local agent** (the Android device/emulator or iOS simulator/device is attached to this machine): read [`references/local-slots.md`](references/local-slots.md) (or `device-slot skill show local-slots`) for `ls`, `lease` (including `--boot`), `exec`, `ios`, `devtools`, `screen` (including `screen serve --ui --detach`), `release`, and `unpark`.
 
@@ -37,13 +37,23 @@ Use the one command for the case: a remote device `borrow --ui` (`--rights view 
 
 The default Caller flow matches the 3-step human mental model in **one background command**: **(1)** open your local interactive phone preview UI (it waits for the owner), **(2)** send the single-use `web_url` link to the Provider, **(3)** once the Provider opens that link and clicks **Lend** (Grant), your preview UI goes **Live** automatically and stdout prints scoped `ADB_SERVER_SOCKET` + `ANDROID_SERIAL` + `DEVICE_SLOT_LEASE` with zero extra daemons.
 
-1. **Get the broker URL.** Prefer a broker URL given in the user's current turn, else `$DEVICE_SLOT_BROKER`. If neither is present, ask the user once immediately. Bind the chosen URL to `DEVICE_SLOT_BROKER` in the same shell invocation (or pass `--broker`).
+1. **Rely on the saved broker URL.** `borrow` finds the one saved on this machine, so start with step 2 and do not ask for it first.
+   - **None saved.** Only when a command fails with `next_action` `device-slot lend setup --broker <broker-url>`, ask the user once for the URL, save it, and run the failed command again:
+
+     <!-- playbook-save-broker-example -->
+     ```sh
+     device-slot --json lend setup --broker <broker-url>
+     ```
+
+     On macOS this also installs the app that opens lend links. If it fails with `"changed":true`, the URL is saved and only that app is missing: go on.
+   - **Several saved.** The error names them: ask the user which one, and add `--broker <broker-url>` to the command.
+   - **The user names a URL for this borrow.** Add `--broker <broker-url>`; it is used once. Save it only if the user asks.
 2. **Start one background session directly.** Skip `device-slot version`, `adb version`, and network checks on the happy path (run them only after an error). Put `--json` before `borrow` so the `lend_link` event stays one JSON line on stderr, and keep stdout/stderr unfiltered (piping stderr through `jq`/`grep` drops `borrow_connected`, `borrow_ended`, and error envelopes):
    - **Local interactive preview + ADB hold (1 command, local browser opens immediately in waiting state):**
 
      <!-- playbook-ui-example -->
      ```sh
-     device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ui
+     device-slot --json borrow --ui
      ```
 
      On a remote/SSH/cloud executor without a local browser, prefer headless `--hold` for ADB-only work, or add `--no-open` to `--ui` if you need the loopback preview (`lend_link.screen_ui_url`). Request minimum-privilege `--rights`: `--rights debug` (default: preview + touch/key input + ADB), `--rights interact` (preview + input, no ADB), `--rights view` (watch-only preview), or `--rights info` (read-only props, no screen UI):
@@ -51,17 +61,17 @@ The default Caller flow matches the 3-step human mental model in **one backgroun
 
        <!-- playbook-view-example -->
        ```sh
-       device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --rights view --ui
+       device-slot --json borrow --rights view --ui
        ```
      - Headless ADB hold (default on remote/SSH executors, no preview UI):
        ```sh
-       device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --hold
+       device-slot --json borrow --hold
        ```
    - **One-shot command (no UI, runs automatically after Grant and releases on exit):**
 
      <!-- playbook-example -->
      ```sh
-     device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl <ttl> \
+     device-slot --json borrow --ttl <ttl> \
        -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
      ```
 
@@ -69,7 +79,7 @@ The default Caller flow matches the 3-step human mental model in **one backgroun
 
      <!-- playbook-info-example -->
      ```sh
-     device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --rights info --ttl <ttl> \
+     device-slot --json borrow --rights info --ttl <ttl> \
        -- adb shell getprop ro.product.model
      ```
 3. **Send `lend_link` 1:1 to the Provider as a mid-turn update, then stay in this turn.** Read stderr until `"event":"lend_link"`. While your background `borrow` process waits for Grant, **send the link 1:1** to the phone owner (never in a shared channel) with ONLY three items:
@@ -114,7 +124,7 @@ The default Caller flow matches the 3-step human mental model in **one backgroun
 
 On an executor where a held background process cannot be read across calls, borrow without blocking. Run each step as its own short call, with no `nohup`, no `&`, and no output redirected to a file:
 
-1. `device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --detach` (add `--rights`, `--platform`, `--kind`, `--ui` as above). It exits 0 within seconds with `data.web_url`, `data.caller_fingerprint`, `data.offer_expires_at`, and `data.request_id` while a worker waits for consent.
+1. `device-slot --json borrow --detach` (add `--rights`, `--platform`, `--kind`, `--ui` as above). It exits 0 within seconds with `data.web_url`, `data.caller_fingerprint`, `data.offer_expires_at`, and `data.request_id` while a worker waits for consent.
 2. Send `web_url`, `caller_fingerprint`, and `offer_expires_at` 1:1 to the phone owner, as in step 3 above.
 3. Poll `device-slot --json borrow wait --request <request_id> --timeout 2m`, one call at a time. `lease_pending` (exit 5, retryable) means the owner has not answered yet or the path is connecting: call it again. Once live it prints the same endpoints envelope as `--hold` (`data.adb_server_socket`, `data.device_slot_screen_socket`, `data.device_slot_lease`, ...). `borrow status --request <request_id>` shows the phase without waiting.
 4. End with `device-slot --json borrow release --request <request_id>` in any phase. An ended request answers with its outcome: `lease_not_approved` (denied), `device_code_expired` (expired), `capability_unsupported`, or `lease_expired` (released, ended, or `worker_lost`).

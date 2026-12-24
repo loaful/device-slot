@@ -30,7 +30,7 @@ func lendOfferVerb(program string) *registry.Verb {
 		Mutating:   true,
 		Idempotent: false,
 		Flags: []registry.Flag{
-			{Name: "broker", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "relay broker URL (or DEVICE_SLOT_BROKER); must be one of `lend setup --broker` when any are configured, and defaults to the only one configured"},
+			{Name: "broker", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "relay broker URL (default: the only saved one); must be one of `lend setup --broker` when any are saved"},
 			{Name: "device", Kind: registry.FlagString, Input: sanitize.ID, Help: "exact device serial, or the redacted iOS id a --dry-run printed"},
 			{Name: "platform", Kind: registry.FlagString, Input: sanitize.Name, Help: "android or ios (default: any)"},
 			{Name: "kind", Kind: registry.FlagString, Input: sanitize.Name, Default: string(lend.KindFilterAny), Help: "any (default), physical, or simulator (Android emulators and iOS simulators)"},
@@ -44,6 +44,7 @@ func lendOfferVerb(program string) *registry.Verb {
 			{Name: "dry-run", Kind: registry.FlagBool, Help: "preview the device and terms without reserving, spawning, dialing, or minting a link"},
 		},
 		Guardrails: []string{
+			brokerOrder,
 			"running `lend offer` is the owner's authorization: whoever opens claim_url first gets the offered device under the printed rights and ttl; relay it 1:1 and never post it to a shared channel",
 			"prints exactly one bearer (claim_url) and exits 0 once a detached worker holds the reservation (phase offered, worker PID, new fence), the stop socket, and a broker-acknowledged wait",
 			"the link is single-use: the first matching claim seals it; a wrong-key attempt never consumes it; it expires unclaimed after --claim-ttl",
@@ -148,31 +149,17 @@ func planLendOffer(env *registry.Env, in registry.Input) (lendOfferPlan, error) 
 		return pl, err
 	}
 
-	raw := strings.TrimSpace(in.Str("broker"))
-	if raw == "" {
-		raw = strings.TrimSpace(env.Getenv("DEVICE_SLOT_BROKER"))
+	broker, err := resolveBroker(env, []string{"lend", "offer"}, in.Str("broker"))
+	if err != nil {
+		return pl, err
 	}
-	switch {
-	case raw == "" && len(cfg.Brokers) == 1:
-		pl.broker = cfg.Brokers[0]
-	case raw == "" && len(cfg.Brokers) > 1:
-		return pl, usage("--broker <url> is required: several brokers are configured")
-	case raw == "":
-		return pl, envelope.New(envelope.CodeUsageError, "--broker <url> (or DEVICE_SLOT_BROKER) is required").
-			WithNextAction(env.Program + " lend setup --broker <team-broker-url>")
-	default:
-		canon, err := lend.NormalizeBrokerURL(raw)
-		if err != nil {
+	if pl.broker, err = lend.NormalizeBrokerURL(broker); err != nil {
+		return pl, err
+	}
+	if len(cfg.Brokers) > 0 {
+		if pl.broker, err = lend.MatchConfiguredBroker(pl.broker, cfg.Brokers); err != nil {
 			return pl, err
 		}
-		if len(cfg.Brokers) > 0 {
-			matched, err := lend.MatchConfiguredBroker(canon, cfg.Brokers)
-			if err != nil {
-				return pl, err
-			}
-			canon = matched
-		}
-		pl.broker = canon
 	}
 
 	pl.transport = cfg.EffectiveTransport()

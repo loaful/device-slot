@@ -129,9 +129,9 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"`references/local-slots.md`",
 		"never clicks Grant, approves, denies, or confirms on the owner's behalf",
 		"`lease`",
-		"`lend setup` (including `--dry-run`)",
+		"run `lend setup` only to save a missing broker URL (step 1)",
 		"`lend accept`",
-		"never scan local host config files to guess a broker URL",
+		"never scan local host config files",
 	} {
 		if !strings.Contains(router, want) {
 			t.Errorf("role router lacks %q", want)
@@ -155,16 +155,17 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		t.Fatalf("Caller SOP fast path must have exactly 5 numbered steps (1..5), got %q", stepNums)
 	}
 	for _, want := range []string{
-		"$DEVICE_SLOT_BROKER",
-		"ask the user once immediately",
-		"Bind the chosen URL to `DEVICE_SLOT_BROKER` in the same shell invocation",
+		"do not ask for it first",
+		"`next_action` `device-slot lend setup --broker <broker-url>`",
+		"ask the user once for the URL, save it, and run the failed command again",
+		"it is used once. Save it only if the user asks",
 		"Skip `device-slot version`, `adb version`, and network checks on the happy path",
 		"so the `lend_link` event stays one JSON line on stderr",
 		"keep stdout/stderr unfiltered",
 		"drops `borrow_connected`, `borrow_ended`, and error envelopes",
 		"prefer headless `--hold` for ADB-only work",
-		`device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ui`,
-		`device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --hold`,
+		`device-slot --json borrow --ui`,
+		`device-slot --json borrow --hold`,
 		`"` + `event":"lend_link` + `"`,
 		"**send the link 1:1**",
 		"ONLY three items",
@@ -208,20 +209,26 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		t.Errorf("borrow fast path must keep web_url first and gate direct_url strictly as a fallback when web_url fails to open")
 	}
 
-	// Verify the Step 2 default `--ui` snippet executes cleanly through sh,
-	// honors a current-turn broker URL bound in the same shell over a conflicting
-	// inherited DEVICE_SLOT_BROKER, and passes borrow --ui --dry-run.
-	const wantBroker = "https://turn-selected.example.com/slot"
-	uiExArgs := playbookExample(t, "<!-- playbook-ui-example -->", "borrow", nil, map[string]string{
-		"DEVICE_SLOT_BROKER": wantBroker,
-	})
-	dryArgs := append(append([]string(nil), uiExArgs...), "--dry-run")
-	code, dryOut, dryErr := runNativeCLI(t, shortCLIDir(t, "ds-hold-ex-"), shortCLIDir(t, "ds-hold-home-"), map[string]string{
-		"DEVICE_SLOT_BROKER": "https://stale-inherited.example.invalid/slot",
-	}, dryArgs[1:]...)
+	// Follow Step 1 on a machine with no saved broker: the Step 2 snippet
+	// fails naming the command Step 1 saves with, that command saves the
+	// user's URL, and the same snippet then uses it.
+	const wantBroker = "https://relay.example.com/slot"
+	stateDir, home := shortCLIDir(t, "ds-hold-ex-"), shortCLIDir(t, "ds-hold-home-")
+	dryArgs := append(playbookExample(t, "<!-- playbook-ui-example -->", "borrow", nil, nil), "--dry-run")
+	if code, out, _ := runNativeCLI(t, stateDir, home, nil, dryArgs...); code != 2 ||
+		!strings.Contains(out, `"next_action":"device-slot lend setup --broker <broker-url>"`) {
+		t.Fatalf("Step 2 --ui snippet with no saved broker: code=%d out=%q", code, out)
+	}
+	saveArgs := playbookExample(t, "<!-- playbook-save-broker-example -->", "lend", map[string]string{
+		"<broker-url>": wantBroker,
+	}, nil)
+	if code, out, errOut := runNativeCLI(t, stateDir, home, nil, saveArgs...); code != 0 {
+		t.Fatalf("Step 1 save snippet failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, dryOut, dryErr := runNativeCLI(t, stateDir, home, nil, dryArgs...)
 	if code != 0 || !strings.Contains(dryOut, `"hold":true`) || !strings.Contains(dryOut, `"ui":true`) ||
 		!strings.Contains(dryOut, `"dry_run":true`) || !strings.Contains(dryOut, `"broker":"`+wantBroker+`"`) {
-		t.Fatalf("Step 2 --ui snippet failed dry-run or picked wrong broker: code=%d out=%q err=%q", code, dryOut, dryErr)
+		t.Fatalf("Step 2 --ui snippet did not use the saved broker: code=%d out=%q err=%q", code, dryOut, dryErr)
 	}
 
 	// Verify Step 5's embedded borrow release command bound to the current
@@ -399,12 +406,13 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 	}
 
 	// Rendered view example executes cleanly through sh and borrow --dry-run.
-	const wantBroker = "https://turn-selected.example.com/slot"
-	viewArgs := playbookExample(t, "<!-- playbook-view-example -->", "borrow", nil, map[string]string{
-		"DEVICE_SLOT_BROKER": wantBroker,
-	})
-	viewDry := append(append([]string(nil), viewArgs...), "--dry-run")
-	code, out, errOut := runNativeCLI(t, shortCLIDir(t, "ds-view-ex-"), shortCLIDir(t, "ds-view-home-"), nil, viewDry[1:]...)
+	const wantBroker = "https://relay.example.com/slot"
+	stateDir := shortCLIDir(t, "ds-view-ex-")
+	if _, err := lend.SaveConfig(stateDir, lend.Config{Version: lend.ConfigVersion, Brokers: []string{wantBroker}}); err != nil {
+		t.Fatal(err)
+	}
+	viewDry := append(playbookExample(t, "<!-- playbook-view-example -->", "borrow", nil, nil), "--dry-run")
+	code, out, errOut := runNativeCLI(t, stateDir, shortCLIDir(t, "ds-view-home-"), nil, viewDry...)
 	if code != 0 || !strings.Contains(out, `"rights":"view"`) || !strings.Contains(out, `"hold":true`) ||
 		!strings.Contains(out, `"ui":true`) || !strings.Contains(out, `"dry_run":true`) || !strings.Contains(out, `"broker":"`+wantBroker+`"`) {
 		t.Fatalf("playbook view example dry-run failed: code=%d out=%q err=%q", code, out, errOut)
@@ -413,9 +421,7 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 	// Rendered info example executes cleanly through sh and borrow --dry-run.
 	infoArgs := playbookExample(t, "<!-- playbook-info-example -->", "borrow", map[string]string{
 		"<ttl>": "5m",
-	}, map[string]string{
-		"DEVICE_SLOT_BROKER": wantBroker,
-	})
+	}, nil)
 	infoDry := make([]string, 0, len(infoArgs)+1)
 	inserted := false
 	for _, a := range infoArgs[1:] {
@@ -434,7 +440,7 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fakeBin, "adb"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	code, out, errOut = runNativeCLI(t, shortCLIDir(t, "ds-info-ex-"), shortCLIDir(t, "ds-info-home-"), map[string]string{
+	code, out, errOut = runNativeCLI(t, stateDir, shortCLIDir(t, "ds-info-home-"), map[string]string{
 		"PATH": fakeBin,
 	}, infoDry...)
 	if code != 0 || !strings.Contains(out, `"rights":"info"`) || !strings.Contains(out, `"dry_run":true`) ||
@@ -608,11 +614,12 @@ func TestBorrowPlaybookRunsEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := lend.SaveConfig(callerState, lend.Config{Version: lend.ConfigVersion, Brokers: []string{brokerURL}}); err != nil {
+		t.Fatal(err)
+	}
 	example := playbookExample(t, "<!-- playbook-example -->", "borrow", map[string]string{
 		"<ttl>": "5m",
-	}, map[string]string{
-		"DEVICE_SLOT_BROKER": brokerURL,
-	})
+	}, nil)
 
 	errR, errW := io.Pipe()
 	var callerOut bytes.Buffer
@@ -623,7 +630,6 @@ func TestBorrowPlaybookRunsEndToEnd(t *testing.T) {
 			"DEVICE_SLOT_STATE_DIR": callerState,
 			"HOME":                  callerHome,
 			"PATH":                  os.Getenv("PATH"),
-			"DEVICE_SLOT_BROKER":    brokerURL,
 		}
 		callerDone <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
 			Argv0:   "device-slot",
@@ -752,9 +758,10 @@ func TestBorrowUIPlaybookOpensWaitingPreviewBeforeGrantAndTransitionsLive(t *tes
 		t.Fatal(err)
 	}
 
-	uiExample := playbookExample(t, "<!-- playbook-ui-example -->", "borrow", nil, map[string]string{
-		"DEVICE_SLOT_BROKER": brokerURL,
-	})
+	if _, err := lend.SaveConfig(callerState, lend.Config{Version: lend.ConfigVersion, Brokers: []string{brokerURL}}); err != nil {
+		t.Fatal(err)
+	}
+	uiExample := playbookExample(t, "<!-- playbook-ui-example -->", "borrow", nil, nil)
 
 	callerMac := newFakeGUIMacTools()
 	errR, errW := io.Pipe()
@@ -767,7 +774,6 @@ func TestBorrowUIPlaybookOpensWaitingPreviewBeforeGrantAndTransitionsLive(t *tes
 			"DEVICE_SLOT_STATE_DIR": callerState,
 			"HOME":                  callerHome,
 			"PATH":                  os.Getenv("PATH"),
-			"DEVICE_SLOT_BROKER":    brokerURL,
 		}
 		callerDone <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
 			Argv0:   "device-slot",
