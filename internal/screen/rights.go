@@ -144,7 +144,9 @@ func FixedServerArgsForPath(path PathClass, scidHex string, enc EncoderOptions) 
 		"audio=false",
 		"control=true",
 		"tunnel_forward=true",
-		"cleanup=true",
+		// The server's own cleanup process unlinks the jar at once and restores
+		// settings that these arguments never change. The Host removes the jar.
+		"cleanup=false",
 		"power_on=false",
 		"stay_awake=false",
 		"show_touches=false",

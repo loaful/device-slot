@@ -72,8 +72,8 @@ func matchProcSnippet(procRoot, jarPath, scidHex string) string {
 
 // BuildLaunchWrapperCommand builds the host-owned POSIX shell wrapper that
 // launches scrcpy-server v5.0.1 with fixed options, holds stdin open, and on
-// stdin EOF kills ONLY the exact app_process matching (scidHex, jarPath) and
-// unlinks ONLY the exact jarPath (v0.5.0 spec §3.2 step 4).
+// stdin EOF kills ONLY the exact app_process matching (scidHex, jarPath). The
+// jar stays: the next server of the lease starts from it.
 func BuildLaunchWrapperCommand(jarPath, scidHex string, enc EncoderOptions) (string, error) {
 	return BuildLaunchWrapperCommandForPath(PathDirect, jarPath, scidHex, enc)
 }
@@ -99,7 +99,6 @@ func BuildLaunchWrapperCommandForPath(path PathClass, jarPath, scidHex string, e
 			"kill -TERM \"$SPID\" 2>/dev/null || true; sleep 0.2; "+
 			"if is_target_proc \"$SPID\"; then "+
 			"kill -KILL \"$SPID\" 2>/dev/null || true; fi; fi; "+
-			"rm -f \"$JAR\" 2>/dev/null || true; "+
 			"wait \"$SPID\" 2>/dev/null || true",
 		matchFn, args,
 	)
@@ -115,17 +114,31 @@ func BuildLaunchWrapperCommandForPath(path PathClass, jarPath, scidHex string, e
 //  4. Re-scans /proc/[0-9]* and checks `[ -e "$JAR" ]`, emitting exact sentinel
 //     `DS_SCREEN_CLEAN=1` iff zero matching processes and no jar remain.
 func BuildCleanupAndVerifyCommand(jarPath, scidHex string) (string, error) {
-	return buildCleanupOrVerifyCommand("/proc", jarPath, scidHex, true)
+	return buildCleanupOrVerifyCommand("/proc", jarPath, scidHex, removeAll)
+}
+
+// BuildStopServerCommand is BuildCleanupAndVerifyCommand for one server of a
+// lease whose jar stays: it neither removes the jar nor asks for it.
+func BuildStopServerCommand(jarPath, scidHex string) (string, error) {
+	return buildCleanupOrVerifyCommand("/proc", jarPath, scidHex, stopServer)
 }
 
 // BuildVerifyOnlyCommand builds a strictly read-only verification command
 // (zero kill, zero rm) used by `unpark --dry-run` to check whether the server
 // process and jar are already absent.
 func BuildVerifyOnlyCommand(jarPath, scidHex string) (string, error) {
-	return buildCleanupOrVerifyCommand("/proc", jarPath, scidHex, false)
+	return buildCleanupOrVerifyCommand("/proc", jarPath, scidHex, lookOnly)
 }
 
-func buildCleanupOrVerifyCommand(procRoot, jarPath, scidHex string, mutate bool) (string, error) {
+type cleanupMode int
+
+const (
+	lookOnly   cleanupMode = iota
+	stopServer             // the jar may stay
+	removeAll
+)
+
+func buildCleanupOrVerifyCommand(procRoot, jarPath, scidHex string, mode cleanupMode) (string, error) {
 	if err := ValidateJarPath(jarPath); err != nil {
 		return "", err
 	}
@@ -134,17 +147,25 @@ func buildCleanupOrVerifyCommand(procRoot, jarPath, scidHex string, mutate bool)
 	}
 	matchFn := matchProcSnippet(procRoot, jarPath, scidHex)
 	var mutPart string
-	if mutate {
+	rm := ""
+	if mode == removeAll {
+		rm = "rm -f \"$JAR\" 2>/dev/null || true; "
+	}
+	if mode != lookOnly {
 		mutPart = "for f in $(scan); do " +
 			"pid=${f%%/cmdline}; pid=${pid##*/}; " +
 			"if is_target_proc \"$pid\"; then kill -TERM \"$pid\" 2>/dev/null || true; fi; " +
 			"done; " +
-			"rm -f \"$JAR\" 2>/dev/null || true; " +
+			rm +
 			"for f in $(scan); do " +
 			"pid=${f%%/cmdline}; pid=${pid##*/}; " +
 			"if is_target_proc \"$pid\"; then kill -KILL \"$pid\" 2>/dev/null || true; fi; " +
 			"done; " +
-			"rm -f \"$JAR\" 2>/dev/null || true; "
+			rm
+	}
+	jarCheck := "[ -e \"$JAR\" ] && JAR_EXISTS=1; "
+	if mode == stopServer {
+		jarCheck = ""
 	}
 	// Fail closed if /proc is unobservable or grep -a -l -F is unavailable/broken.
 	procCheck := "if [ ! -d \"$PROC\" ] || ! command -v grep >/dev/null 2>&1; then printf '%sproc_unreadable\\n'; exit 0; fi; " +
@@ -158,7 +179,7 @@ func buildCleanupOrVerifyCommand(procRoot, jarPath, scidHex string, mutate bool)
 			"pid=${f%%/cmdline}; pid=${pid##*/}; "+
 			"if is_target_proc \"$pid\"; then FOUND=\"$FOUND $pid\"; fi; "+
 			"done; "+
-			"JAR_EXISTS=0; [ -e \"$JAR\" ] && JAR_EXISTS=1; "+
+			"JAR_EXISTS=0; "+jarCheck+
 			"if [ -z \"$FOUND\" ] && [ \"$JAR_EXISTS\" = '0' ]; then "+
 			"printf '%s\\n'; "+
 			"else "+
@@ -176,25 +197,19 @@ type ShellRunner func(ctx context.Context, cmd string) (string, error)
 // confirmation for one ScreenJournalRecord within timeout. Returns nil ONLY
 // when the device emits the explicit positive sentinel DS_SCREEN_CLEAN=1.
 func VerifyAndCleanEntry(ctx context.Context, runShell ShellRunner, rec store.ScreenJournalRecord, timeout time.Duration) error {
-	return verifyScreenEntry(ctx, runShell, rec, timeout, true)
+	return verifyScreenEntry(ctx, runShell, rec, timeout, BuildCleanupAndVerifyCommand)
 }
 
-func verifyScreenEntry(ctx context.Context, runShell ShellRunner, rec store.ScreenJournalRecord, timeout time.Duration, mutate bool) error {
+// verifyScreenEntry runs the command that build makes for rec until the device
+// confirms it. One that only looks is run once.
+func verifyScreenEntry(ctx context.Context, runShell ShellRunner, rec store.ScreenJournalRecord, timeout time.Duration, build func(jarPath, scidHex string) (string, error)) error {
 	if runShell == nil {
 		return envelope.New(envelope.CodeCleanupPending, "screen cleanup shell runner unavailable for scid %s", rec.SCID)
 	}
 	if timeout <= 0 {
 		timeout = DefaultTeardownTimeout
 	}
-	var (
-		cmd string
-		err error
-	)
-	if mutate {
-		cmd, err = BuildCleanupAndVerifyCommand(rec.JarPath, rec.SCID)
-	} else {
-		cmd, err = BuildVerifyOnlyCommand(rec.JarPath, rec.SCID)
-	}
+	cmd, err := build(rec.JarPath, rec.SCID)
 	if err != nil {
 		return envelope.New(envelope.CodeCleanupPending, "invalid screen journal entry (scid=%s jar=%s): %v", rec.SCID, rec.JarPath, err)
 	}
@@ -202,7 +217,7 @@ func verifyScreenEntry(ctx context.Context, runShell ShellRunner, rec store.Scre
 	cleanCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	maxAttempts := 5
+	maxAttempts, mutate := 5, strings.Contains(cmd, "kill -TERM")
 	if !mutate {
 		maxAttempts = 1
 	}
@@ -262,9 +277,13 @@ func VerifyDeviceScreenEntries(ctx context.Context, dial adbbridge.UpstreamDiale
 	runner := func(rctx context.Context, cmd string) (string, error) {
 		return adbbridge.RunDeviceShell(rctx, dial, serial, cmd)
 	}
+	build := BuildCleanupAndVerifyCommand
+	if dryRun {
+		build = BuildVerifyOnlyCommand
+	}
 	var failures []string
 	for _, rec := range entries {
-		if verr := verifyScreenEntry(ctx, runner, rec, DefaultTeardownTimeout, !dryRun); verr != nil {
+		if verr := verifyScreenEntry(ctx, runner, rec, DefaultTeardownTimeout, build); verr != nil {
 			failures = append(failures, verr.Error())
 		}
 	}

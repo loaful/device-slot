@@ -1,0 +1,228 @@
+{
+  "recorded_at": "2026-12-24T04:23:16Z",
+  "commit": "93f4e519ff0ef639c2b7d00365b9a58feb62ec65",
+  "where": "TestPictureTiers of the commit on a second Mac that was about 75 percent idle; on the Mac the code was written on other work left the times without meaning",
+  "hold_ms": 800,
+  "hold_why": "It was 700 ms. The selector sees a stall of 650 ms as up to 790 ms of silence: up to one 50 ms ping interval before it, one after it, and a round trip of 40 ms. hold_sweep has what a shorter hold does. Now that the restart takes 0.25 s on a Pixel 9 and not 1.39 s, the hold is the largest part of the gap, so it is no longer than those stalls need",
+  "hold_sweep": {
+    "what": "TestNoPhaseOfAShortStallEndsTheHold in internal/route, a simulation without real time: a 650 ms stall at 20 phases and round trips of 2, 10 and 40 ms, with pictureHold in route.go set to each value in turn. The test in the repository runs the value in use",
+    "each": [
+      {
+        "hold_ms": 700,
+        "runs": 60,
+        "encoder_given_up": 35
+      },
+      {
+        "hold_ms": 750,
+        "runs": 60,
+        "encoder_given_up": 15
+      },
+      {
+        "hold_ms": 780,
+        "runs": 60,
+        "encoder_given_up": 6
+      },
+      {
+        "hold_ms": 800,
+        "runs": 60,
+        "encoder_given_up": 0
+      }
+    ]
+  },
+  "up": {
+    "runs": 6,
+    "gap_ms": [
+      55,
+      59,
+      63,
+      70,
+      70,
+      97
+    ],
+    "gap_ms_max": 97,
+    "sharpen_still_runs": 6,
+    "sharpen_still_gap_ms": [
+      40,
+      47,
+      55,
+      60,
+      63,
+      70
+    ],
+    "sharpen_still_gap_ms_max": 70,
+    "one_encoder_gap_ms": [
+      976,
+      978,
+      988,
+      997,
+      1001,
+      1002
+    ],
+    "one_encoder_restart_ms": 900,
+    "launch_ms": 600,
+    "encoder_start_ms": 300
+  },
+  "down": [
+    {
+      "relay_bytes_per_s": 400000,
+      "launch_ms": 600,
+      "encoder_start_ms": 100,
+      "server_ready": true,
+      "hold_ms": 800,
+      "restart_ms": 100,
+      "dial_ms": 560,
+      "one_way_ms": 200,
+      "keyframe_ms": 61,
+      "formula_ms": 1261,
+      "runs": 6,
+      "gap_ms": [
+        1212,
+        1059,
+        1166,
+        1173,
+        1168,
+        1164
+      ],
+      "gap_ms_max": 1212,
+      "input_ms_max": 1581
+    },
+    {
+      "relay_bytes_per_s": 400000,
+      "launch_ms": 1200,
+      "encoder_start_ms": 500,
+      "server_ready": true,
+      "hold_ms": 800,
+      "restart_ms": 500,
+      "dial_ms": 560,
+      "one_way_ms": 200,
+      "keyframe_ms": 61,
+      "formula_ms": 1661,
+      "runs": 6,
+      "gap_ms": [
+        1584,
+        1566,
+        1575,
+        1501,
+        1565,
+        1601
+      ],
+      "gap_ms_max": 1601,
+      "input_ms_max": 2001
+    },
+    {
+      "relay_bytes_per_s": 2000000,
+      "launch_ms": 600,
+      "encoder_start_ms": 100,
+      "server_ready": true,
+      "hold_ms": 800,
+      "restart_ms": 100,
+      "dial_ms": 560,
+      "one_way_ms": 200,
+      "keyframe_ms": 12,
+      "formula_ms": 1212,
+      "runs": 6,
+      "gap_ms": [
+        1139,
+        1025,
+        1129,
+        1119,
+        1143,
+        1125
+      ],
+      "gap_ms_max": 1143,
+      "input_ms_max": 1602
+    },
+    {
+      "relay_bytes_per_s": 2000000,
+      "launch_ms": 1200,
+      "encoder_start_ms": 500,
+      "server_ready": true,
+      "hold_ms": 800,
+      "restart_ms": 500,
+      "dial_ms": 560,
+      "one_way_ms": 200,
+      "keyframe_ms": 12,
+      "formula_ms": 1612,
+      "runs": 6,
+      "gap_ms": [
+        1538,
+        1424,
+        1541,
+        1526,
+        1544,
+        1512
+      ],
+      "gap_ms_max": 1544,
+      "input_ms_max": 2016
+    }
+  ],
+  "down_waiting_server_killed": [
+    {
+      "relay_bytes_per_s": 400000,
+      "launch_ms": 600,
+      "encoder_start_ms": 100,
+      "server_ready": false,
+      "hold_ms": 800,
+      "restart_ms": 700,
+      "dial_ms": 560,
+      "one_way_ms": 200,
+      "keyframe_ms": 61,
+      "formula_ms": 1861,
+      "runs": 6,
+      "gap_ms": [
+        1823,
+        1714,
+        1883,
+        1809,
+        1805,
+        1812
+      ],
+      "gap_ms_max": 1883,
+      "input_ms_max": 2229
+    },
+    {
+      "relay_bytes_per_s": 2000000,
+      "launch_ms": 600,
+      "encoder_start_ms": 100,
+      "server_ready": false,
+      "hold_ms": 800,
+      "restart_ms": 700,
+      "dial_ms": 560,
+      "one_way_ms": 200,
+      "keyframe_ms": 12,
+      "formula_ms": 1812,
+      "runs": 6,
+      "gap_ms": [
+        1661,
+        1769,
+        1765,
+        1781,
+        1822,
+        1781
+      ],
+      "gap_ms_max": 1822,
+      "input_ms_max": 2265
+    }
+  ],
+  "short_stalls": {
+    "runs": 6,
+    "picture_mbit_s": 8,
+    "stalls_ms": [
+      250,
+      500,
+      650
+    ],
+    "encoder_restarts": 0,
+    "input_extra_ms": [
+      28,
+      34,
+      40,
+      42,
+      66,
+      73
+    ],
+    "input_extra_ms_max": 73
+  },
+  "leases": 60,
+  "jar_pushes_per_lease": 1
+}

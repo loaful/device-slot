@@ -99,7 +99,7 @@ func TestEncoderOptionsClampingAndFixedArgs(t *testing.T) {
 		"audio=false",
 		"control=true",
 		"tunnel_forward=true",
-		"cleanup=true",
+		"cleanup=false",
 		"power_on=false",
 		"stay_awake=false",
 		"show_touches=false",
@@ -1244,7 +1244,7 @@ func TestCleanupShellScriptNoSelfMatchAndJarBinding(t *testing.T) {
 	writeFakeProc(1004, "/system/bin/app_process64\x00/\x00com.genymobile.scrcpy.Server\x005.0.1\x00scid="+scid+"\x00", "OLD_CLASSPATH="+jarPath+"\x00")
 	writeFakeProc(1005, "/system/bin/app_process64\x00/\x00com.genymobile.scrcpy.Server\x005.0.1\x00scid="+scid+"\x00", "CLASSPATH="+jarPath+".bak\x00")
 
-	cmd, err := buildCleanupOrVerifyCommand(fakeProc, jarPath, scid, false)
+	cmd, err := buildCleanupOrVerifyCommand(fakeProc, jarPath, scid, lookOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1275,7 +1275,7 @@ func TestCleanupShellScriptNoSelfMatchAndJarBinding(t *testing.T) {
 	}
 
 	// Unreadable/missing proc root must fail closed.
-	missingProcCmd, err := buildCleanupOrVerifyCommand(filepath.Join(t.TempDir(), "no-proc"), jarPath, scid, false)
+	missingProcCmd, err := buildCleanupOrVerifyCommand(filepath.Join(t.TempDir(), "no-proc"), jarPath, scid, lookOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
