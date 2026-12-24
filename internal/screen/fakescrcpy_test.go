@@ -116,6 +116,11 @@ type fakeUpstreamADB struct {
 	nextPID                 int
 	instances               map[string]*fakeScrcpyInstance // scidHex -> instance
 	lastInst                *fakeScrcpyInstance
+	captures                int           // servers that were connected to
+	encoders                int           // that run now
+	encodersMax             int           // that ran at once
+	oneEncoder              bool          // a second one fails at its start
+	bindDelay               time.Duration // from a server's launch until it listens
 	corruptReadBack         bool
 	offline                 bool
 	tportFailMsg            string
@@ -542,8 +547,16 @@ func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 		autoEmit:    f.autoEmitFrames,
 		emitDelta:   f.emitDeltasPerGOP,
 	}
-	f.instances[scidHex] = inst
-	f.lastInst = inst
+	bind := f.bindDelay
+	if bind == 0 {
+		f.instances[scidHex] = inst
+	} else {
+		defer time.AfterFunc(bind, func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.instances[scidHex] = inst
+		}).Stop()
+	}
 	f.mu.Unlock()
 
 	_, _ = fmt.Fprintf(conn, "DS_SCREEN_PID=%d\n", pid)
@@ -597,6 +610,12 @@ func (f *fakeUpstreamADB) handleScrcpySocket(conn net.Conn, scidHex string) {
 		inst.controlConn = conn
 	}
 	inst.mu.Unlock()
+	if acc == 1 {
+		f.mu.Lock()
+		f.lastInst = inst // one that only waits is no capture yet
+		f.captures++
+		f.mu.Unlock()
+	}
 
 	_ = adbproto.WriteOKAY(conn)
 
@@ -648,6 +667,20 @@ func (f *fakeUpstreamADB) serveFakeVideo(inst *fakeScrcpyInstance, conn net.Conn
 	}
 	// 3. Initial 12-byte session meta
 	if err := writeFakeScrcpySessionMeta(conn, inst.width, inst.height, false); err != nil {
+		return
+	}
+
+	f.mu.Lock()
+	f.encoders++
+	f.encodersMax = max(f.encodersMax, f.encoders)
+	refused := f.oneEncoder && f.encoders > 1
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.encoders--
+		f.mu.Unlock()
+	}()
+	if refused {
 		return
 	}
 

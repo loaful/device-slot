@@ -18,7 +18,7 @@ const (
 	// ceilings when the link says that its hold is over, or after tierHold on
 	// TURN. It goes back up when the screen has been still for tierStill with
 	// nothing pressed, or tierRaise after direct came back.
-	tierHold  = 700 * time.Millisecond
+	tierHold  = 800 * time.Millisecond // as long as route.pictureHold
 	tierStill = 500 * time.Millisecond
 	tierRaise = 10 * time.Second
 
@@ -43,7 +43,8 @@ type hostLane struct {
 	out     chan []byte // records for the control stream
 	outDone chan struct{}
 	acks    chan laneAck
-	fell    chan struct{} // the picture's hold is over
+	fell    chan struct{}  // the picture's hold is over
+	aside   sync.WaitGroup // servers and captures that start while one runs
 
 	mu     sync.Mutex
 	run    *laneRun // nil between two captures
@@ -77,6 +78,7 @@ func serveHostLane(ctx context.Context, h *HostScreen, lane *tunnel.ScreenLane) 
 	wg.Go(l.writeAcks)
 	wg.Go(l.readControl)
 	end := l.captures()
+	l.h.src.unready()
 	lane.Link.HoldPicture(nil)
 	if end != nil {
 		l.send(RecordEnd, *end)
@@ -88,6 +90,7 @@ func serveHostLane(ctx context.Context, h *HostScreen, lane *tunnel.ScreenLane) 
 	}
 	cancel()
 	_ = lane.Close()
+	l.aside.Wait()
 	wg.Wait()
 	l.setStream(false)
 	if end == nil || end.Code == "" {
@@ -96,14 +99,36 @@ func serveHostLane(ctx context.Context, h *HostScreen, lane *tunnel.ScreenLane) 
 	return envelope.New(end.Code, "%s", end.Message)
 }
 
+// startedCapture is a capture that serves no lane yet.
+type startedCapture struct {
+	c   hostCapture
+	gen uint64
+}
+
 // captures runs one capture after the other until the lane ends (nil) or the
-// screen does.
+// screen does. For a better picture the next one starts beside the one that
+// runs and takes over with its first keyframe; for a smaller one the picture
+// has lost its route already, so the one that runs ends first.
 func (l *hostLane) captures() *EndMessage {
 	two := l.h.src.tiers(l.lane.Asked)
 	low := !two || tunnel.RelayTier(l.lane.Link.Path())
+	var (
+		r    *laneRun
+		next startedCapture
+		fall bool // the one before is only just ending
+	)
 	for first := true; ; first = false {
-		c, gen, err := l.h.start(l.ctx, l.lane, low)
-		if err != nil {
+		for next.c == nil {
+			var err error
+			if fall && l.h.src.pairs() {
+				next.c, next.gen, err = l.h.start(l.ctx, l.h.src.beside, l.lane, low)
+			}
+			if fall = false; next.c == nil {
+				next.c, next.gen, err = l.h.start(l.ctx, l.h.src.start, l.lane, low)
+			}
+			if err == nil {
+				break
+			}
 			if l.ctx.Err() != nil {
 				return nil
 			}
@@ -113,7 +138,6 @@ func (l *hostLane) captures() *EndMessage {
 			}
 			select {
 			case <-time.After(captureRetryDelay):
-				continue
 			case <-l.ctx.Done():
 				return nil
 			}
@@ -132,19 +156,34 @@ func (l *hostLane) captures() *EndMessage {
 		} else {
 			l.lane.Link.HoldPicture(nil)
 		}
-		r := l.attach(c, gen)
-		next := l.watch(r, two, low)
+		before := r
+		if before != nil {
+			before.endPicture()
+		}
+		r = l.attach(next.c, next.gen)
+		next = startedCapture{}
+		if before != nil {
+			l.detach(before)
+		}
+		var why captureEnd
+		why, next = l.watch(r, two, low)
+		if next.c != nil {
+			low = false
+			continue
+		}
 		over := l.ctx.Err() != nil
-		if !over && next != captureOver {
+		if !over && why != captureOver {
 			// Said at once: what the Caller waits for from this capture will
 			// not be answered by the next one.
 			l.sendStatus()
 		}
 		l.detach(r)
+		c := r.c
+		r, fall = nil, why == captureLower
 		switch {
 		case over:
 			return nil
-		case next == captureOver:
+		case why == captureOver:
 			end, lost := c.ended()
 			if !lost || !l.h.admitRestart(time.Now()) {
 				if end.Code == "" {
@@ -153,9 +192,9 @@ func (l *hostLane) captures() *EndMessage {
 				return &end
 			}
 			l.sendStatus()
-		case next == captureLower:
+		case why == captureLower:
 			low = true
-		case next == captureHigher:
+		case why == captureHigher:
 			low = false
 		}
 	}
@@ -174,20 +213,46 @@ const (
 )
 
 // watch returns when the capture of r is over, the lane is, or another tier
-// fits the route.
-func (l *hostLane) watch(r *laneRun, two, low bool) captureEnd {
+// fits the route; with the sharper capture that takes over, when the device
+// could start it beside r.
+func (l *hostLane) watch(r *laneRun, two, low bool) (captureEnd, startedCapture) {
 	t := time.NewTicker(laneTick)
 	defer t.Stop()
-	var direct, turn time.Time // since when, zero: not now
+	var (
+		direct, turn time.Time // since when, zero: not now
+		prepared     bool
+		sharper      chan startedCapture // starting, nil: none is
+	)
+	// taken is the sharper capture, unless the route left it meanwhile.
+	taken := func(n startedCapture) startedCapture {
+		sharper = nil
+		if n.c != nil && (l.ctx.Err() != nil || tunnel.RelayTier(l.lane.Link.Path())) {
+			l.h.detach(n.c, 0, envelope.CodeSuperseded)
+			n.c = nil
+		}
+		return n
+	}
+	over := func() (captureEnd, startedCapture) {
+		if sharper == nil {
+			return captureOver, startedCapture{}
+		}
+		// The device may have given up this capture for the sharper one.
+		return captureOver, taken(<-sharper)
+	}
 	for {
 		select {
 		case <-l.ctx.Done():
-			return captureOver
+			return over()
 		case <-r.c.Done():
-			return captureOver
+			return over()
 		case <-l.fell:
 			if two && !low {
-				return captureLower
+				return captureLower, startedCapture{}
+			}
+		case n := <-sharper:
+			alone := n.c == nil // it can start once this one has ended
+			if n = taken(n); n.c != nil || alone && !tunnel.RelayTier(l.lane.Link.Path()) {
+				return captureHigher, n
 			}
 		case now := <-t.C:
 			l.pace(r)
@@ -206,19 +271,32 @@ func (l *hostLane) watch(r *laneRun, two, low bool) captureEnd {
 				// Of the relay only the link knows: while the lease is served
 				// there, the picture may still have its direct route.
 				if !low && !turn.IsZero() && now.Sub(turn) >= tierHold {
-					return captureLower
+					return captureLower, startedCapture{}
 				}
 				continue
 			}
 			if direct.IsZero() {
 				direct = now
 			}
+			since, pressed := r.c.idle()
 			if !low {
+				if !prepared && !since.IsZero() {
+					prepared = true
+					l.aside.Go(func() { l.h.src.ready(l.ctx, l.lane) })
+				}
 				continue
 			}
-			since, pressed := r.c.idle()
-			if now.Sub(direct) >= tierRaise || !pressed && now.Sub(direct) >= tierStill && now.Sub(since) >= tierStill {
-				return captureHigher
+			if sharper == nil && (now.Sub(direct) >= tierRaise || !pressed && now.Sub(direct) >= tierStill && now.Sub(since) >= tierStill) {
+				if !l.h.src.pairs() {
+					return captureHigher, startedCapture{}
+				}
+				ch := make(chan startedCapture, 1)
+				sharper = ch
+				l.aside.Go(func() {
+					var n startedCapture
+					n.c, n.gen, _ = l.h.start(l.ctx, l.h.src.beside, l.lane, false)
+					ch <- n
+				})
 			}
 		}
 	}
@@ -494,16 +572,23 @@ func (l *hostLane) attach(c hostCapture, gen uint64) *laneRun {
 	return r
 }
 
+// endPicture stops what r sends of the picture, before the next capture sends.
+func (r *laneRun) endPicture() {
+	r.cancel()
+	r.pic.abandon()
+}
+
 func (l *hostLane) detach(r *laneRun) {
 	l.mu.Lock()
-	l.run = nil
+	if l.run == r {
+		l.run = nil
+	}
 	l.mu.Unlock()
 	r.mu.Lock()
 	r.over = true
 	client := r.client
 	r.mu.Unlock()
-	r.cancel()
-	r.pic.abandon()
+	r.endPicture()
 	reason := envelope.CodeSlotOffline
 	if l.ctx.Err() != nil {
 		reason = envelope.CodeLeaseExpired
