@@ -715,7 +715,7 @@ func TestPictureTooBigForTheRoomWaitsOutTheHold(t *testing.T) {
 	for _, c := range []struct {
 		cut  time.Duration
 		fell int
-	}{{450 * ms, 0}, {600 * ms, 0}, {5 * time.Second, 1}} {
+	}{{450 * ms, 0}, {650 * ms, 0}, {5 * time.Second, 1}} {
 		s := newSim(t, 3, Auto, 2*ms, 40*ms)
 		s.dialTime = 100 * ms
 		s.direct(Direct)
@@ -732,8 +732,8 @@ func TestPictureTooBigForTheRoomWaitsOutTheHold(t *testing.T) {
 			s.run(10 * ms)
 		}
 		if c.fell == 1 {
-			if took := s.now - cut; host.fell != 1 || took < 650*ms || took > 800*ms {
-				t.Errorf("the picture fell %d times, after %v, want once after 700 ms", host.fell, took)
+			if took := s.now - cut; host.fell != 1 || took < pictureHold-60*ms || took > pictureHold+60*ms {
+				t.Errorf("the picture fell %d times, after %v, want once after %v", host.fell, took, pictureHold)
 			}
 			if v := host.sel.via[Picture]; v == viaNone || !slot(v).relay() {
 				t.Error("the picture did not follow to the room once it fell")
