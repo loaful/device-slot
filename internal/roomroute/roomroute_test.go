@@ -6,10 +6,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/relayproto"
@@ -23,6 +26,7 @@ type watched struct {
 	opened, closed int
 	hold           chan struct{} // non-nil: requests wait for it
 	mute           int           // so many requests from now on are never answered
+	slow           time.Duration // how late a request is answered
 }
 
 func (w *watched) Accept() (net.Conn, error) {
@@ -67,6 +71,7 @@ func startBroker(t *testing.T) (*watched, string) {
 			w.mute--
 			hold = make(chan struct{})
 		}
+		slow := w.slow
 		w.mu.Unlock()
 		if hold != nil {
 			select {
@@ -74,6 +79,11 @@ func startBroker(t *testing.T) (*watched, string) {
 			case <-r.Context().Done(): // the client hung up
 				return
 			}
+		}
+		select {
+		case <-time.After(slow):
+		case <-r.Context().Done():
+			return
 		}
 		srv.Handler().ServeHTTP(rw, r)
 	}))
@@ -92,6 +102,7 @@ func startBroker(t *testing.T) (*watched, string) {
 type side struct {
 	sel *route.Selector
 	in  chan string
+	got []string // of in, that seen has taken
 }
 
 func startSide(t *testing.T, url string, secret []byte, caller bool, mode route.Mode) *side {
@@ -186,6 +197,17 @@ func TestAbandonedDialClosesItsConnection(t *testing.T) {
 	eventually(t, 2*time.Second, "the abandoned connections closed", func() bool { _, live := w.counts(); return live == 0 })
 }
 
+func metEverywhere(sides ...*side) func() bool {
+	return func() bool {
+		for _, s := range sides {
+			if s.sel.Status().Met != [route.Classes]bool{true, true, true} {
+				return false
+			}
+		}
+		return true
+	}
+}
+
 // A lease needs all of its sockets within the 20 s it has to start. One request
 // that is never answered costs a part of them, and the socket that takes its
 // place stays open.
@@ -195,16 +217,72 @@ func TestARequestWithoutAnAnswerIsMadeAgain(t *testing.T) {
 	w.mute = 6 // the first of every socket
 	secret := bytes.Repeat([]byte{4}, 32)
 	a, b := startSide(t, url, secret, true, route.RelayOnly), startSide(t, url, secret, false, route.RelayOnly)
-	met := func() bool {
-		return a.sel.Status().Met == [route.Classes]bool{true, true, true} && b.sel.Status().Met == [route.Classes]bool{true, true, true}
-	}
-	eventually(t, dialBound/2, "every socket of both sides", met)
+	eventually(t, dialBound/2, "every socket of both sides", metEverywhere(a, b))
 	if opened, live := w.counts(); opened != 12 || live != 6 {
 		t.Errorf("%d connections were made and %d are open, want 12 and 6", opened, live)
 	}
 	time.Sleep(answerBound + 500*time.Millisecond)
 	if opened, live := w.counts(); opened != 12 || live != 6 {
 		t.Errorf("later %d connections were made and %d are open, want 12 and 6", opened, live)
+	}
+}
+
+// A broker behind a slow way answers every request, but later than the first
+// dial waits: the next one waits long enough.
+func TestASlowAnswerStillOpensTheRoom(t *testing.T) {
+	t.Parallel()
+	w, url := startBroker(t)
+	w.slow = answerBound + time.Second
+	secret := bytes.Repeat([]byte{5}, 32)
+	a, b := startSide(t, url, secret, true, route.RelayOnly), startSide(t, url, secret, false, route.RelayOnly)
+	eventually(t, 3*dialBound/4, "every socket of both sides", metEverywhere(a, b))
+}
+
+// A request that was given up may still reach the broker, after the one that
+// took its place, and then takes the seat from the socket in use. The side dials
+// again and has it back.
+func TestALateJoinDoesNotKeepTheSeat(t *testing.T) {
+	t.Parallel()
+	w, url := startBroker(t)
+	secret := bytes.Repeat([]byte{6}, 32)
+	a, b := startSide(t, url, secret, true, route.RelayOnly), startSide(t, url, secret, false, route.RelayOnly)
+	eventually(t, 5*time.Second, "every socket of both sides", metEverywhere(a, b))
+	room, err := New(url, relayproto.NewRoomTransport(nil, nil), secret, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lane := range lanes {
+		ws, _, err := websocket.Dial(t.Context(), room.endpoint+"&lane="+lane, &websocket.DialOptions{HTTPClient: room.client, HTTPHeader: room.header})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.CloseNow() // nobody reads it: it is on its way to a dial that is gone
+	}
+	for c := range route.Class(route.Classes) {
+		want := c.String() + " again"
+		var last time.Time
+		eventually(t, answerBound, want, func() bool {
+			if time.Since(last) > 100*time.Millisecond {
+				last = time.Now()
+				_, _ = a.sel.Send(c, []byte("again")), b.sel.Send(c, []byte("again"))
+			}
+			return seen(a, want) && seen(b, want)
+		})
+	}
+	if opened, _ := w.counts(); opened != 12 {
+		t.Errorf("%d connections, want 12: six, the three that took a seat late, and three that took it back", opened)
+	}
+}
+
+// seen reports whether want has arrived at s, now or before.
+func seen(s *side, want string) bool {
+	for {
+		select {
+		case got := <-s.in:
+			s.got = append(s.got, got)
+		default:
+			return slices.Contains(s.got, want)
+		}
 	}
 }
 
