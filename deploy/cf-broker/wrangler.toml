@@ -13,7 +13,8 @@ workers_dev = true
 [vars]
 PATH_PREFIX = "/slot"
 # What one stay of a lease room may use, all lanes and both directions. A
-# two-hour relay lease with picture and input is about 504,000 messages.
+# two-hour relay lease is about 640,000 messages while something moves all the
+# time, and 1,120,000 when the Caller asked for the fastest picture.
 ROOM_MAX_LIFETIME_SEC = "14400"
 # A stay that only one role ever joined ends after this long.
 ROOM_MAX_UNPAIRED_SEC = "60"

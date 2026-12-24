@@ -84,6 +84,26 @@ func requiredScreenFailureMessage(err error) string {
 	return "wda_unavailable(runner_failed)"
 }
 
+// The picture of a borrowed Android device on the relay and TURN: by default
+// screen.DefaultsForPath, up to the ceilings on request.
+var (
+	relayMaxFPSFlag = registry.Flag{
+		Name: "relay-max-fps", Kind: registry.FlagInt, Min: 1, Max: screen.RelayMaxFPS,
+		Help: "Android H.264 max video FPS while the lease runs over the relay or TURN (<= 60, default 20); more is smoother and costs the broker more messages; a direct path keeps its own 60",
+	}
+	relayBitRateFlag = registry.Flag{
+		Name: "relay-bit-rate", Kind: registry.FlagInt, Min: 100000, Max: screen.RelayMaxVideoBitRate,
+		Help: "Android H.264 video bit rate bps while the lease runs over the relay or TURN (<= 2000000, default 1000000); a direct path keeps its own 8000000",
+	}
+)
+
+// screenAskOf returns the picture that a borrow command asks for.
+func screenAskOf(env *registry.Env, in registry.Input) tunnel.ScreenOpenRequest {
+	ask := servicesOf(env).screenAsk
+	ask.RelayMaxFPS, ask.RelayVideoBitRate = in.Int(relayMaxFPSFlag.Name), in.Int(relayBitRateFlag.Name)
+	return ask
+}
+
 func borrowGroup() registry.Group {
 	return registry.Group{
 		Name:    "borrow",
@@ -112,6 +132,8 @@ func borrowVerbs(program string) []*registry.Verb {
 				{Name: "direct-timeout", Kind: registry.FlagDuration, Default: "5s", MinDur: lend.MinDirectTimeout, MaxDur: lend.MaxDirectTimeout, Help: "budget for post-Accept ICE/QUIC direct setup before auto fallback or direct failure (1s..30s, default 5s)"},
 				{Name: "stun", Kind: registry.FlagString, Input: sanitize.SingleLine, Default: lend.DefaultSTUNURI, Help: "local STUN server URI (stun:host[:port]) for bounded post-Accept srflx gathering; never sent to or accepted from peer"},
 				{Name: "no-stun", Kind: registry.FlagBool, Help: "disable STUN gathering and use host candidates only (cannot be combined with --stun)"},
+				relayMaxFPSFlag,
+				relayBitRateFlag,
 				{Name: "hold", Kind: registry.FlagBool, Help: "task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop"},
 				{Name: "ui", Kind: registry.FlagBool, Help: "open the loopback screen WebUI immediately (waiting for provider grant, then streaming live) and hold the session; implies --hold"},
 				{Name: "no-open", Kind: registry.FlagBool, Help: "with --ui: include single-use screen_ui_url in lend_link / output instead of opening the default browser"},
@@ -929,6 +951,12 @@ func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr 
 		if len(tail) > 0 {
 			m["command"] = tail
 		}
+		if v := in.Int(relayMaxFPSFlag.Name); v > 0 {
+			m["relay_max_fps"] = v
+		}
+		if v := in.Int(relayBitRateFlag.Name); v > 0 {
+			m["relay_bit_rate"] = v
+		}
 		// Validate invitation URL bounds AND full CallerOffer contract on dry-run
 		// so dry-run and live runs always agree (S3-2).
 		secDry, serr := lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
@@ -1124,6 +1152,7 @@ func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr 
 		hold:          hold,
 		ui:            ui,
 		requireScreen: requireScreen,
+		screenAsk:     screenAskOf(env, in),
 		tail:          tail,
 		resolvedPath:  resolvedPath,
 		stateDir:      stateDir,
@@ -1152,6 +1181,7 @@ type callerGrantedRun struct {
 	hold          bool // --hold or --ui; otherwise command mode runs tail
 	ui            bool
 	requireScreen bool
+	screenAsk     tunnel.ScreenOpenRequest
 	tail          []string
 	resolvedPath  string
 	stateDir      string
@@ -1383,7 +1413,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 				var serr error
 				screenProxy, serr = screen.StartRemoteProxy(screen.RemoteProxyConfig{
 					Session:            adbRemoteSess,
-					OpenRequest:        borrowSvc.screenAsk,
+					OpenRequest:        r.screenAsk,
 					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
 					Now:                env.Now,
 				})
@@ -1398,10 +1428,11 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		})
 	} else if tk.Capabilities.AllowScreen {
 		screenProxy, err = screen.StartRemoteProxy(screen.RemoteProxyConfig{
-			Session:  adbRemoteSess,
-			StateDir: sockRoot,
-			LeaseID:  tk.LeaseID,
-			Now:      env.Now,
+			Session:     adbRemoteSess,
+			OpenRequest: r.screenAsk,
+			StateDir:    sockRoot,
+			LeaseID:     tk.LeaseID,
+			Now:         env.Now,
 		})
 	}
 	if err != nil {

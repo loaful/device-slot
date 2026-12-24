@@ -124,6 +124,18 @@ func labArg(args, name string) int {
 	return n
 }
 
+// asked is what the server that makes the picture was asked for.
+func (d *labDevice) asked() (enc screen.EncoderOptions) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for scid, args := range d.servers {
+		if d.accepts[scid] > 0 {
+			enc = screen.EncoderOptions{MaxSize: labArg(args, "max_size"), MaxFPS: labArg(args, "max_fps"), VideoBitRate: labArg(args, "video_bit_rate")}
+		}
+	}
+	return enc
+}
+
 func startLabDevice(t testing.TB, d *labDevice) *labDevice {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
