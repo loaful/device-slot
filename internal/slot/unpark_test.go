@@ -569,3 +569,54 @@ func TestReconcileBeforeAcquireIOSParkedSlot(t *testing.T) {
 		}
 	})
 }
+
+// A release and the session it ends both park the slot when the session cannot
+// confirm its cleanup, in either order. The marker keeps what only the lease
+// record knew and why the slot is parked, or `unpark` cannot recover it.
+func TestAParkedSlotKeepsWhyWhoeverParksItLast(t *testing.T) {
+	now := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	const udid = "589C0CBE-9DBE-4537-8961-C899FAAAF66C"
+	said := envelope.New(envelope.CodeCleanupPending, store.WDACleanupDetailPrefix+"simctl terminate: exit status 1")
+	for _, sessionFirst := range []bool{true, false} {
+		stateDir, pid := t.TempDir(), 7001
+		rec := store.LeaseRecord{
+			LeaseID: "sl-1", Serial: udid, Slot: udid, Platform: string(PlatformIOS), Kind: string(KindSimulator),
+			Owner: "alice", PID: &pid, Fence: 3, Transport: "local", Profile: "full", Scoped: true,
+			CreatedAt: now.Format(time.RFC3339), TTLSec: 600,
+			ExpiresEpoch: now.Add(10 * time.Minute).Unix(), ExpiresAt: now.Add(10 * time.Minute).Format(time.RFC3339),
+		}
+		if err := store.WriteLeaseAtomic(stateDir, udid, rec); err != nil {
+			t.Fatal(err)
+		}
+		mgr := &Manager{ADB: &fakeADB{}, Proc: &fakeProc{alive: map[int]bool{pid: true}}, Now: func() time.Time { return now }}
+		session := func() {
+			if err := mgr.MarkCleanupPendingForLease(t.Context(), stateDir, udid, rec.LeaseID, rec.Fence, said.Message); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.ReleaseGeneration(t.Context(), stateDir, udid, rec.LeaseID, rec.Fence); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mgr.RevokeScoped = func(context.Context, string, store.LeaseRecord, envelope.Code) error {
+			if sessionFirst {
+				session()
+			}
+			return said
+		}
+		_, err := mgr.Release(t.Context(), RuntimeEnv{Program: "device-slot", StateDir: stateDir, Home: t.TempDir()},
+			ReleaseOptions{Serial: udid, Owner: "alice", LeaseID: rec.LeaseID, Fence: rec.Fence})
+		if envelope.As(err).Code != envelope.CodeCleanupPending {
+			t.Fatalf("release = %v, want cleanup_pending", err)
+		}
+		if !sessionFirst {
+			session()
+		}
+		cps, err := store.ReadCleanupPending(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cp := cps[udid]; cp.Platform != rec.Platform || cp.Kind != rec.Kind || cp.Reason != store.CleanupReasonWDA || cp.Detail != said.Message {
+			t.Errorf("session first %v: parked as %+v", sessionFirst, cp)
+		}
+	}
+}

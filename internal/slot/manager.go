@@ -1364,7 +1364,7 @@ func (m *Manager) Takeover(ctx context.Context, env RuntimeEnv, opts TakeoverOpt
 		if rec.Scoped && incumbentPIDAlive {
 			if revErr := m.revokeScopedIncumbent(ctx, env.StateDir, rec, envelope.CodePreempted); revErr != nil {
 				if envelope.As(revErr).Code == envelope.CodeCleanupPending {
-					_ = m.MarkCleanupPendingForLease(ctx, env.StateDir, spec.Serial, rec.LeaseID, rec.Fence, revErr.Error())
+					_ = m.MarkCleanupPendingForLease(ctx, env.StateDir, spec.Serial, rec.LeaseID, rec.Fence, envelope.As(revErr).Message)
 				} else if envelope.As(revErr).Code == envelope.CodeResourceLocked {
 					// If the incumbent already exited cleanly while we were dialing
 					// its control socket, surface superseded rather than resource_locked.
@@ -1898,7 +1898,7 @@ func (m *Manager) finalizeReleaseLocked(
 		_ = h.Release()
 		if revErr := m.revokeScopedIncumbent(ctx, env.StateDir, rec, envelope.CodePreempted); revErr != nil {
 			if envelope.As(revErr).Code == envelope.CodeCleanupPending {
-				_ = m.MarkCleanupPendingForLease(ctx, env.StateDir, serial, rec.LeaseID, rec.Fence, revErr.Error())
+				_ = m.MarkCleanupPendingForLease(ctx, env.StateDir, serial, rec.LeaseID, rec.Fence, envelope.As(revErr).Message)
 			}
 			return ReleaseResult{}, revErr
 		}
