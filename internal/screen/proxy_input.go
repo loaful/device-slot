@@ -134,7 +134,7 @@ var errProxyQueueClosed = envelope.New(envelope.CodeSlotOffline, "screen connect
 // pointers lie between them, and a scroll absorbs the pending scroll past
 // moves: no discrete event or echo is ever crossed. A run of moves ahead of
 // a discrete event is thus at most one move per pointer, each of which the
-// relay pacer spaces 50 ms apart (spec §14, codex-02 S3).
+// relay pacer spaces 25 ms apart (codex-02 S3).
 func (q *proxyInputQueue) push(ctx context.Context, it proxyItem) error {
 	for {
 		q.mu.Lock()
@@ -162,7 +162,7 @@ func (q *proxyInputQueue) push(ctx context.Context, it proxyItem) error {
 			}
 			if it.kind == proxyItemInput && it.in.Op == "scroll" {
 				// A scroll absorbs the newest pending scroll of the same
-				// (epoch, gen): relay paces scrolls to <= 20 Hz (spec §14).
+				// (epoch, gen): relay paces scrolls to <= 40 Hz.
 				for j := len(q.items) - 1; j >= 0; j-- {
 					prev := q.items[j]
 					if prev.kind == proxyItemCoalesced {
@@ -221,9 +221,10 @@ func (q *proxyInputQueue) pop(ctx context.Context) (proxyItem, bool) {
 	}
 }
 
-// proxyRelayContinuousGap paces MOVE and scroll on relay to <= 20 Hz (spec
-// §14); later moves of the same pointer coalesce into the held one.
-const proxyRelayContinuousGap = 50 * time.Millisecond
+// proxyRelayContinuousGap paces MOVE and scroll on relay to <= 40 Hz; later
+// moves of the same pointer coalesce into the held one. A list moves on the
+// phone only when a move arrives, so a drag shows no more pictures than this.
+const proxyRelayContinuousGap = 25 * time.Millisecond
 
 // isProxyContinuous reports a pending MOVE or scroll.
 func isProxyContinuous(it proxyItem) bool {
@@ -249,7 +250,7 @@ func hasProxyUrgentBehind(items []proxyItem) bool {
 
 // proxyPacer is the relay lane's one continuous-input clock (spec §14):
 // every local connection's sender claims its MOVE/SCROLL slot from it, so
-// the carrier carries <= 20 Hz of continuous input in aggregate.
+// the carrier carries <= 40 Hz of continuous input in aggregate.
 type proxyPacer struct {
 	mu      sync.Mutex
 	last    time.Time
@@ -262,7 +263,7 @@ type proxyPacer struct {
 // proxyRelayContinuousGap slot of burst debt (advancing pc.last by
 // proxyRelayContinuousGap only while pc.last.Sub(now) <= proxyRelayContinuousGap
 // after the advance), so human drag -> touch up flushes in 0 ms while tight
-// move/discrete loops still strictly obey the <= 20 Hz bound (docs/screen-wire.md
+// move/discrete loops still strictly obey the <= 40 Hz bound (docs/screen-wire.md
 // §4.4, spec §14).
 func (pc *proxyPacer) claim(now time.Time, urgent bool) time.Duration {
 	pc.mu.Lock()

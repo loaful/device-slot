@@ -25,7 +25,7 @@ Use this reference when running on the **Provider** machine — the Mac (or a he
    - Configures default bounded keep-awake (`--keep-awake on` runs `/usr/bin/caffeinate -i -t <sec> -w <pid>`; pass `--keep-awake off` to disable, or `--dry-run` to preview without writing).
 
 2. **Optional P2P / TURN & proxy tuning (recommended for low-latency remote `screen ui`)**:
-   - After you click **Lend**, `device-slot` negotiates a direct encrypted QUIC path (`direct_lan` or `direct_p2p` via STUN, `60 fps / 8 Mbps`) and falls back to `turn_udp` or WebSocket `relay` (`20 fps / 1 Mbps`) if NAT traversal times out (`ice_timeout`).
+   - After you click **Lend**, `device-slot` negotiates a direct encrypted QUIC path (`direct_lan` or `direct_p2p` via STUN, `60 fps / 8 Mbps`) and falls back to `turn_udp` or WebSocket `relay` (`60 fps / 2 Mbps`, or `20 fps / 1 Mbps` on a link that does not carry it) if NAT traversal times out (`ice_timeout`).
    - **If you run Clash / Surge TUN (`198.18.0.0/15` Fake-IP)**: add `+.cloudflare.com` (for `stun.cloudflare.com`) and your broker/TURN domain to `fake-ip-filter` and `DIRECT` rules. Otherwise Fake-IP hijacks STUN DNS (`198.18.x.y` is rejected by SSRF/Fake-IP filtering) and routes fallback WebSocket relay traffic through the proxy node, adding hundreds of milliseconds of RTT.
    - **Optional owner TURN/UDP server** (helps cross symmetric NATs without WebSocket relay):
      ```sh

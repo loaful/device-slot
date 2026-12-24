@@ -33,6 +33,9 @@ type hostSub interface {
 	// lost says that a group was given up: the subscription goes on from a new
 	// keyframe.
 	lost()
+	// overflows is how often the path fell so far behind the picture that
+	// queued frames were dropped.
+	overflows() uint64
 }
 
 // hostCapture is one running capture as a lane serves it.
@@ -58,22 +61,22 @@ type hostCapture interface {
 
 // hostSource starts captures of one device.
 type hostSource interface {
-	// tiers reports whether a direct route gets a picture that the relay
-	// cannot carry.
-	tiers(asked tunnel.ScreenOpenRequest) bool
-	// start runs a capture as stream generation gen, under the relay's
-	// ceilings when low.
-	start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error)
+	// differ reports whether the ceilings of a and b give different pictures.
+	differ(asked tunnel.ScreenOpenRequest, a, b PathClass) bool
+	// start runs a capture as stream generation gen, under the ceilings of
+	// tier.
+	start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, tier PathClass) (hostCapture, error)
 	// pairs reports whether beside is worth a try.
 	pairs() bool
 	// beside is start next to a capture that runs or is just ending, and
 	// returns once the new one has its first keyframe. It fails on a device
 	// that does not run two, which pairs then knows; start works all the same
 	// once the other one is gone.
-	beside(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error)
-	// ready prepares the relay tier's capture of lane, so that it starts
-	// faster. unready gives that up at the end of the lane.
-	ready(ctx context.Context, lane *tunnel.ScreenLane)
+	beside(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, tier PathClass) (hostCapture, error)
+	// ready prepares the capture that lane falls to from its direct route, of
+	// the given tier, so that it starts faster. unready gives that up at the
+	// end of the lane.
+	ready(ctx context.Context, lane *tunnel.ScreenLane, tier PathClass)
 	unready()
 	// close ends the source for good, with the captures that still run. It
 	// does not wait: the lease owner's WaitCleanup does.
@@ -86,7 +89,8 @@ type hostSource interface {
 // which the driver registers with the gate, ends it for good.
 type HostScreen struct {
 	src     hostSource
-	serveMu sync.Mutex // one lane at a time
+	serveMu sync.Mutex  // one lane at a time
+	slow    atomic.Bool // the relay did not carry its picture, and gets PathSlow's until the lease ends
 
 	mu       sync.Mutex
 	closed   bool
@@ -123,10 +127,10 @@ func (h *HostScreen) admitRestart(now time.Time) bool {
 
 var errScreenClosed = envelope.New(envelope.CodePreempted, "screen capture is closed")
 
-type startCapture func(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error)
+type startCapture func(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, tier PathClass) (hostCapture, error)
 
 // start runs a capture that how starts, as the next stream generation.
-func (h *HostScreen) start(ctx context.Context, how startCapture, lane *tunnel.ScreenLane, low bool) (hostCapture, uint64, error) {
+func (h *HostScreen) start(ctx context.Context, how startCapture, lane *tunnel.ScreenLane, tier PathClass) (hostCapture, uint64, error) {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -135,7 +139,7 @@ func (h *HostScreen) start(ctx context.Context, how startCapture, lane *tunnel.S
 	h.gen++
 	gen := h.gen
 	h.mu.Unlock()
-	c, err := how(ctx, lane, gen, low)
+	c, err := how(ctx, lane, gen, tier)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -195,8 +199,8 @@ func NewHostScreen(cfg HostScreenConfig) *HostScreen {
 	return &HostScreen{src: &androidSource{cfg: cfg, jar: newDeviceJar(cfg.Bridge, cfg.StateDir, fmt.Sprintf("%08x", id), cfg.Now, cfg.TeardownTimeout)}}
 }
 
-// androidSource starts one scrcpy-server per capture. While a picture runs that
-// the relay cannot carry, a server of the relay tier waits on the device: it
+// androidSource starts one scrcpy-server per capture. While the picture of the
+// direct tier runs, a server of the tier below waits on the device: it
 // has everything but an encoder, which it starts when it is connected to.
 type androidSource struct {
 	cfg HostScreenConfig
@@ -217,15 +221,15 @@ type waitingServer struct {
 // encoderStart bounds the time from a server's answer to its first keyframe.
 const encoderStart = time.Second
 
-func (a *androidSource) tiers(asked tunnel.ScreenOpenRequest) bool {
-	high, err := ResolveEncoderOptions(PathDirect, EncoderOptions(asked))
-	low, lerr := ResolveEncoderOptions(PathRelay, EncoderOptions(asked))
-	return err == nil && lerr == nil && high != low
+func (a *androidSource) differ(asked tunnel.ScreenOpenRequest, x, y PathClass) bool {
+	of, err := ResolveEncoderOptions(x, EncoderOptions(asked))
+	other, oerr := ResolveEncoderOptions(y, EncoderOptions(asked))
+	return err == nil && oerr == nil && of != other
 }
 
 // start waits for the device cleanup of the captures before: afterwards no
 // encoder of the lease runs.
-func (a *androidSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error) {
+func (a *androidSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, tier PathClass) (hostCapture, error) {
 	b := a.cfg.Bridge
 	if err := b.WaitCleanupContext(ctx); err != nil {
 		return nil, envelope.New(envelope.CodePreempted, "lease closed during screen start")
@@ -233,7 +237,7 @@ func (a *androidSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen 
 	if b.CleanupPending() {
 		return nil, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", b.LeaseInfo().Serial)
 	}
-	s, err := a.open(ctx, lane, low)
+	s, err := a.open(ctx, lane, tier)
 	if err != nil {
 		return nil, err
 	}
@@ -245,8 +249,8 @@ func (a *androidSource) pairs() bool { return !a.single.Load() }
 
 var errOneEncoder = envelope.New(envelope.CodeCapabilityUnsupported, "the device runs one encoder at a time")
 
-func (a *androidSource) beside(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error) {
-	s, err := a.open(ctx, lane, low)
+func (a *androidSource) beside(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, tier PathClass) (hostCapture, error) {
+	s, err := a.open(ctx, lane, tier)
 	if err == nil {
 		t := time.NewTimer(encoderStart)
 		defer t.Stop()
@@ -267,9 +271,10 @@ func (a *androidSource) beside(ctx context.Context, lane *tunnel.ScreenLane, gen
 	return nil, err
 }
 
-// open connects to the server that waits for this tier, or to a new one.
-func (a *androidSource) open(ctx context.Context, lane *tunnel.ScreenLane, low bool) (*Session, error) {
-	if low {
+// open connects to the server that waits, or to a new one. One waits only while
+// the lane is on its direct route, for the tier it falls to.
+func (a *androidSource) open(ctx context.Context, lane *tunnel.ScreenLane, tier PathClass) (*Session, error) {
+	if tier != PathDirect {
 		a.mu.Lock()
 		w := a.waiting
 		a.waiting = nil
@@ -287,7 +292,7 @@ func (a *androidSource) open(ctx context.Context, lane *tunnel.ScreenLane, low b
 			}
 		}
 	}
-	s, err := launchSession(ctx, a.session(lane, low))
+	s, err := launchSession(ctx, a.session(lane, tier))
 	if err != nil {
 		return nil, err
 	}
@@ -297,17 +302,13 @@ func (a *androidSource) open(ctx context.Context, lane *tunnel.ScreenLane, low b
 	return s, nil
 }
 
-func (a *androidSource) session(lane *tunnel.ScreenLane, low bool) SessionConfig {
-	path := PathDirect
-	if low {
-		path = PathRelay
-	}
+func (a *androidSource) session(lane *tunnel.ScreenLane, tier PathClass) SessionConfig {
 	return SessionConfig{
 		Bridge:              a.cfg.Bridge,
 		jar:                 a.jar,
 		StateDir:            a.cfg.StateDir,
 		Rights:              Rights(lane.Rights),
-		Path:                path,
+		Path:                tier,
 		Encoder:             EncoderOptions(lane.Asked),
 		Now:                 a.cfg.Now,
 		ConnectTimeout:      a.cfg.ConnectTimeout,
@@ -318,7 +319,7 @@ func (a *androidSource) session(lane *tunnel.ScreenLane, low bool) SessionConfig
 	}
 }
 
-func (a *androidSource) ready(ctx context.Context, lane *tunnel.ScreenLane) {
+func (a *androidSource) ready(ctx context.Context, lane *tunnel.ScreenLane, tier PathClass) {
 	w := &waitingServer{launched: make(chan struct{})}
 	a.mu.Lock()
 	if a.closed || a.waiting != nil {
@@ -327,7 +328,7 @@ func (a *androidSource) ready(ctx context.Context, lane *tunnel.ScreenLane) {
 	}
 	a.waiting = w
 	a.mu.Unlock()
-	w.s, _ = launchSession(ctx, a.session(lane, true)) // without it the fall starts a new one
+	w.s, _ = launchSession(ctx, a.session(lane, tier)) // without it the fall starts a new one
 	close(w.launched)
 }
 
@@ -430,12 +431,15 @@ func NewMJPEGHostScreen(sess *MJPEGSession) *HostScreen {
 // tier is a setting of it.
 type mjpegSource struct{ s *MJPEGSession }
 
-func (m mjpegSource) tiers(tunnel.ScreenOpenRequest) bool { return true }
+// differ: there are two presets, one of them for every route but a direct one.
+func (m mjpegSource) differ(_ tunnel.ScreenOpenRequest, a, b PathClass) bool {
+	return (a == PathDirect) != (b == PathDirect)
+}
 
-func (m mjpegSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error) {
+func (m mjpegSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, tier PathClass) (hostCapture, error) {
 	path := lane.Link.Path()
 	switch {
-	case low:
+	case tier != PathDirect:
 		path = tunnel.PathRelay
 	case tunnel.RelayTier(path):
 		path = tunnel.PathDirectP2P
@@ -461,12 +465,12 @@ func (m mjpegSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uin
 // pairs: there is one stream, and its tier is a setting of it.
 func (m mjpegSource) pairs() bool { return false }
 
-func (m mjpegSource) beside(context.Context, *tunnel.ScreenLane, uint64, bool) (hostCapture, error) {
+func (m mjpegSource) beside(context.Context, *tunnel.ScreenLane, uint64, PathClass) (hostCapture, error) {
 	return nil, errOneEncoder
 }
 
-func (m mjpegSource) ready(context.Context, *tunnel.ScreenLane) {}
-func (m mjpegSource) unready()                                  {}
+func (m mjpegSource) ready(context.Context, *tunnel.ScreenLane, PathClass) {}
+func (m mjpegSource) unready()                                             {}
 
 // close leaves the stream alone: the lease's driver ends it.
 func (m mjpegSource) close([]hostCapture, envelope.Code) {}
@@ -549,6 +553,9 @@ func (s mjpegSub) next(ctx context.Context) (subscriberEvent, bool) {
 
 func (s mjpegSub) keyWaits() bool { return false }
 func (s mjpegSub) lost()          {}
+
+// overflows: every JPEG is complete, so a slow path only shows fewer of them.
+func (s mjpegSub) overflows() uint64 { return 0 }
 
 func applyPathPresetWithRetry(ctx context.Context, sess *MJPEGSession, path tunnel.PathKind) error {
 	err := sess.ApplyPathPreset(ctx, path)

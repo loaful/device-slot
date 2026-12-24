@@ -14,8 +14,8 @@ func TestDefaultsForPathTurnUDPUsesRelayCap(t *testing.T) {
 	if turnDef == directDef {
 		t.Fatalf("turn_udp must not inherit direct 8Mbps/60fps cap: %+v", turnDef)
 	}
-	if unknownDef != relayDef {
-		t.Fatalf("unknown path must fail safe to relay cap %+v, got %+v", relayDef, unknownDef)
+	if want := (PathDefaults{MaxSize: 1024, MaxFPS: 20, VideoBitRate: 1_000_000}); unknownDef != want || DefaultsForPath(PathSlow) != want {
+		t.Fatalf("unknown path = %+v, slow path = %+v, want both %+v", unknownDef, DefaultsForPath(PathSlow), want)
 	}
 
 	got, err := ResolveEncoderOptions(PathTurnUDP, EncoderOptions{
@@ -26,8 +26,8 @@ func TestDefaultsForPathTurnUDPUsesRelayCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveEncoderOptions(turn_udp): %v", err)
 	}
-	if got.MaxSize != 1024 || got.MaxFPS != 20 || got.VideoBitRate != 1_000_000 {
-		t.Fatalf("ResolveEncoderOptions(turn_udp) = %+v, want clamped to 1024/20/1000000", got)
+	if got.MaxSize != 1024 || got.MaxFPS != 60 || got.VideoBitRate != 2_000_000 {
+		t.Fatalf("ResolveEncoderOptions(turn_udp) = %+v, want clamped to 1024/60/2000000", got)
 	}
 }
 
@@ -47,7 +47,7 @@ func TestPathAwareIFrameIntervalPreservesDirectAndWidensRelayAndTurn(t *testing.
 	}
 
 	// Relay, TURN, and unknown paths widen periodic IDRs to 60s.
-	for _, p := range []PathClass{PathRelay, PathTurnUDP, PathClass("unknown_future_tier")} {
+	for _, p := range []PathClass{PathRelay, PathTurnUDP, PathSlow, PathClass("unknown_future_tier")} {
 		args := FixedServerArgsForPath(p, "12345678", enc)
 		if !containsArg(args, "video_codec_options=i-frame-interval:int=60") {
 			t.Fatalf("FixedServerArgsForPath(%q) = %v, want i-frame-interval:int=60", p, args)

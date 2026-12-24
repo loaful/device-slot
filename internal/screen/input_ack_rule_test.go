@@ -131,7 +131,7 @@ func TestProxyAckSweepResolvesEarlierContinuousWaits(t *testing.T) {
 	}
 }
 
-// Spec §14: on relay a MOVE goes out at most every 50 ms (<= 20 Hz) and
+// Spec §14: on relay a MOVE goes out at most every 25 ms (<= 40 Hz) and
 // later moves of the pointer coalesce into it; a discrete event behind a
 // held move releases it at once.
 func TestProxyInputQueueRelayPacesMovesAndKeepsOrder(t *testing.T) {
@@ -150,13 +150,13 @@ func TestProxyInputQueueRelayPacesMovesAndKeepsOrder(t *testing.T) {
 		t.Fatalf("popPaced = %+v %t", got, ok)
 	}
 	if d := time.Since(start); d < proxyRelayContinuousGap-5*time.Millisecond {
-		t.Fatalf("a move was released after %v, want >= %v (<= 20 Hz)", d, proxyRelayContinuousGap)
+		t.Fatalf("a move was released after %v, want >= %v (<= 40 Hz)", d, proxyRelayContinuousGap)
 	}
 
 	// A move held for pacing, then an UP behind it: borrowing at most 1 slot of
 	// burst debt flushes both in 0 ms (docs/screen-wire.md §4.4), while an
 	// immediate second move+DOWN behind that borrowed debt still waits one
-	// 50 ms slot so continuous rate stays <= 20 Hz (spec §14).
+	// 25 ms slot so continuous rate stays <= 40 Hz (spec §14).
 	_ = q.push(ctx, move(2, 20))
 	_ = q.push(ctx, proxyItem{kind: proxyItemInput, origID: 3, gen: 1, in: InputMessage{Op: "touch", Action: "up", PointerID: 1, Epoch: 1}})
 	start = time.Now()
@@ -200,7 +200,7 @@ func TestProxyInputQueueRelayPacesMovesAndKeepsOrder(t *testing.T) {
 // a discrete event or echo may borrow at most 1 slot of burst debt. From idle,
 // pointer 2's move takes the unborrowed slot and pointer 1's move borrows the
 // single allowed debt slot so echo+UP flush without delay, while further moves
-// ahead of discrete/echo events wait >= 50 ms per slot.
+// ahead of discrete/echo events wait >= 25 ms per slot.
 func TestProxyRelayPacingIsHardBehindDiscreteAndEcho(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -284,7 +284,7 @@ func TestProxyRelayZeroDelayDiscreteFlushAndBoundedBurstLoop(t *testing.T) {
 		return proxyItem{kind: proxyItemInput, origID: id, gen: 1, in: InputMessage{Op: "touch", Action: "down", PointerID: ptr, Epoch: 1}}
 	}
 
-	// 1. A move already blocked on popPaced's 50 ms timer wakes and flushes in
+	// 1. A move already blocked on popPaced's 25 ms timer wakes and flushes in
 	//    0 ms as soon as a discrete touch UP arrives behind it.
 	q := newProxyInputQueue()
 	pacer := &proxyPacer{last: time.Now()}
@@ -327,7 +327,7 @@ func TestProxyRelayZeroDelayDiscreteFlushAndBoundedBurstLoop(t *testing.T) {
 	}
 
 	// 3. Pathological rapid move/up/down loop: 22 continuous moves interspersed
-	//    with discrete events still obey <= 20 Hz after the single borrowed slot.
+	//    with discrete events still obey <= 40 Hz after the single borrowed slot.
 	qLoop := newProxyInputQueue()
 	var claims []time.Time
 	loopPacer := &proxyPacer{onClaim: func(at time.Time) { claims = append(claims, at) }}
@@ -353,11 +353,11 @@ func TestProxyRelayZeroDelayDiscreteFlushAndBoundedBurstLoop(t *testing.T) {
 		t.Fatalf("claimed %d continuous slots, want %d", len(claims), pairs)
 	}
 	// Slot 0 is free from idle, slot 1 borrows 1 slot, slots 2..21 (20 intervals)
-	// must each wait 50 ms => >= 20 * 50ms = 1.0s.
+	// must each wait 25 ms => >= 20 * 25ms = 0.5s.
 	const tol = 5 * time.Millisecond
 	wantMin := time.Duration(pairs-2)*proxyRelayContinuousGap - 2*tol
 	if elapsed < wantMin {
-		t.Fatalf("%d rapid move/up loops finished in %v (%.1f Hz), want >= %v (<= 20 Hz)", pairs, elapsed, float64(pairs)/elapsed.Seconds(), wantMin)
+		t.Fatalf("%d rapid move/up loops finished in %v (%.1f Hz), want >= %v (<= 40 Hz)", pairs, elapsed, float64(pairs)/elapsed.Seconds(), wantMin)
 	}
 	// The slots are a schedule: one that is taken late, because this process
 	// woke late, does not move the next one. So each is held to the schedule,
@@ -371,7 +371,7 @@ func TestProxyRelayZeroDelayDiscreteFlushAndBoundedBurstLoop(t *testing.T) {
 
 // Spec §14: the relay pacing holds for a move that arrives at an empty
 // queue (the sender was already waiting), and for the carrier as a whole:
-// two local connections dragging at once share one <= 20 Hz clock, and a
+// two local connections dragging at once share one <= 40 Hz clock, and a
 // move of another pointer never releases a paced one (codex-02 S3).
 func TestProxyRelayPacingHoldsForArrivalsAndAcrossLocals(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -431,7 +431,7 @@ func TestProxyRelayPacingHoldsForArrivalsAndAcrossLocals(t *testing.T) {
 	slices.SortFunc(sent, func(a, b time.Time) int { return a.Compare(b) })
 	for i := 1; i < len(sent); i++ {
 		if d := sent[i].Sub(sent[i-1]); d < proxyRelayContinuousGap-tol {
-			t.Fatalf("continuous inputs %d and %d went out %v apart across two locals, want >= %v (<= 20 Hz per carrier)", i-1, i, d, proxyRelayContinuousGap)
+			t.Fatalf("continuous inputs %d and %d went out %v apart across two locals, want >= %v (<= 40 Hz per carrier)", i-1, i, d, proxyRelayContinuousGap)
 		}
 	}
 	if len(sent) < 5 {

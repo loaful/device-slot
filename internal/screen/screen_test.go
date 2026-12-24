@@ -76,7 +76,7 @@ func TestEncoderOptionsClampingAndFixedArgs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if enc.MaxSize != 1024 || enc.MaxFPS != 20 || enc.VideoBitRate != 1_000_000 {
+	if enc.MaxSize != 1024 || enc.MaxFPS != 60 || enc.VideoBitRate != 2_000_000 {
 		t.Fatalf("relay clamp failed: got %+v", enc)
 	}
 	// Caller lowering below defaults is honored.

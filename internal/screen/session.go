@@ -105,6 +105,11 @@ type Subscriber struct {
 	// bottleneck carries one keyframe at a time instead of a reset loop
 	// (spec §12: one bounded keyframe serialization).
 	resetOwed bool
+	// overflowed counts the overflows of the queue that show a path too slow
+	// for the picture. One without a credit since the last counts as the same:
+	// on a path that carries nothing for a while the picture is not at fault.
+	overflowed uint64
+	credited   bool
 }
 
 // Events returns a channel signaled whenever events are queued or closed.
@@ -168,6 +173,12 @@ func (sub *Subscriber) keyWaits() bool {
 	return sub.lastKeyLocked() >= 0
 }
 
+func (sub *Subscriber) overflows() uint64 {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	return sub.overflowed
+}
+
 // lost drops what is queued before the freshest keyframe, or asks for one.
 func (sub *Subscriber) lost() {
 	sub.mu.Lock()
@@ -196,6 +207,7 @@ func (sub *Subscriber) wake() {
 func (sub *Subscriber) OnCredit(seq uint64) {
 	sub.credits.OnCredit(seq)
 	sub.mu.Lock()
+	sub.credited = true
 	reset := sub.resetOwed && !sub.closed && sub.awaitingKeyframe && !sub.credits.KeyInFlight()
 	if reset || !sub.awaitingKeyframe {
 		sub.resetOwed = false
@@ -302,6 +314,10 @@ func (sub *Subscriber) admitLiveLocked(vf *VideoFrame, now time.Time) (needReset
 		sub.queue = dropQueuedVideo(sub.queue, &sub.droppedCount)
 		sub.droppedCount++
 		sub.awaitingKeyframe, sub.jumped = true, true
+		if sub.credited {
+			sub.credited = false
+			sub.overflowed++
+		}
 		return true
 	}
 	sub.queue = append(sub.queue, subscriberEvent{video: vf, at: now})

@@ -44,6 +44,9 @@ const (
 	PathDirect  PathClass = "direct"
 	PathTurnUDP PathClass = "turn_udp"
 	PathRelay   PathClass = "relay"
+	// PathSlow is a relay or TURN route that turned out not to carry their
+	// picture.
+	PathSlow PathClass = "slow"
 )
 
 // PathDefaults holds the maximum allowed encoder settings for one path class.
@@ -53,22 +56,18 @@ type PathDefaults struct {
 	VideoBitRate int
 }
 
-// DefaultsForPath returns the spec §3.4 / v0.7.0 D4 defaults/ceilings for path.
-// Only explicit PathDirect uses the 8 Mbps / 60 fps envelope; PathRelay,
-// PathTurnUDP, and any unknown path stay at the conservative relay cap until
-// Goal 05 measures a TURN-specific cap.
+// DefaultsForPath returns the defaults and ceilings of path. The relay's keep a
+// lease with a moving picture and a dragging finger under 200 messages a second
+// at the broker (docs/evidence/relay-picture.json). A slow or an unknown path
+// gets what 0.15 MB/s carry.
 func DefaultsForPath(path PathClass) PathDefaults {
-	if path == PathDirect {
-		return PathDefaults{
-			MaxSize:      1920,
-			MaxFPS:       60,
-			VideoBitRate: 8_000_000,
-		}
-	}
-	return PathDefaults{
-		MaxSize:      1024,
-		MaxFPS:       20,
-		VideoBitRate: 1_000_000,
+	switch path {
+	case PathDirect:
+		return PathDefaults{MaxSize: 1920, MaxFPS: 60, VideoBitRate: 8_000_000}
+	case PathRelay, PathTurnUDP:
+		return PathDefaults{MaxSize: 1024, MaxFPS: 60, VideoBitRate: 2_000_000}
+	default:
+		return PathDefaults{MaxSize: 1024, MaxFPS: 20, VideoBitRate: 1_000_000}
 	}
 }
 
@@ -109,8 +108,7 @@ const (
 	// DirectIFrameIntervalSec is the periodic H.264 IDR interval on direct paths.
 	DirectIFrameIntervalSec = 4
 	// RelayIFrameIntervalSec widens periodic H.264 IDRs on reliable relay and
-	// relay-capped TURN paths so 1 Mbps links avoid 4 s keyframe serialization
-	// stalls while RESET_VIDEO serves immediate on-demand IDRs on subscribe or
+	// TURN paths so slow links avoid 4 s keyframe serialization stalls while RESET_VIDEO serves immediate on-demand IDRs on subscribe or
 	// queue overflow.
 	RelayIFrameIntervalSec = 60
 )

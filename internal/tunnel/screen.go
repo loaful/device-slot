@@ -176,5 +176,5 @@ func (t *ScreenTracker) statsLocked() ScreenStats {
 }
 
 // RelayTier reports whether path carries the picture under the relay's
-// ceilings: the relay itself, and TURN until its own are measured.
+// ceilings: the relay itself, and TURN.
 func RelayTier(path PathKind) bool { return path != PathDirectLAN && path != PathDirectP2P }

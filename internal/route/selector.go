@@ -16,6 +16,10 @@ const (
 	queueLimit = 32 << 10
 	bulkBatch  = 8 << 10
 	bulkLinger = 10 * time.Millisecond
+	// ackLinger is how long after one message with acknowledgements of the
+	// picture the Caller sends the next: at one for every frame they cost the
+	// broker as many messages as the picture itself.
+	ackLinger = 30 * time.Millisecond
 	// freshDial is how long a room socket that nothing answered is left alone
 	// before it is dialed again: the peer may simply not be there.
 	freshDial   = 5 * time.Second
@@ -90,6 +94,7 @@ type lane struct {
 	queue   [][]byte
 	bytes   int
 	firstAt time.Duration // when the oldest queued packet came
+	wroteAt time.Duration // when the last message left the queue
 	signals [][]byte
 	writing int // messages a room socket is just taking
 	blind   int // bytes written to the socket before anything was heard on it
@@ -350,7 +355,7 @@ func (s *Selector) Tick() {
 	defer s.mu.Unlock()
 	if !s.closed {
 		s.step(s.cfg.Now())
-		s.moved.Broadcast() // bulk that waited for company
+		s.moved.Broadcast() // what waited for company
 	}
 }
 
@@ -1037,7 +1042,7 @@ func (s *Selector) message(c Class, now time.Duration) []byte {
 	if p.heard < p.opened && ln.blind >= blindLimit[c] {
 		return nil // the peer may not be there
 	}
-	if len(ln.queue) == 0 || c == Bulk && ln.bytes < bulkBatch && now-ln.firstAt < bulkLinger {
+	if len(ln.queue) == 0 || s.lingers(c, now) {
 		return nil
 	}
 	b := make([]byte, headerBytes, headerBytes+min(ln.bytes+2*len(ln.queue), maxMessage))
@@ -1052,12 +1057,25 @@ func (s *Selector) message(c Class, now time.Duration) []byte {
 		ln.bytes -= len(q)
 	}
 	ln.queue = ln.queue[n:]
-	ln.firstAt = now
+	ln.firstAt, ln.wroteAt = now, now
 	ln.blind += len(b)
 	s.cfg.Keys.putHeader(b, p.slot, s.head(p, typeData, c, now))
 	p.wrote(now, false)
 	s.moved.Broadcast()
 	return b
+}
+
+// lingers reports whether what is queued for the room socket of c waits for
+// company.
+func (s *Selector) lingers(c Class, now time.Duration) bool {
+	ln := &s.lanes[c]
+	switch c {
+	case Bulk:
+		return ln.bytes < bulkBatch && now-ln.firstAt < bulkLinger
+	case Picture:
+		return s.cfg.Caller && ln.bytes < noAck && now-ln.wroteAt < ackLinger
+	}
+	return false
 }
 
 // RunRoom writes the messages of c to l until l is replaced or fails.
