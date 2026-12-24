@@ -3,12 +3,15 @@
 def median: sort | if length == 0 then null elif length % 2 == 1 then .[length / 2 | floor] else (.[length / 2 - 1] + .[length / 2]) / 2 end;
 def round1: if . == null then null else . * 10 | round / 10 end;
 def cap: {lan: 30, p2p: 20, relay: 8, slow: 8};
-# What holds a path back: the first stage that loses a tenth of the pictures,
-# or the rate asked of WebDriverAgent when it delivers that.
-def limit($path): cap[$path] as $cap
-	| if .wda_fps >= 0.9 * $cap and .arrived_fps >= 0.9 * .wda_fps and .drawn_fps >= 0.9 * .arrived_fps then "the cap of \($cap) a second"
-	  elif .arrived_fps < 0.9 * .wda_fps then "the link"
+# What holds a path back: the first stage that loses a tenth of the pictures. If
+# none does, it is the rate asked of WebDriverAgent, when WebDriverAgent alone is
+# a fifth faster at the same size without it, and else the device's screenshots.
+def limit($path; $device): cap[$path] as $cap
+	| (if $path == "lan" or $path == "p2p" then 50 else 33 end) as $scale
+	| ([$device[] | select(.mjpegServerFramerate == 60 and .mjpegScalingFactor == $scale) | .fps] | max // 0) as $free
+	| if .arrived_fps < 0.9 * .wda_fps then "the link"
 	  elif .drawn_fps < 0.9 * .arrived_fps then "the page"
+	  elif .wda_fps * 1.2 < $free then "the \($cap) pictures a second asked of WebDriverAgent"
 	  else "the screenshots of the device" end;
 def sum($path): map(select(.path == $path)) | {
 	path: $path, runs: length, rtt_ms: .[0].rtt_ms, link_bytes_per_s: .[0].link_bytes_per_s,
@@ -26,7 +29,7 @@ map(select(.label == "device")) as $device
 | {recorded_at: $at, runtime: $runtime, device_type: "iPhone 17 simulator", commit: $after}
 + (if $before == "" then {} else {before_commit: $before} end)
 + {device: ($device | map(del(.label) | .fps |= round1 | .kib |= round1)),
-	today: ($b | map(.path as $p | . + {limited_by: limit($p)}))}
+	today: ($b | map(.path as $p | . + {limited_by: limit($p; $device)}))}
 + (if $before == "" then {} else {
 	after: $a,
 	lan: ($a | at("lan") | {runs, rtt_ms, drawn_fps_median: .drawn_fps, wda_fps_median: .wda_fps, before_fps_median: ($b | at("lan").drawn_fps)}),
