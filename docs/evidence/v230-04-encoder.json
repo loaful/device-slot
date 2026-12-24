@@ -1,0 +1,140 @@
+{
+ "recorded_at": "2026-12-24",
+ "device": "Pixel 9",
+ "setup": "USB on the Host Mac, screen on and unlocked, Settings in motion; the phone's own adb server on that Mac, no network between. Milliseconds. Each restart goes from the direct tier (854x1920, 8 Mbit/s) to the relay's (456x1024, 1 Mbit/s) and ends with the first keyframe read on the Host",
+ "restart_v220": {
+  "what": "as v2.2.0 does it: the old capture is confirmed gone, the jar is pushed and read back, the server starts",
+  "runs": 20,
+  "ms": {
+   "median": 1390,
+   "min": 1189,
+   "max": 1579
+  },
+  "parts_median": {
+   "old_capture_confirmed_gone": 759,
+   "jar_push_and_verify": 86,
+   "server_start": 488,
+   "first_keyframe": 52
+  },
+  "ms_each": [
+   1334,
+   1255,
+   1189,
+   1465,
+   1388,
+   1376,
+   1385,
+   1403,
+   1579,
+   1390,
+   1425,
+   1450,
+   1451,
+   1364,
+   1204,
+   1300,
+   1492,
+   1415,
+   1384,
+   1412
+  ]
+ },
+ "restart_kept_jar": {
+  "what": "the jar stays on the phone and is read back and verified; the new server starts without waiting for the old one to be confirmed gone",
+  "runs": 20,
+  "ms": {
+   "median": 568,
+   "min": 445,
+   "max": 623
+  },
+  "parts_median": {
+   "jar_read_back": 41,
+   "server_start": 467,
+   "first_keyframe": 61
+  },
+  "ms_each": [
+   559,
+   572,
+   594,
+   568,
+   518,
+   560,
+   494,
+   565,
+   445,
+   544,
+   623,
+   609,
+   601,
+   573,
+   539,
+   593,
+   599,
+   543,
+   606,
+   538
+  ]
+ },
+ "restart_waiting_server": {
+  "what": "a server started before, without an encoder, that is only connected to",
+  "runs": 20,
+  "ms": {
+   "median": 258,
+   "min": 187,
+   "max": 381
+  },
+  "launched_and_listening_after": {
+   "median": 367,
+   "min": 264,
+   "max": 2174
+  },
+  "ms_each": [
+   261,
+   251,
+   208,
+   284,
+   381,
+   224,
+   294,
+   223,
+   207,
+   276,
+   203,
+   270,
+   375,
+   228,
+   225,
+   273,
+   187,
+   258,
+   241,
+   284
+  ]
+ },
+ "two_encoders": {
+  "works": true,
+  "runs": 20,
+  "fps": {
+   "high_alone": 41.5,
+   "high_beside_low": 43.6,
+   "low_beside_high": 20.2,
+   "low_after_high_ended": 22.7
+  },
+  "longest_frame_gap_ms_median": {
+   "high_alone": 57,
+   "high_beside_low": 63,
+   "low_beside_high": 94
+  },
+  "second_encoder_first_keyframe_ms": {
+   "median": 299,
+   "min": 205,
+   "max": 353
+  },
+  "battery_celsius": {
+   "before_first": 37.2,
+   "after_last": 36.5,
+   "max": 37.4
+  },
+  "thermal": "Thermal Status: 0 in every run"
+ }
+}

@@ -119,7 +119,7 @@ const (
 	lossLeave     = 25                      // percent lost that makes a live route suspect
 	lossReturn    = 5                       // percent lost below which it may serve again
 	redialAfter   = 250 * time.Millisecond  // after a failed dial
-	pictureHold   = 800 * time.Millisecond  // how long a picture too big for the room waits: a stall of 650 ms is up to 770 ms of silence here, a ping before and after it and a round trip
+	pictureHold   = 800 * time.Millisecond  // how long a picture too big for the room waits: a stall of 650 ms is up to 790 ms of silence here, a ping before and after it and a round trip
 	bothWaysFor   = 15 * time.Second        // how long interactive packets also go on the left route
 	outageCounted = 2 * time.Second         // a silence this long is an outage, not a stall
 	unansweredFor = 60 * time.Millisecond   // and 1.5 round trips: a connection heard nothing, acknowledgements wait 25 ms at most

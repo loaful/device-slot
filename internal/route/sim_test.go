@@ -850,3 +850,27 @@ func TestDataWithoutAnAnswerHidesNoDeadRoom(t *testing.T) {
 		}
 	}
 }
+
+// A stall of 650 ms is longer for the selector: it began up to one ping
+// before, and ends for it with the answer to the next one. No phase of it
+// takes a picture that is too big for the room off its direct route.
+func TestNoPhaseOfAShortStallEndsTheHold(t *testing.T) {
+	for _, rtt := range []time.Duration{2 * ms, 10 * ms, 40 * ms} {
+		for phase := time.Duration(0); phase < 100*ms; phase += 5 * ms {
+			s := newSim(t, 3, Auto, rtt, 40*ms)
+			s.dialTime = 100 * ms
+			s.direct(Direct)
+			host := s.side[1]
+			host.sel.SetPictureHigh(true)
+			s.command(time.Hour)
+			s.run(2*time.Second + phase)
+			s.udpCut = [2]bool{true, true}
+			s.run(650 * ms)
+			s.udpCut = [2]bool{}
+			s.run(2 * time.Second)
+			if host.fell != 0 {
+				t.Errorf("round trip %v, phase %v: the picture fell", rtt, phase)
+			}
+		}
+	}
+}
