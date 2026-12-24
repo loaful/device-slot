@@ -15,12 +15,11 @@ Use this reference when running on the **Provider** machine — the Mac (or a he
 
 ## macOS Provider SOP
 
-1. **One-time setup** (bind `DEVICE_SLOT_BROKER` to your relay broker URL):
+1. **One-time setup** (put your relay broker URL in place of the example):
    ```sh
-   export DEVICE_SLOT_BROKER="https://relay.example.com/slot"
-   brew install loaful/tap/device-slot && device-slot lend setup --broker "$DEVICE_SLOT_BROKER"
+   brew install loaful/tap/device-slot && device-slot lend setup --broker https://relay.example.com/slot
    ```
-   - Saves the exact trusted broker URL in `<stateDir>/lend/config.json` (links to any unlisted broker fail closed with zero DNS or network dial).
+   - Saves the exact trusted broker URL in `<stateDir>/lend/config.json` (links to any unlisted broker fail closed with zero DNS or network dial). `borrow`, `lend offer`, and `broker status` use it from then on; with several saved, pass one with `--broker`.
    - Installs or repairs `~/Applications/device-slot Approver.app` bound to the stable CLI path and state root.
    - Verifies `adb` under the stripped macOS GUI `PATH` (recording a non-standard `adb_path` automatically when needed).
    - Configures default bounded keep-awake (`--keep-awake on` runs `/usr/bin/caffeinate -i -t <sec> -w <pid>`; pass `--keep-awake off` to disable, or `--dry-run` to preview without writing).

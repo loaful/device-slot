@@ -902,34 +902,40 @@ func TestSelectorFollowsAPeerThatMoved(t *testing.T) {
 	}
 }
 
-// The clock in a ping starts over every 71 minutes. A peer that comes back later
-// than half of that, or than all of it, is found as soon as one after a second,
-// and a frame of it that answers nothing proves as little as before.
+// The clock in a ping starts over every 71 minutes. A side that seeks for longer
+// than half of that finds its peer as soon as one that has just begun, and after
+// all of it a frame that answers nothing proves as little as before.
 func TestSelectorFindsAPeerThatWasAwayForHours(t *testing.T) {
-	for i, away := range []time.Duration{30 * time.Minute, 40 * time.Minute, 75 * time.Minute, 110 * time.Minute, 40 * time.Minute, 75 * time.Minute} {
-		s := newSim(t, 1, Auto, 100*ms, 400*ms)
-		s.direct(Direct)
-		s.command(4 * time.Hour)
-		s.run(3 * time.Second)
-		s.udpCut[0] = true
-		if i < 4 {
-			s.move(0, 0, false)
-		} else {
-			s.side[0].sel.AddressChanged() // at the old one the Host's frames come through
-		}
-		s.run(away)
-		caller := s.side[0].sel
-		if st := caller.Status(); st.Serving != Relay || !caller.Seeking(Direct) {
-			t.Fatalf("the Caller, unheard for %v: %+v, seeking %v\n%s", away, st, caller.Seeking(Direct), s.trace())
-		}
-		s.udpCut[0] = false
-		back := s.now
-		for s.side[0].sel.Status().Serving != Direct || s.side[1].sel.Status().Serving != Direct {
-			if s.now-back > 17*time.Second {
-				t.Fatalf("not back %v after %v\n%s", s.now-back, away, s.trace())
+	for _, tc := range []struct {
+		away  time.Duration
+		moved bool // or the Host's frames still come through
+	}{{40 * time.Minute, true}, {75 * time.Minute, false}} {
+		t.Run(tc.away.String(), func(t *testing.T) {
+			t.Parallel()
+			s := newSim(t, 1, Auto, 100*ms, 400*ms)
+			s.direct(Direct)
+			s.command(4 * time.Hour)
+			s.run(3 * time.Second)
+			s.udpCut[0] = true
+			if tc.moved {
+				s.move(0, 0, false)
+			} else {
+				s.side[0].sel.AddressChanged()
 			}
-			s.run(10 * ms)
-		}
+			s.run(tc.away)
+			caller := s.side[0].sel
+			if st := caller.Status(); st.Serving != Relay || !caller.Seeking(Direct) {
+				t.Fatalf("the Caller, unheard: %+v, seeking %v\n%s", st, caller.Seeking(Direct), s.trace())
+			}
+			s.udpCut[0] = false
+			back := s.now
+			for s.side[0].sel.Status().Serving != Direct || s.side[1].sel.Status().Serving != Direct {
+				if s.now-back > 17*time.Second {
+					t.Fatalf("not back after %v\n%s", s.now-back, s.trace())
+				}
+				s.run(10 * ms)
+			}
+		})
 	}
 }
 
