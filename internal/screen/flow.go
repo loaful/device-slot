@@ -263,14 +263,14 @@ func (c *CreditWindow) KeyInFlight() bool {
 // piggybacked input credit or a standalone credit ack). Credits above
 // lastSentSeq are clamped to lastSentSeq so a caller can never pre-credit
 // future unsent frames.
-func (c *CreditWindow) OnCredit(seq uint64) {
+func (c *CreditWindow) OnCredit(seq uint64) (advanced bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if seq > c.lastSentSeq {
 		seq = c.lastSentSeq
 	}
 	if seq <= c.creditedSeq {
-		return
+		return false
 	}
 	c.creditedSeq = seq
 	// Drop all in-flight entries <= creditedSeq.
@@ -281,6 +281,7 @@ func (c *CreditWindow) OnCredit(seq uint64) {
 	if cut > 0 {
 		c.inFlightSeqs = append(c.inFlightSeqs[:0], c.inFlightSeqs[cut:]...)
 	}
+	return true
 }
 
 // CreditPacer is the rate primitive of the Caller's WAN credit issuer (v0.9.0

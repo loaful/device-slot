@@ -3,6 +3,7 @@ package screen
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +22,13 @@ const (
 	tierHold  = 800 * time.Millisecond // as long as route.pictureHold
 	tierStill = 500 * time.Millisecond
 	tierRaise = 10 * time.Second
+
+	// The relay's picture is too much for a path that fell behind it
+	// overloadTimes within overloadWindow. The lease then gets PathSlow's, once:
+	// no path is found to be fast again, so none makes the encoder restart in
+	// turns.
+	overloadTimes  = 3
+	overloadWindow = 10 * time.Second
 
 	// staleWrite is how long a delta may block while a newer keyframe waits
 	// behind it.
@@ -105,13 +113,23 @@ type startedCapture struct {
 	gen uint64
 }
 
+// below is the tier of a route that is not direct.
+func (l *hostLane) below() PathClass {
+	if l.h.slow.Load() {
+		return PathSlow
+	}
+	return PathRelay
+}
+
 // captures runs one capture after the other until the lane ends (nil) or the
 // screen does. For a better picture the next one starts beside the one that
 // runs and takes over with its first keyframe; for a smaller one the picture
-// has lost its route already, so the one that runs ends first.
+// has lost its route already, or fell behind it, so the one that runs ends first.
 func (l *hostLane) captures() *EndMessage {
-	two := l.h.src.tiers(l.lane.Asked)
-	low := !two || tunnel.RelayTier(l.lane.Link.Path())
+	tier := PathDirect
+	if tunnel.RelayTier(l.lane.Link.Path()) || !l.h.src.differ(l.lane.Asked, PathDirect, l.below()) {
+		tier = l.below()
+	}
 	var (
 		r    *laneRun
 		next startedCapture
@@ -121,10 +139,10 @@ func (l *hostLane) captures() *EndMessage {
 		for next.c == nil {
 			var err error
 			if fall && l.h.src.pairs() {
-				next.c, next.gen, err = l.h.start(l.ctx, l.h.src.beside, l.lane, low)
+				next.c, next.gen, err = l.h.start(l.ctx, l.h.src.beside, l.lane, tier)
 			}
 			if fall = false; next.c == nil {
-				next.c, next.gen, err = l.h.start(l.ctx, l.h.src.start, l.lane, low)
+				next.c, next.gen, err = l.h.start(l.ctx, l.h.src.start, l.lane, tier)
 			}
 			if err == nil {
 				break
@@ -146,7 +164,7 @@ func (l *hostLane) captures() *EndMessage {
 		case <-l.fell: // of the capture before
 		default:
 		}
-		if two && !low {
+		if tier == PathDirect {
 			l.lane.Link.HoldPicture(func() {
 				select {
 				case l.fell <- struct{}{}:
@@ -166,9 +184,9 @@ func (l *hostLane) captures() *EndMessage {
 			l.detach(before)
 		}
 		var why captureEnd
-		why, next = l.watch(r, two, low)
+		why, next = l.watch(r, tier)
 		if next.c != nil {
-			low = false
+			tier = PathDirect
 			continue
 		}
 		over := l.ctx.Err() != nil
@@ -193,9 +211,9 @@ func (l *hostLane) captures() *EndMessage {
 			}
 			l.sendStatus()
 		case why == captureLower:
-			low = true
+			tier = l.below()
 		case why == captureHigher:
-			low = false
+			tier = PathDirect
 		}
 	}
 }
@@ -212,10 +230,10 @@ const (
 	captureHigher
 )
 
-// watch returns when the capture of r is over, the lane is, or another tier
-// fits the route; with the sharper capture that takes over, when the device
-// could start it beside r.
-func (l *hostLane) watch(r *laneRun, two, low bool) (captureEnd, startedCapture) {
+// watch returns when the capture of r, of the given tier, is over, the lane is,
+// or another tier fits the route; with the sharper capture that takes over,
+// when the device could start it beside r.
+func (l *hostLane) watch(r *laneRun, tier PathClass) (captureEnd, startedCapture) {
 	t := time.NewTicker(laneTick)
 	defer t.Stop()
 	var (
@@ -232,7 +250,7 @@ func (l *hostLane) watch(r *laneRun, two, low bool) (captureEnd, startedCapture)
 		}
 		return n
 	}
-	over := func() (captureEnd, startedCapture) {
+	ended := func() (captureEnd, startedCapture) {
 		if sharper == nil {
 			return captureOver, startedCapture{}
 		}
@@ -242,11 +260,11 @@ func (l *hostLane) watch(r *laneRun, two, low bool) (captureEnd, startedCapture)
 	for {
 		select {
 		case <-l.ctx.Done():
-			return over()
+			return ended()
 		case <-r.c.Done():
-			return over()
+			return ended()
 		case <-l.fell:
-			if two && !low {
+			if tier == PathDirect {
 				return captureLower, startedCapture{}
 			}
 		case n := <-sharper:
@@ -257,10 +275,8 @@ func (l *hostLane) watch(r *laneRun, two, low bool) (captureEnd, startedCapture)
 		case now := <-t.C:
 			l.pace(r)
 			r.pic.dropStale(now)
-			if !two {
-				continue
-			}
 			path := l.lane.Link.Path()
+			overloaded := l.h.over.seen(r.subscription(), now, tier == PathRelay && tunnel.RelayTier(path))
 			if path != tunnel.PathTurnUDP {
 				turn = time.Time{}
 			} else if turn.IsZero() {
@@ -270,19 +286,30 @@ func (l *hostLane) watch(r *laneRun, two, low bool) (captureEnd, startedCapture)
 				direct = time.Time{}
 				// Of the relay only the link knows: while the lease is served
 				// there, the picture may still have its direct route.
-				if !low && !turn.IsZero() && now.Sub(turn) >= tierHold {
+				if tier == PathDirect && !turn.IsZero() && now.Sub(turn) >= tierHold {
 					return captureLower, startedCapture{}
 				}
+				if tier == PathRelay && overloaded && l.h.src.differ(l.lane.Asked, PathRelay, PathSlow) {
+					l.h.slow.Store(true)
+				}
+				// A sharper one that still starts is waited for: it ends as soon as
+				// it is up, and no other place would end it.
+				if tier != PathDirect && tier != l.below() && sharper == nil {
+					return captureLower, startedCapture{}
+				}
+				continue
+			}
+			if tier != PathDirect && !l.h.src.differ(l.lane.Asked, PathDirect, tier) {
 				continue
 			}
 			if direct.IsZero() {
 				direct = now
 			}
 			since, pressed := r.c.idle()
-			if !low {
+			if tier == PathDirect {
 				if !prepared && !since.IsZero() {
 					prepared = true
-					l.aside.Go(func() { l.h.src.ready(l.ctx, l.lane) })
+					l.aside.Go(func() { l.h.src.ready(l.ctx, l.lane, l.below()) })
 				}
 				continue
 			}
@@ -294,12 +321,40 @@ func (l *hostLane) watch(r *laneRun, two, low bool) (captureEnd, startedCapture)
 				sharper = ch
 				l.aside.Go(func() {
 					var n startedCapture
-					n.c, n.gen, _ = l.h.start(l.ctx, l.h.src.beside, l.lane, false)
+					n.c, n.gen, _ = l.h.start(l.ctx, l.h.src.beside, l.lane, PathDirect)
 					ch <- n
 				})
 			}
 		}
 	}
+}
+
+// overload finds out that a path does not carry the picture.
+type overload struct {
+	sub   hostSub
+	count uint64
+	relay bool        // the relay carried the picture at the last look
+	at    []time.Time // of the overflows within overloadWindow
+}
+
+// seen looks at the overflows of sub since the last look and reports whether
+// there are too many. They count when the relay carried the picture at both
+// looks: otherwise they may be of the direct route.
+func (o *overload) seen(sub hostSub, now time.Time, relay bool) bool {
+	if sub == nil {
+		return false
+	}
+	if sub != o.sub {
+		o.sub, o.count = sub, 0
+	}
+	for n := sub.overflows(); o.count < n; o.count++ {
+		if relay && o.relay {
+			o.at = append(o.at, now)
+		}
+	}
+	o.relay = relay
+	o.at = slices.DeleteFunc(o.at, func(t time.Time) bool { return now.Sub(t) >= overloadWindow })
+	return len(o.at) >= overloadTimes
 }
 
 func cadence(onRelay bool) time.Duration {
@@ -611,14 +666,18 @@ func (r *laneRun) lost() bool {
 	return lost
 }
 
+// subscription is what runs of the picture, or nil.
+func (r *laneRun) subscription() hostSub {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.live
+}
+
 func (r *laneRun) credit(seq uint64) {
 	if seq == 0 {
 		return
 	}
-	r.mu.Lock()
-	sub := r.live
-	r.mu.Unlock()
-	if sub != nil {
+	if sub := r.subscription(); sub != nil {
 		sub.OnCredit(seq)
 	}
 }

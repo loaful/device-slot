@@ -37,12 +37,17 @@ type ScreenLink interface {
 	Busy() (release func())
 }
 
-// ScreenOpenRequest carries the encoder ceilings a Caller asks for. They lower
-// the defaults of the path, never raise them.
+// ScreenOpenRequest is the picture a Caller asks for; zero leaves the default.
 type ScreenOpenRequest struct {
+	// MaxSize, MaxFPS and VideoBitRate lower the picture on every path.
 	MaxSize      int
 	MaxFPS       int
 	VideoBitRate int
+	// RelayMaxFPS and RelayVideoBitRate replace the defaults of the relay and
+	// of TURN, up to their ceilings. A direct picture does not follow them,
+	// and a Host up to v2.3 does not know them.
+	RelayMaxFPS       int
+	RelayVideoBitRate int
 }
 
 // ScreenStats counts what the screens of a lease carried, in records and their
@@ -61,7 +66,8 @@ type ScreenLane struct {
 	Control Stream
 	Link    ScreenLink
 	Rights  string
-	// Asked is what the Caller asked for, before the ceilings of the path.
+	// Asked is what the Caller asked for, before the ceilings of the path; on
+	// the Caller's side, as far as the Host knows it.
 	Asked ScreenOpenRequest
 
 	txBytes, rxBytes, txFrames, rxFrames atomic.Uint64
@@ -176,5 +182,5 @@ func (t *ScreenTracker) statsLocked() ScreenStats {
 }
 
 // RelayTier reports whether path carries the picture under the relay's
-// ceilings: the relay itself, and TURN until its own are measured.
+// ceilings: the relay itself, and TURN.
 func RelayTier(path PathKind) bool { return path != PathDirectLAN && path != PathDirectP2P }

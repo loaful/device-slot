@@ -404,6 +404,7 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 	lctx, lcancel := context.WithCancel(p.ctx)
 	p.lane, p.laneCancel, p.bootPhase = lane, lcancel, ""
 	p.pacer = NewCreditPacer(p.nowFn)
+	p.relayPacer.follow(lane.Asked)
 	p.muxMu.Lock()
 	beginCaptureLocked(p, hello)
 	p.muxMu.Unlock()
