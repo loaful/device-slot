@@ -9,15 +9,16 @@
 # With a commit it measures that one and the working tree in turns, so that both
 # meet the same Mac; the commit must have TestIOSPicture. Without one it records
 # what the working tree does today. ROUNDS (default 5) is how often each path is
-# measured. A loaded Mac cannot take screenshots in time: it waits until the load
-# is below MAX_LOAD (default 12). Needs Xcode with an iOS runtime, `npm ci` and
+# measured. A loaded Mac cannot take screenshots in time: it waits until the CPU
+# is MIN_IDLE percent idle (default 60). The load average does not say that, for
+# a simulator's own 200 processes raise it. Needs Xcode with an iOS runtime, `npm ci` and
 # Chromium in tests/screen-browser, and ports 8100 and 9100.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 before=${1:-}
 rounds=${ROUNDS:-5}
-maxload=${MAX_LOAD:-12}
+minidle=${MIN_IDLE:-60}
 
 [ -z "$(git status --porcelain -- cmd internal go.mod go.sum third_party tests)" ] ||
 	{ echo "commit the code first: the record names its commit" >&2; exit 2; }
@@ -57,7 +58,7 @@ xcrun simctl --set "$set_dir" bootstatus "$udid" -b >/dev/null
 xcrun simctl --set "$set_dir" install "$udid" "$app"
 
 quiet() {
-	until [ "$(sysctl -n vm.loadavg | awk '{print int($2)}')" -lt "$maxload" ]; do sleep 5; done
+	until [ "$(top -l 2 -s 3 -n 0 | awk '/CPU usage/ {idle = int($7)} END {print idle + 0}')" -ge "$minidle" ]; do sleep 5; done
 }
 measure() { # label paths settings
 	quiet
