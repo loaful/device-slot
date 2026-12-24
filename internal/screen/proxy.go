@@ -502,10 +502,11 @@ func suspendProxyCapture(p *RemoteProxy, lane *tunnel.ScreenLane) {
 }
 
 // resumeProxyCapture hands the next capture to every local connection. The
-// Host streams on its own when someone watches; the status turns live with the
-// first keyframe.
+// Host streams on its own when someone watches. After a suspension the status
+// turns live with the first keyframe. Without one the capture takes over from
+// a running one: its keyframe is right behind, nobody is told of a gap, and the
+// Host itself still answers what the one before owed.
 func resumeProxyCapture(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMessage) bool {
-	suspendProxyCapture(p, lane) // the Host says so first; harmless otherwise
 	gen, _ := ParseStreamGen(hello.StreamGen)
 	raw, _ := json.Marshal(hello)
 	p.picMu.Lock()
@@ -515,9 +516,14 @@ func resumeProxyCapture(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMess
 		p.laneMu.Unlock()
 		return false
 	}
+	wasSuspended, g := p.suspended, p.group
+	p.group = nil
 	p.muxMu.Lock()
 	beginCaptureLocked(p, hello)
 	streaming, evicted := len(p.streamSubs) > 0, false
+	for l := range p.streamSubs {
+		evictQueuedVideo(l.out)
+	}
 	for l := range p.locals {
 		l.mu.Lock()
 		l.epoch, l.gen = hello.Epoch, gen
@@ -527,12 +533,15 @@ func resumeProxyCapture(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMess
 		}
 	}
 	p.muxMu.Unlock()
-	p.awaitLive = streaming
+	p.awaitLive = streaming && wasSuspended
 	p.laneMu.Unlock()
+	if g != nil {
+		g.Cancel()
+	}
 	if evicted {
 		markProxyResync(p)
 	}
-	if !streaming {
+	if !streaming && wasSuspended {
 		broadcastProxyStatus(p, StatusMessage{State: StatusLive, Path: p.linkPath(), Reason: StatusReasonRecovered})
 	}
 	return true

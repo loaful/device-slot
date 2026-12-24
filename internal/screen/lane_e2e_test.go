@@ -157,7 +157,9 @@ func TestScreenLaneDirectEndToEndAndBarrier(t *testing.T) {
 		t.Fatalf("caller did not receive owner_revoked notice over ctl")
 	}
 
-	// Verify device cleanup (no alive scrcpy process and no jar left).
+	// Verify device cleanup (no alive scrcpy process and no jar left), once joined as the lease owner
+	// does before it frees the slot.
+	pair.bridge.WaitCleanup()
 	if pair.upstream.HasAliveScrcpy(instSCID) {
 		t.Fatalf("scrcpy-server %s still alive after RevokeDataBarrier", instSCID)
 	}
@@ -419,6 +421,7 @@ func TestScreenLaneRelayRevokeDataBarrier(t *testing.T) {
 	if err := pair.host.SendTerminal(nctx, tunnel.CtlTypeOwnerRevoked, tunnel.CauseOwnerRevoked); err != nil {
 		t.Fatalf("owner_revoked after relay barrier: %v", err)
 	}
+	pair.bridge.WaitCleanup() // as the lease owner does before it frees the slot
 	if up.HasAliveScrcpy(instSCID) || up.HasFile(instJar) {
 		t.Fatalf("scrcpy cleanup incomplete after relay RevokeDataBarrier")
 	}
