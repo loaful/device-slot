@@ -258,7 +258,7 @@ func TestIOSHostPostCommitWDALifecycleAndCLIDegradation(t *testing.T) {
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
 				Transport:         lend.TransportRelay,
-				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 					return []lend.DeviceOption{{
 						Platform:       tunnel.PlatformIOS,
 						DeviceKind:     tunnel.DeviceKindSimulator,
@@ -578,7 +578,7 @@ func TestRegressionS3_6WorkerParksSlotOnUnconfirmedWDACleanupAndBlocksFailedOrph
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
 				Transport:         lend.TransportRelay,
-				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 					return []lend.DeviceOption{{
 						Platform:       tunnel.PlatformIOS,
 						DeviceKind:     tunnel.DeviceKindSimulator,
@@ -682,7 +682,7 @@ func TestRegressionS3_6WorkerParksSlotOnUnconfirmedWDACleanupAndBlocksFailedOrph
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			Transport:         lend.TransportRelay,
-			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+			DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 				return []lend.DeviceOption{{
 					Platform:       tunnel.PlatformIOS,
 					DeviceKind:     tunnel.DeviceKindSimulator,
@@ -779,7 +779,7 @@ func TestRegressionS3_6WorkerParksSlotOnUnconfirmedWDACleanupAndBlocksFailedOrph
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			Transport:         lend.TransportRelay,
-			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+			DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 				return []lend.DeviceOption{{
 					Platform:       tunnel.PlatformIOS,
 					DeviceKind:     tunnel.DeviceKindPhysical,
@@ -848,7 +848,7 @@ func TestRegressionS3_6WorkerParksSlotOnUnconfirmedWDACleanupAndBlocksFailedOrph
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			Transport:         lend.TransportRelay,
-			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+			DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 				return []lend.DeviceOption{{
 					Platform:       tunnel.PlatformIOS,
 					DeviceKind:     tunnel.DeviceKindPhysical,
@@ -934,7 +934,7 @@ exit 0
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
 				Transport:         lend.TransportRelay,
-				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 					return []lend.DeviceOption{{
 						Platform:       tunnel.PlatformIOS,
 						DeviceKind:     tunnel.DeviceKindPhysical,
