@@ -2,7 +2,7 @@
  "recorded_at": "2026-12-23T14:24:19Z",
  "commit": "10f733f",
  "changed_since": {
-  "commit": "aaa49f6",
+  "commit": "7bdbd29",
   "what": [
    "internal/lend/negotiate.go: the end of /v1/lend ends a Host that has not answered the Caller yet; every run here had its answer",
    "internal/route: on a room socket the peer's data excuses a missing answer for 5 s at most and always asks for one, and the 120 s without a route count from the last frame that proved one. The runs here that used the relay ran under the rule before it; the hermetic matrix has the new one",

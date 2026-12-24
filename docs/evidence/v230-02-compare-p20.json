@@ -1,6 +1,12 @@
 {
   "recorded_at": "2026-12-23T23:49:00Z",
   "what": "v2.2.0 against 2.3.0 on a real phone, run in turn on the same phone, network and evening",
+  "changed_since": {
+    "commit": "7bdbd29",
+    "what": [
+      "internal/leaseconn: a bulk write that is held back ends with its stream, its deadline or the watching, a round trip over 1 s is not believed, and only picture groups count as watching; how bulk is paced on a healthy route is the same, and so are the lab's figures"
+    ]
+  },
   "device": "Huawei P20 (EML-AL00)",
   "part_of_the_goal_check": false,
   "host_network_changes": 0,

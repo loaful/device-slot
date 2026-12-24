@@ -34,6 +34,16 @@
    "round": 6,
    "range": "7b7a51d..f5ca042",
    "reply": "2026-12-23T16-14-09.303Z_pid39180_b66e70f3"
+  },
+  {
+   "round": 7,
+   "range": "4b3c94d..3d5c3ce",
+   "reply": "2026-12-24T00-01-33.095Z_pid61495_947b9873"
+  },
+  {
+   "round": 8,
+   "range": "3d5c3ce..7bdbd29",
+   "reply": "2026-12-24T00-06-20.276Z_pid70700_4f906c2a"
   }
  ],
  "assumes": [
@@ -109,6 +119,20 @@
    "what": "a room holder that kept the peer's data and let it out frame by frame could hide a dead socket and put off the 120 s without a route. 7b7a51d brought it in; that a replaced socket started the 120 s again was older",
    "disposition": "fixed",
    "commit": "f5ca042"
+  },
+  {
+   "id": "SEC-11",
+   "severity": "should",
+   "what": "a peer that acknowledged very late could hold a paced bulk write back for minutes, and the wait heeded neither the stream's end nor its deadline, so a borrower's teardown stood behind it. 1ee8ce4 brought it in; nothing was written or delivered after an Owner Stop or a deadline",
+   "disposition": "fixed",
+   "commit": "7bdbd29"
+  },
+  {
+   "id": "SEC-12",
+   "severity": "should",
+   "what": "any stream the peer opened on the picture's connection counted as a picture group when it closed, so a peer without the right to the screen could switch the pacing of bulk on and off",
+   "disposition": "fixed",
+   "commit": "7bdbd29"
   }
  ],
  "notes_that_block_nothing": [
@@ -117,7 +141,8 @@
   "redaction of the lease secret's holders in logs would be a second line; no leak exists",
   "an attacker on the path who drops data and passes pings keeps light traffic on direct: denial of service only",
   "round 3 read the three-message commit exchange, added after the code reviewer proved that a Host could commit a lease its Caller refused; the Host ignores the path of the third message, which gains an attacker nothing",
-  "frames kept with an answer in them, and frames kept for the interactive socket of an idle side, can still put off the 120 s: bounded by the number of kept frames and by the lease deadline, without effect on Owner Stop"
+  "frames kept with an answer in them, and frames kept for the interactive socket of an idle side, can still put off the 120 s: bounded by the number of kept frames and by the lease deadline, without effect on Owner Stop",
+  "a peer that acknowledges falsely can switch the pacing of bulk off, or slow bulk to 128 KiB a second: quality of service only"
  ],
  "not_examined": [
   "the Worker's test suite was not run by the reviewer, its source was read",
