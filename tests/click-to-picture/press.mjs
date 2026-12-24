@@ -39,13 +39,20 @@ ws.onmessage = async ({ data }) => {
     if (m.error) w.no(new Error(`${w.method}: ${m.error.message}`));
     else w.ok(m.result);
   } else if (m.method === "Target.attachedToTarget") {
-    // A worker of the page waits here until it has the hooks too.
-    const s = m.params.sessionId;
-    if (m.params.targetInfo.type === "worker") {
-      worker = s;
-      await send("Runtime.evaluate", { expression: hooks }, s);
+    if (m.params.targetInfo.type === "worker") worker = m.params.sessionId;
+  } else if (m.method === "Fetch.requestPaused") {
+    // A script of a worker gets the hooks in front. The page's own has them already.
+    const { requestId, request, responseHeaders } = m.params;
+    if (new URL(request.url).pathname === "/app.js") {
+      await send("Fetch.continueRequest", { requestId });
+      return;
     }
-    await send("Runtime.runIfWaitingForDebugger", {}, s);
+    const r = await send("Fetch.getResponseBody", { requestId });
+    const body = Buffer.concat([Buffer.from(hooks), Buffer.from(r.body, r.base64Encoded ? "base64" : "utf8")]);
+    await send("Fetch.fulfillRequest", {
+      requestId, responseCode: 200, body: body.toString("base64"),
+      responseHeaders: responseHeaders.filter((h) => h.name.toLowerCase() !== "content-length"),
+    });
   }
 };
 function send(method, params = {}, sessionId) {
@@ -79,7 +86,8 @@ const pageClock = () => inPage(() => {
 await send("Page.enable");
 await send("Runtime.enable");
 const hookId = await send("Page.addScriptToEvaluateOnNewDocument", { source: hooks });
-await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+await send("Fetch.enable", { patterns: [{ urlPattern: "*.js", requestStage: "Response" }] });
+await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
 await send("Page.navigate", { url: env.URL });
 const out = { browser: (await send("Browser.getVersion")).product, asked: presses };
 let probe = null;

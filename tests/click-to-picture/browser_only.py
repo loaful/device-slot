@@ -51,7 +51,7 @@ def main():
         for i in range(len(arms)):
             name, binary = arms[(k + i) % len(arms)]
             b = lease(binary, stream)
-            rows, missed = run.split_page(b) if "down" in b else ([], [])
+            rows, missed = run.split_page(b) if "colours" in b else ([], [])
             with open(path, "a") as f:
                 f.write(json.dumps({"arm": name, "round": k, "browser": b, "presses": rows, "missed": missed}) + "\n")
             mid = lambda s: rows and round(sorted(r[s] for r in rows)[len(rows) // 2], 1)
