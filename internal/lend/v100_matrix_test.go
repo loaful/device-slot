@@ -221,7 +221,7 @@ func TestV100MatrixA2LendFiltersAndVerifyGrant(t *testing.T) {
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
-				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return allDevices, nil },
+				DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return allDevices, nil },
 				StartControl:      startTestControl,
 				Presenter: lend.PresenterFunc(func(_ context.Context, p lend.ConsentPrompt) (lend.ConsentSelection, error) {
 					gotPrompt = p
@@ -481,7 +481,7 @@ func TestV100MatrixA2LendFiltersAndVerifyGrant(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return allDevices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return allDevices, nil },
 			StartControl:      startTestControl,
 			Presenter: lend.PresenterFunc(func(_ context.Context, p lend.ConsentPrompt) (lend.ConsentSelection, error) {
 				return lend.ConsentSelection{
@@ -710,7 +710,7 @@ func TestV100MatrixA3VirtualDeviceMutexRaceTable(t *testing.T) {
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
-				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return allDevices, nil },
+				DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return allDevices, nil },
 				StartControl:      startTestControl,
 				Now:               func() time.Time { return now },
 				SelfPID:           selfPID,
@@ -836,7 +836,7 @@ func TestV100MatrixA3VirtualDeviceMutexRaceTable(t *testing.T) {
 						Transport:         lend.TransportRelay,
 						StateDir:          stateDir,
 						ConfiguredBrokers: []string{brokerURL},
-						DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return allDevices, nil },
+						DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return allDevices, nil },
 						StartControl:      startTestControl,
 						SelfPID:           selfPID,
 						PIDAlive:          pidAlive,
@@ -1014,7 +1014,7 @@ func TestV100MatrixA4RemoteAndroidEmulatorEndToEnd(t *testing.T) {
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
-				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+				DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 				DialUpstream:      upstreamDialer,
 				StartControl:      startTestControl,
 				OnGrantActivated: func(info lend.ActiveLendInfo) {
@@ -1469,7 +1469,7 @@ func TestS2ReviewFixesRegressions(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return nil, nil },
 			StartControl:      startTestControl,
 			Presenter: lend.PresenterFunc(func(_ context.Context, p lend.ConsentPrompt) (lend.ConsentSelection, error) {
 				if len(p.Devices) != 0 {
@@ -1532,7 +1532,7 @@ func TestS2ReviewFixesRegressions(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+			DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 				mu.Lock()
 				e := curElig
 				mu.Unlock()

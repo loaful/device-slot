@@ -82,7 +82,7 @@ func newGUILendSession(
 }
 
 func (g *guiLendSession) refreshDevices(rctx context.Context) ([]lend.DeviceOption, error) {
-	devs, derr := discoverLendDevices(rctx, g.env, g.cfg, g.adbPort)
+	devs, derr := discoverLendDevices(rctx, g.env, g.cfg, g.adbPort, lend.PlatformFilterAll)
 	if derr != nil {
 		return nil, derr
 	}

@@ -1449,7 +1449,18 @@ func NewLeaseID() (string, error) {
 	return "sl-" + hex.EncodeToString(b[:]), nil
 }
 
+// writeJSONAtomic replaces dir/filename with v. Once it returns, v is there
+// after a power loss, too.
 func writeJSONAtomic(dir, filename string, v any) error {
+	if err := replaceJSON(dir, filename, v, (*os.File).Sync); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// replaceJSON replaces dir/filename with v in one step: a reader finds the old
+// or the new file, whole. sync runs on the new one before it takes the name.
+func replaceJSON(dir, filename string, v any, sync func(*os.File) error) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -1478,7 +1489,7 @@ func writeJSONAtomic(dir, filename string, v any) error {
 		_ = f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := sync(f); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -1493,7 +1504,7 @@ func writeJSONAtomic(dir, filename string, v any) error {
 		return err
 	}
 	cleanup = false
-	return syncDir(dir)
+	return nil
 }
 
 func syncDir(dir string) error {

@@ -463,8 +463,8 @@ func (n *negotiation) attribution() tunnel.PathAttribution {
 	if n.lease != nil {
 		t := n.lease.Timing()
 		a.Phases.QUICMS, a.Phases.CommitMS = tunnel.DurationMS(t.QUIC), tunnel.DurationMS(t.Commit)
-		if n.reason != "" && !t.Met.IsZero() {
-			a.Phases.WSSetupMS = tunnel.DurationMS(t.Met.Sub(n.roomAt))
+		if n.reason != "" && !t.Began.IsZero() {
+			a.Phases.WSSetupMS = tunnel.DurationMS(t.Began.Sub(n.roomAt))
 		}
 	}
 	if a.FallbackReason = n.reason; n.reason != "" && n.own != "" {
@@ -479,8 +479,8 @@ func (n *negotiation) done() Negotiated {
 	}
 	t := n.lease.Timing()
 	setup := t.QUIC
-	if n.reason != "" && !t.Met.IsZero() {
-		setup += max(t.Met.Sub(n.roomAt), 0)
+	if n.reason != "" && !t.Began.IsZero() {
+		setup += max(t.Began.Sub(n.roomAt), 0)
 	}
 	a := n.attribution()
 	n.lease.SetSetup(setup, n.reason)

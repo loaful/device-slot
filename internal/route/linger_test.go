@@ -6,7 +6,8 @@ import (
 )
 
 // The Caller's acknowledgements of the picture share messages; the first one
-// after a pause, everything longer, and what the Host sends wait for nothing.
+// after a pause, everything longer, what the Host sends, and everything before
+// the lease has begun wait for nothing.
 func TestPictureAcknowledgementsShareMessages(t *testing.T) {
 	caller, host := testKeys(t)
 	for _, isCaller := range []bool{true, false} {
@@ -39,6 +40,16 @@ func TestPictureAcknowledgementsShareMessages(t *testing.T) {
 		}
 		for next() != nil {
 		}
+		now += time.Second
+		for next() != nil {
+		}
+		for range 2 {
+			send(40)
+			if next() == nil {
+				t.Fatalf("caller %t: a packet of the start of the lease waited", isCaller)
+			}
+		}
+		s.Begun()
 		now += time.Second
 		for next() != nil {
 		}
