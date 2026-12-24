@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/loaful/device-slot/internal/skill"
@@ -57,6 +58,8 @@ func TestInstallScript(t *testing.T) {
 		cmd := exec.Command(shellBin, shArgs...)
 		cmd.Stdin = bytes.NewReader(scriptBytes)
 		cmd.Env = env
+		// No controlling terminal, whoever runs the tests.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -99,6 +102,9 @@ func TestInstallScript(t *testing.T) {
 		stdout, stderr, err := runPiped(t, env)
 		if err != nil {
 			t.Fatalf("install.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !strings.HasSuffix(stdout, "run: device-slot lend setup --broker <url>\n") {
+			t.Fatalf("without a terminal the output must end with the command that saves a broker:\n%s", stdout)
 		}
 		if srv.Hits("/"+upgrade.Repo+"/releases/latest") != 1 {
 			t.Fatalf("latest hits = %d, want 1", srv.Hits("/"+upgrade.Repo+"/releases/latest"))
@@ -171,6 +177,14 @@ func TestInstallScript(t *testing.T) {
 		if !bytes.Equal(zshAfter1, zshAfter2) {
 			t.Fatalf(".zshrc changed on idempotent rerun:\n--- before\n%s\n--- after\n%s", zshAfter1, zshAfter2)
 		}
+	})
+
+	t.Run("asks", func(t *testing.T) {
+		testInstallScriptAsks(t, scriptPath, func(t *testing.T, home, releases string, extra ...string) []string {
+			return append([]string{
+				"HOME=" + home, "PATH=" + cleanSystemPath, "SHELL=/bin/sh", "TMPDIR=" + t.TempDir(), "DEVICE_SLOT_RELEASES_BASE=" + releases,
+			}, extra...)
+		})
 	})
 
 	t.Run("wsl_detection_and_ubuntu_profile", func(t *testing.T) {
