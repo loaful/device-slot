@@ -1,0 +1,126 @@
+// Package route chooses, below QUIC, which network route carries the packets
+// of one lease: a direct UDP path, a UDP path through the owner's TURN server,
+// or three sockets into the lease's room at the broker. The QUIC sessions
+// above never learn which one serves; they are only told that the path
+// changed. Every route object is disposable: losing all of them costs time
+// and nothing else.
+//
+// The package holds no sockets, no QUIC and no lease state. A Selector is a
+// state machine over an injected clock, so whole leases run in simulated time.
+package route
+
+import "time"
+
+// Class is the kind of traffic of a packet: one QUIC connection each.
+type Class uint8
+
+const (
+	// Interactive carries control, input, shells and short calls.
+	Interactive Class = iota
+	// Picture carries the screen.
+	Picture
+	// Bulk carries transfers.
+	Bulk
+
+	// Classes counts the classes, and so the sockets of a side in a room.
+	Classes = 3
+)
+
+func (c Class) String() string {
+	switch c {
+	case Interactive:
+		return "interactive"
+	case Picture:
+		return "picture"
+	case Bulk:
+		return "bulk"
+	}
+	return "unknown"
+}
+
+// Kind is a kind of route, in order of preference.
+type Kind uint8
+
+const (
+	Direct Kind = iota
+	TURN
+	Relay
+	// None is the kind of a lease without a route.
+	None
+
+	udpKinds = 2
+)
+
+func (k Kind) String() string {
+	switch k {
+	case Direct:
+		return "direct"
+	case TURN:
+		return "turn"
+	case Relay:
+		return "relay"
+	}
+	return "none"
+}
+
+// slot names one socket of a side: a UDP route, or one lane of the room.
+type slot uint8
+
+const (
+	slotRelay slot = udpKinds
+	slots          = udpKinds + Classes
+)
+
+func laneSlot(c Class) slot { return slotRelay + slot(c) }
+
+func (s slot) relay() bool { return s >= slotRelay }
+
+// Link is one open socket. The selector never waits for it under its lock.
+type Link interface {
+	// Send writes one frame. A UDP link never blocks for long; a room socket
+	// blocks while its peer is behind, until Close.
+	Send(frame []byte) error
+	// Close returns at once and ends a blocked Send.
+	Close() error
+}
+
+// Mode restricts the routes of a lease.
+type Mode uint8
+
+const (
+	// Auto uses every route.
+	Auto Mode = iota
+	// DirectOnly carries lease packets on the direct route alone. While that is
+	// silent the interactive room socket carries sealed signals, never packets.
+	DirectOnly
+	// RelayOnly knows no UDP route.
+	RelayOnly
+)
+
+// The rule of when a side asks, what counts as an answer, and what as silence.
+const (
+	pingAsked     = 50 * time.Millisecond  // between pings on UDP while asking or asked
+	pingAskedRoom = 250 * time.Millisecond // the same in the room, since anything was sent
+	pingIdle      = time.Second            // between pings of a serving route otherwise
+
+	answerFor     = 500 * time.Millisecond // how long hearing an ask makes a frame an answer
+	answerForRoom = time.Second
+
+	silenceUDP    = 300 * time.Millisecond
+	silenceRoom   = 600 * time.Millisecond  // at least; or one and a half round trips
+	idleSilence   = 1300 * time.Millisecond // unheard for this long, an idle side asks
+	guessRTT      = time.Second             // before a round trip was measured in the room
+	askNew        = 15 * time.Second        // how long a side asks on a route that is new or better
+	askAgain      = 15 * time.Second        // then once every so often
+	askBurst      = time.Second             // for this long
+	cleanFor      = time.Second             // a better route serves after answering this long
+	lossLeave     = 25                      // percent lost that makes a live route suspect
+	lossReturn    = 5                       // percent lost below which it may serve again
+	redialAfter   = 250 * time.Millisecond  // after a failed dial
+	pictureHold   = 700 * time.Millisecond  // how long a picture too big for the room waits
+	bothWaysFor   = 15 * time.Second        // how long interactive packets also go on the left route
+	outageCounted = 2 * time.Second         // a silence this long is an outage, not a stall
+)
+
+// Windows of QUIC in the room, whose TCP already does congestion control.
+var roomWindow = [Classes]int64{Interactive: 192 << 10, Picture: 192 << 10, Bulk: 4 << 20}

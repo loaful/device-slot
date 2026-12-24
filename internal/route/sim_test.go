@@ -1,0 +1,572 @@
+package route
+
+import (
+	"container/heap"
+	"encoding/binary"
+	"fmt"
+	"math/rand"
+	"testing"
+	"time"
+)
+
+const ms = time.Millisecond
+
+// sim runs both sides of one lease in simulated time: the real selectors over
+// a model of a UDP path and of the broker's room.
+type sim struct {
+	t    *testing.T
+	rnd  *rand.Rand
+	now  time.Duration
+	q    events
+	n    int
+	side [2]*simSide // Caller, Host
+
+	udpRTT, roomRTT time.Duration
+	loss            float64 // of a UDP frame
+	udpCut          [2]bool // by sender
+	roomCut         [2]bool // by side: its network to the broker is gone
+	stalled         time.Duration
+	roomRate        int // bytes a second and direction, shared by its busy lanes; 0 is no limit
+	dialTime        time.Duration
+	seat            [2][Classes]*simSock
+	dials, sends    int
+	udpCalls        int
+	doneCmds        int
+}
+
+type simSide struct {
+	s     *sim
+	i     int
+	sel   *Selector
+	off   time.Duration // its clock's offset
+	tick  time.Duration
+	udp   *simUDP
+	ev    []Event
+	reset [Classes]int
+	cmds  map[uint32]*simCmd
+	fell  int
+	noise func(Class)
+}
+
+type simCmd struct {
+	id    uint32
+	lasts time.Duration
+	host  int // 0 unseen, 1 runs, 2 done
+	done  bool
+	next  time.Duration
+}
+
+type event struct {
+	at time.Duration
+	n  int
+	do func()
+}
+type events []event
+
+func (e events) Len() int { return len(e) }
+func (e events) Less(i, j int) bool {
+	return e[i].at < e[j].at || e[i].at == e[j].at && e[i].n < e[j].n
+}
+func (e events) Swap(i, j int) { e[i], e[j] = e[j], e[i] }
+func (e *events) Push(x any)   { *e = append(*e, x.(event)) }
+func (e *events) Pop() any     { x := (*e)[len(*e)-1]; *e = (*e)[:len(*e)-1]; return x }
+
+// A Host that cannot follow the Caller's choice yet follows it as soon as it
+// can: the choice is stated in every ping, not once.
+func TestSelectorFollowsAChoiceThatComesEarly(t *testing.T) {
+	s := newSim(t, 1, Auto, 2*ms, 400*ms)
+	s.direct(TURN)
+	s.run(2 * time.Second)
+	caller, host := s.side[0], s.side[1]
+	a, b := &simUDP{from: caller, kind: Direct}, &simUDP{from: host, kind: Direct}
+	a.peer, b.peer = b, a
+	_ = caller.sel.AddUDP(Direct, a)
+	caller.sel.mu.Lock()
+	caller.sel.move(caller.sel.cfg.Now(), Direct, false)
+	caller.sel.mu.Unlock()
+	s.run(200 * ms)
+	if got := host.sel.Status().Serving; got != TURN {
+		t.Fatalf("host serves %v without a direct route", got)
+	}
+	_ = host.sel.AddUDP(Direct, b)
+	s.run(3 * time.Second)
+	if c, h := caller.sel.Status().Serving, host.sel.Status().Serving; c != Direct || h != Direct {
+		t.Fatalf("caller serves %v, host %v\n%s", c, h, s.trace())
+	}
+}
+
+func (s *sim) at(d time.Duration, do func()) {
+	s.n++
+	heap.Push(&s.q, event{s.now + d, s.n, do})
+}
+
+// simUDP is one side's end of the UDP path.
+type simUDP struct {
+	from *simSide
+	peer *simUDP
+	kind Kind
+	gone bool
+}
+
+func (l *simUDP) Send(b []byte) error {
+	s := l.from.s
+	s.udpCalls++
+	if l.gone || s.udpCut[l.from.i] || s.rnd.Float64() < s.loss {
+		return nil
+	}
+	b = append([]byte(nil), b...)
+	s.at(s.udpRTT/2, func() {
+		if !l.peer.gone {
+			l.peer.from.sel.Receive(l.kind, l.peer, b, l.peer.from.deliver)
+		}
+	})
+	return nil
+}
+func (l *simUDP) Close() error { l.gone = true; return nil }
+
+// simSock is one side's room socket. dead drops what it sends (0) or gets (1).
+type simSock struct {
+	from  *simSide
+	c     Class
+	gone  bool
+	dead  [2]bool
+	lastU time.Duration
+	busy  time.Duration // until when its bytes are on the wire
+}
+
+// full reports that the socket's buffers are full, so its writer blocks.
+func (l *simSock) full() bool {
+	s := l.from.s
+	return s.roomRate > 0 && l.busy-s.now > time.Duration(float64(sockBuffer)/float64(s.roomRate)*float64(time.Second))
+}
+
+const sockBuffer = 64 << 10
+
+func (l *simSock) Send([]byte) error { return nil }
+func (l *simSock) Close() error {
+	l.gone = true
+	s := l.from.s
+	s.at(s.roomRTT/4, func() {
+		if s.seat[l.from.i][l.c] == l {
+			s.seat[l.from.i][l.c] = nil
+		}
+	})
+	return nil
+}
+
+func (l *simSock) carry(b []byte) {
+	s := l.from.s
+	if l.gone || l.dead[0] || s.roomCut[l.from.i] {
+		return
+	}
+	if s.roomRate > 0 {
+		busy := 1
+		for c, o := range s.seat[l.from.i] {
+			if o != nil && Class(c) != l.c && o.busy > s.now {
+				busy++
+			}
+		}
+		l.busy = max(l.busy, s.now) + time.Duration(float64(len(b)*busy)/float64(s.roomRate)*float64(time.Second))
+	}
+	at := max(s.now, l.busy) + s.roomRTT/2
+	at = max(at, l.lastU, s.stalled)
+	l.lastU = at
+	s.at(at-s.now, func() {
+		p := s.seat[1-l.from.i][l.c]
+		if p == nil || p.gone || p.dead[1] || s.roomCut[p.from.i] {
+			return
+		}
+		p.from.sel.ReceiveRoom(l.c, p, b, p.from.deliver)
+	})
+}
+
+func newSim(t *testing.T, seed int64, mode Mode, udpRTT, roomRTT time.Duration) *sim {
+	s := &sim{t: t, rnd: rand.New(rand.NewSource(seed)), udpRTT: udpRTT, roomRTT: roomRTT, dialTime: 560 * ms, stalled: never}
+	secret := make([]byte, 32)
+	s.rnd.Read(secret)
+	for i := range s.side {
+		e := &simSide{s: s, i: i, off: time.Duration(s.rnd.Intn(1e9)), tick: time.Duration(s.rnd.Intn(10)) * ms, cmds: map[uint32]*simCmd{}}
+		keys, err := DeriveKeys(secret, i == 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.sel = New(Config{
+			Caller: i == 0, Mode: mode, Keys: keys,
+			Now:         func() time.Duration { return s.now + e.off },
+			PathChanged: func(c Class, _ int64) { e.reset[c]++ },
+			PictureFell: func() { e.fell++ },
+			Observe: func(ev Event) {
+				ev.At -= e.off
+				e.ev = append(e.ev, ev)
+			},
+			Dial: e.dial,
+		})
+		s.side[i] = e
+	}
+	return s
+}
+
+func (e *simSide) dial(c Class, n uint64) func() {
+	s := e.s
+	s.dials++
+	s.at(s.dialTime, func() {
+		if s.roomCut[e.i] {
+			// The dialer hedges: its attempts go on until one gets through.
+			s.at(50*ms, func() { e.sel.RoomFailed(c, n) })
+			return
+		}
+		l := &simSock{from: e, c: c}
+		old := s.seat[e.i][c]
+		if !e.sel.RoomOpened(c, n, l) {
+			return
+		}
+		s.seat[e.i][c] = l
+		if old != nil {
+			old.gone = true
+		}
+	})
+	return func() {} // the selector tells a stale outcome by its number
+}
+
+func (s *sim) direct(k Kind) {
+	a, b := &simUDP{from: s.side[0], kind: k}, &simUDP{from: s.side[1], kind: k}
+	a.peer, b.peer = b, a
+	s.side[0].udp, s.side[1].udp = a, b
+	_ = s.side[0].sel.AddUDP(k, a)
+	_ = s.side[1].sel.AddUDP(k, b)
+}
+
+// run advances the clock from one event, tick or command to the next.
+func (s *sim) run(d time.Duration) {
+	end := s.now + d
+	for s.now < end {
+		for len(s.q) > 0 && s.q[0].at <= s.now {
+			heap.Pop(&s.q).(event).do()
+		}
+		next := end
+		for _, e := range s.side {
+			e.commands()
+			if s.now >= e.tick {
+				e.tick += 10 * ms
+				e.sel.Tick()
+			}
+			e.write()
+			next = min(next, e.tick)
+			for _, c := range e.cmds {
+				next = min(next, max(c.next, s.now+ms))
+			}
+		}
+		if len(s.q) > 0 {
+			next = min(next, s.q[0].at)
+		}
+		s.now = max(next, s.now)
+	}
+}
+
+// write does what the room sockets' writers do.
+func (e *simSide) write() {
+	for c := Class(0); c < Classes; c++ {
+		l, _ := e.sel.probes[laneSlot(c)].link.(*simSock)
+		if l == nil {
+			continue
+		}
+		for !l.full() {
+			e.sel.mu.Lock()
+			b := e.sel.message(c, e.sel.cfg.Now())
+			e.sel.mu.Unlock()
+			if b == nil {
+				break
+			}
+			e.s.sends++
+			l.carry(b)
+		}
+	}
+}
+
+// A command is a packet and its answer, both sent again until they arrive.
+const (
+	pktCommand = 1
+	pktResult  = 2
+	pktNoise   = 3
+)
+
+func packet(kind byte, id uint32, lasts time.Duration) []byte {
+	b := make([]byte, 100)
+	b[0] = kind
+	binary.BigEndian.PutUint32(b[1:], id)
+	binary.BigEndian.PutUint64(b[5:], uint64(lasts))
+	return b
+}
+
+func (s *sim) command(lasts time.Duration) *simCmd {
+	c := &simCmd{id: s.rnd.Uint32(), lasts: lasts, next: s.now}
+	s.side[0].cmds[c.id] = c
+	s.side[0].sel.Open(+1)
+	return c
+}
+
+func (e *simSide) commands() {
+	s := e.s
+	for id, c := range e.cmds {
+		if s.now < c.next {
+			continue
+		}
+		again := max(s.udpRTT, s.roomRTT)*3/2 + 100*ms
+		if e.i == 0 {
+			_ = e.sel.Send(Interactive, packet(pktCommand, id, c.lasts))
+			c.next = s.now + again
+		} else if c.host == 1 {
+			c.host = 2
+			_ = e.sel.Send(Interactive, packet(pktResult, id, 0))
+			e.sel.Open(-1)
+			c.next = 1 << 60
+		}
+	}
+}
+
+func (e *simSide) deliver(c Class, b []byte) {
+	s := e.s
+	id := binary.BigEndian.Uint32(b[1:])
+	switch b[0] {
+	case pktNoise:
+		if e.noise != nil {
+			e.noise(c)
+		}
+	case pktCommand:
+		cmd := e.cmds[id]
+		if cmd == nil {
+			lasts := time.Duration(binary.BigEndian.Uint64(b[5:]))
+			e.cmds[id] = &simCmd{id: id, host: 1, next: s.now + lasts}
+			s.at(0, func() { e.sel.Open(+1) })
+		} else if cmd.host == 2 {
+			s.at(0, func() { _ = e.sel.Send(Interactive, packet(pktResult, id, 0)) })
+		}
+	case pktResult:
+		if cmd := e.cmds[id]; cmd != nil {
+			delete(e.cmds, id)
+			cmd.done = true
+			s.doneCmds++
+			s.at(0, func() { e.sel.Open(-1) })
+		}
+	}
+}
+
+func (e *simSide) count(what string) (n int) {
+	for _, ev := range e.ev {
+		if ev.What == what {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *simSide) first(what string, after time.Duration) (Event, bool) {
+	for _, ev := range e.ev {
+		if ev.What == what && ev.At >= after {
+			return ev, true
+		}
+	}
+	return Event{}, false
+}
+
+func (s *sim) trace() string {
+	out := ""
+	for i, name := range []string{"Caller", "Host"} {
+		for _, ev := range s.side[i].ev {
+			out += fmt.Sprintf("%8d ms %-6s %-13s %s peer=%v\n", ev.At/ms, name, ev.What, ev.Slot, ev.Peer)
+		}
+	}
+	return out
+}
+
+func TestSelectorLeavesADeadDirectPathAndReturns(t *testing.T) {
+	for seed := range int64(20) {
+		s := newSim(t, seed, Auto, 2*ms, 400*ms)
+		s.direct(Direct)
+		s.run(3 * time.Second)
+		if s.dials != 0 {
+			t.Fatalf("a healthy direct path dialed the room\n%s", s.trace())
+		}
+		cmd := s.command(200 * time.Second)
+		s.run(time.Second)
+		cut := s.now
+		s.udpCut = [2]bool{true, true}
+		s.run(4 * time.Second)
+		for i, e := range s.side {
+			ev, ok := e.first("serve", cut)
+			if !ok || ev.Slot != "relay/interactive" || ev.At-cut > 1000*ms {
+				t.Fatalf("seed %d side %d: serves %+v after %v\n%s", seed, i, ev, ev.At-cut, s.trace())
+			}
+		}
+		s.udpCut = [2]bool{}
+		back := s.now
+		s.run(1500 * ms)
+		for i, e := range s.side {
+			if st := e.sel.Status(); st.Serving != Direct || st.Reconnecting {
+				t.Fatalf("seed %d side %d: %+v\n%s", seed, i, st, s.trace())
+			}
+			for c := range Classes {
+				if e.sel.probes[laneSlot(Class(c))].link != nil || s.seat[i][c] != nil {
+					t.Fatalf("seed %d side %d keeps a room socket %v after direct is back\n%s", seed, i, s.now-back, s.trace())
+				}
+			}
+			if e.sel.Status().Epoch != 3 {
+				t.Errorf("epoch %d, want 3", e.sel.Status().Epoch)
+			}
+		}
+		_ = cmd
+	}
+}
+
+func TestSelectorShortStallChangesNoRoute(t *testing.T) {
+	for _, stall := range []time.Duration{250 * ms, 500 * ms, 800 * ms} {
+		s := newSim(t, 1, Auto, 2*ms, 400*ms)
+		s.direct(Direct)
+		s.run(2 * time.Second)
+		s.command(time.Minute)
+		s.run(time.Second)
+		s.udpCut = [2]bool{true, true}
+		s.run(stall)
+		s.udpCut = [2]bool{}
+		s.run(3 * time.Second)
+		for _, e := range s.side {
+			if st := e.sel.Status(); st.Epoch != 1 || st.Serving != Direct || e.count("serve") != 1 || e.count("opened") != 1 {
+				t.Fatalf("stall %v: %+v\n%s", stall, st, s.trace())
+			}
+			if stall > 400*ms && e.reset[Interactive] != 2 {
+				t.Errorf("stall %v: %d resets, want the first route and one restart", stall, e.reset[Interactive])
+			}
+		}
+	}
+}
+
+func TestSelectorRelayOnlyNeverTouchesUDP(t *testing.T) {
+	s := newSim(t, 1, RelayOnly, 2*ms, 400*ms)
+	if err := s.side[0].sel.AddUDP(Direct, &simUDP{from: s.side[0], kind: Direct}); err == nil {
+		t.Fatal("a relay-only lease took a UDP route")
+	}
+	s.side[0].sel.AddressChanged()
+	s.run(3 * time.Second)
+	c := s.command(50 * ms)
+	s.run(2 * time.Second)
+	if !c.done || s.udpCalls != 0 || s.side[0].sel.Status().Serving != Relay {
+		t.Fatalf("done %v, %d UDP calls, %+v", c.done, s.udpCalls, s.side[0].sel.Status())
+	}
+}
+
+func TestSelectorLeavesALossyPathOnce(t *testing.T) {
+	for seed := range int64(10) {
+		s := newSim(t, seed, Auto, 30*ms, 400*ms)
+		s.direct(Direct)
+		s.command(time.Hour)
+		s.run(8 * time.Second)
+		s.loss = 0.4
+		s.run(12 * time.Second)
+		for i, e := range s.side {
+			if st := e.sel.Status(); st.Serving != Relay {
+				t.Fatalf("seed %d side %d stays on a path that loses 40%%\n%s", seed, i, s.trace())
+			}
+		}
+		s.run(40 * time.Second)
+		if n := s.side[0].count("serve"); n != 2 {
+			t.Errorf("seed %d: %d routes in 50 s of loss, want no return to a lossy path\n%s", seed, n, s.trace())
+		}
+		s.loss = 0
+		s.run(25 * time.Second)
+		for i, e := range s.side {
+			if st := e.sel.Status(); st.Serving != Direct {
+				t.Errorf("seed %d side %d did not return to a clean path\n%s", seed, i, s.trace())
+			}
+		}
+	}
+}
+
+func TestPictureTooBigForTheRoomWaitsOutTheHold(t *testing.T) {
+	for _, c := range []struct {
+		cut  time.Duration
+		fell int
+	}{{450 * ms, 0}, {600 * ms, 0}, {5 * time.Second, 1}} {
+		s := newSim(t, 3, Auto, 2*ms, 40*ms)
+		s.dialTime = 100 * ms
+		s.direct(Direct)
+		host := s.side[1]
+		host.sel.SetPictureHigh(true)
+		s.command(time.Hour)
+		s.run(2 * time.Second)
+		s.udpCut = [2]bool{true, true}
+		cut := s.now
+		for host.fell == 0 && s.now-cut < c.cut {
+			if v := host.sel.via[Picture]; v != viaNone && slot(v).relay() {
+				t.Fatalf("cut %v: a picture too big for the room was sent there after %v", c.cut, s.now-cut)
+			}
+			s.run(10 * ms)
+		}
+		if c.fell == 1 {
+			if took := s.now - cut; host.fell != 1 || took < 650*ms || took > 800*ms {
+				t.Errorf("the picture fell %d times, after %v, want once after 700 ms", host.fell, took)
+			}
+			if v := host.sel.via[Picture]; v == viaNone || !slot(v).relay() {
+				t.Error("the picture did not follow to the room once it fell")
+			}
+		}
+		s.udpCut = [2]bool{}
+		s.run(3 * time.Second)
+		if host.fell != c.fell {
+			t.Errorf("cut %v: the picture fell %d times, want %d\n%s", c.cut, host.fell, c.fell, s.trace())
+		}
+	}
+}
+
+func TestSelectorAfterAnAddressChange(t *testing.T) {
+	for side := range 2 {
+		s := newSim(t, int64(side), Auto, 100*ms, 400*ms)
+		s.direct(Direct)
+		s.command(time.Hour)
+		s.run(2 * time.Second)
+		// The old path is gone and only a new round makes another.
+		s.udpCut = [2]bool{true, true}
+		s.side[side].sel.AddressChanged()
+		at := s.now
+		s.run(1500 * ms)
+		if ev, ok := s.side[side].first("dial", at); !ok || ev.At != at {
+			t.Fatalf("side %d waited to dial after its address changed\n%s", side, s.trace())
+		}
+		for i, e := range s.side {
+			if st := e.sel.Status(); st.Serving != Relay {
+				t.Fatalf("side %d serves %v after side %d moved\n%s", i, st.Serving, side, s.trace())
+			}
+		}
+		s.udpCut = [2]bool{}
+		s.direct(Direct)
+		s.run(3 * time.Second)
+		for i, e := range s.side {
+			if st := e.sel.Status(); st.Serving != Direct {
+				t.Fatalf("side %d serves %v after a new path opened\n%s", i, st.Serving, s.trace())
+			}
+		}
+	}
+}
+
+func TestDirectOnlySendsNoPacketThroughTheRoom(t *testing.T) {
+	s := newSim(t, 1, DirectOnly, 2*ms, 100*ms)
+	s.direct(Direct)
+	got := 0
+	s.side[1].noise = func(Class) { got++ }
+	s.run(2 * time.Second)
+	s.udpCut = [2]bool{true, true}
+	s.command(time.Hour)
+	s.run(3 * time.Second)
+	if s.seat[0][Interactive] == nil || s.seat[0][Picture] != nil || s.seat[0][Bulk] != nil {
+		t.Fatalf("want the interactive socket alone, for signals\n%s", s.trace())
+	}
+	var signal []byte
+	s.side[1].sel.cfg.Signal = func(b []byte) { signal = b }
+	if !s.side[0].sel.SendSignal([]byte("offer")) {
+		t.Fatal("no route took the signal")
+	}
+	s.side[0].offer(Interactive)
+	s.run(time.Second)
+	if string(signal) != "offer" || got != 0 {
+		t.Fatalf("signal %q, %d packets through the room", signal, got)
+	}
+}
