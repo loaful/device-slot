@@ -97,6 +97,9 @@ func TestALaterRoundLeavesTheOlderRoute(t *testing.T) {
 				}
 			}
 		})
+		if class == lend.ClassTURN && (c.r.Rebind() || h.r.Rebind()) {
+			t.Fatal("a route over an allocation says that it can move")
+		}
 		routes = append(routes, [2]lend.UDPRoute{c.r, h.r})
 		if len(ufrags) != i+1 {
 			t.Fatalf("round %d used old credentials", i+1)
