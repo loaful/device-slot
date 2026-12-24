@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Measures presses on a phone that another Mac lends, one arm after the other.
+
+    run.py OUT.jsonl ROUNDS ARM [ARM...]
+
+An ARM is NAME=BINARY[,CODEC_OPTIONS]: the borrower's device-slot, and encoder
+options that adb_tap.py adds on the Host. Every round runs each arm once, on a
+lease of its own, and starts one arm later than the round before. One JSON
+object per lease goes to OUT, with every press split into its stages.
+
+  C2P_HOST     how ssh reaches the Host Mac; empty to lend a device of this Mac,
+               such as an emulator, which shows that the tools work
+  C2P_DIR      a scratch folder there with device-slot, adb_tap.py, clock.py and
+               an installed marker app on the phone (README.md)
+  C2P_MODEL    the phone, as `adb devices -l` names it; default Pixel_9, on USB
+  C2P_LOCAL    a scratch folder here
+  CDP_PORT, CHROME_PID, PROBE   for press.mjs
+  PRESSES, SWIPE_S              for press.mjs
+"""
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOST, DIR = os.environ.get("C2P_HOST", ""), os.environ.get("C2P_DIR", "")
+MODEL, LOCAL = os.environ.get("C2P_MODEL", "Pixel_9"), os.environ.get("C2P_LOCAL", "")
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", HOST] if HOST else ["sh", "-c"]
+BROKER, TAP, CLOCK = 18940, 15037, 47124
+URL = f"http://127.0.0.1:{BROKER}/slot"
+STAGES = ("input", "phone_encoder", "network", "decode", "draw")
+COLOURS = {"red": (208, 32, 32), "green": (32, 160, 32), "blue": (32, 64, 208), "yellow": (208, 192, 32)}
+ORDER = list(COLOURS)
+REMOTE = f"cd {DIR} && export PATH=/opt/homebrew/bin:$PATH && S=$(adb devices -l | awk '/{"usb:" if HOST else "^emulator-"}/ && /model:{MODEL} /{{print $1}}') && "
+
+
+def colour(rgb):
+    return min(ORDER, key=lambda c: sum((a - b) ** 2 for a, b in zip(rgb, COLOURS[c])))
+
+
+def remote(cmd):
+    return subprocess.run(SSH + [REMOTE + cmd], capture_output=True, text=True, timeout=60).stdout
+
+
+def hostname():
+    conf = subprocess.run(["ssh", "-G", HOST], capture_output=True, text=True).stdout
+    return re.search(r"^hostname (.*)$", conf, re.M).group(1)
+
+
+def clock():
+    if not HOST:
+        return {"at": time.time_ns(), "offset_ns": 0, "rtt_ns": 0}
+    p = subprocess.Popen(SSH + [f"python3 -I {DIR}/clock.py serve {CLOCK} 4"], stdout=subprocess.DEVNULL)
+    time.sleep(1.2)
+    r = subprocess.run([sys.executable, "-I", f"{HERE}/clock.py", "ask", hostname(), str(CLOCK)], capture_output=True, text=True)
+    p.wait()
+    r = json.loads(r.stdout)
+    return {"at": time.time_ns(), **r}
+
+
+def idle():
+    here = subprocess.run("top -l 2 -n 0 | grep 'CPU usage' | tail -1", shell=True, capture_output=True, text=True).stdout
+    there = remote("top -l 2 -n 0 | grep 'CPU usage' | tail -1")
+    return [float(re.search(r"([\d.]+)% idle", s).group(1)) for s in (here, there)]
+
+
+def lease(binary, options):
+    """One lease: the browser's log, the Host's log and the phone's."""
+    out = {"idle_percent": idle(), "clock": [clock()]}
+    remote(f"adb -s $S logcat -c; adb -s $S shell am start -W -n dev.deviceslot.marker/.Marker >/dev/null; rm -f tap.log")
+    # macOS lets the detached worker use the local network only while this ssh session is open.
+    offer = subprocess.Popen(
+        SSH + [REMOTE + f"(python3 -I adb_tap.py {TAP} 5037 tap.log '{options}' >/dev/null 2>&1 & echo $! >tap.pid); sleep 1; "
+               f"DEVICE_SLOT_STATE_DIR={DIR}/state DEVICE_SLOT_ADB_PORT={TAP} ./device-slot --json lend offer --broker {URL} "
+               f"--device $S --ttl 10m --transport direct --no-stun; cat >/dev/null; sleep 1; kill $(cat tap.pid)"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    claim = None
+    try:
+        o = json.loads(offer.stdout.readline())
+        if not o["ok"]:
+            raise RuntimeError(o["error"])
+        claim = subprocess.Popen(
+            [binary, "--json", "borrow", "claim", "--ui", "--no-open", "--transport", "direct", "--no-stun"],
+            env={**os.environ, "DEVICE_SLOT_STATE_DIR": f"{LOCAL}/state"},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        claim.stdin.write(o["data"]["claim_url"] + "\n")
+        claim.stdin.close()
+        page, said = None, []
+        while page is None:
+            line = claim.stdout.readline()
+            if not line:
+                raise RuntimeError("the claim ended: " + "".join(said)[-400:])
+            said.append(line)
+            found = re.search(r'"screen_ui_url":"([^"]+)"', line)
+            page = found and found.group(1)
+        r = subprocess.run(["node", f"{HERE}/press.mjs"], env={**os.environ, "URL": page}, capture_output=True, text=True, timeout=600)
+        out["browser"] = json.loads(r.stdout or json.dumps({"error": r.stderr[-400:]}))
+    except Exception as e:  # a lease that failed is part of the record
+        out["error"] = str(e)
+    finally:
+        if claim:
+            claim.send_signal(signal.SIGINT)
+            rest = claim.stdout.read()
+            path = re.search(r'"path":"([a-z_0-9]+)"', "".join(said) + rest)
+            out["path"] = path and path.group(1)
+        offer.stdin.close()
+        offer.wait(30)
+    out["clock"].append(clock())
+    out["host"] = [json.loads(l) for l in remote("cat tap.log").splitlines()]
+    out["phone"] = remote("adb -s $S logcat -d -v raw -s C2P:I").splitlines()
+    return out
+
+
+def between(points, at):
+    """The line through two (at, value) points, read at `at`."""
+    (a, x), (b, y) = points
+    return x + (y - x) * (at - a) / (b - a) if b != a else x
+
+
+def split_page(b):
+    """What the browser's log says of each press, in milliseconds of this Mac's clock.
+
+    A press's picture is the first one decoded after it that shows the next
+    colour. Returns the presses, and those of which some part did not show.
+    """
+    downs = b["down"]
+    ends = [(downs[0], b["clock"][0]), (downs[-1], b["clock"][1])]
+    page = lambda t: t + between(ends, t)
+    shown = [(s["t"] / 1e6, colour(s["rgb"])) for s in b["shown"]]
+    colours = {c["ts"]: colour(c["rgb"]) for c in b["colours"] if "rgb" in c}
+    outs = {o["ts"]: page(o["t"]) for o in b["out"]}
+    # Each chunk goes with the record it came in: same kind, same order, and the
+    # same length but for parameter sets.
+    came, i = {}, 0
+    for f in b["feed"]:
+        while i < len(b["ws"]) and (b["ws"][i]["key"] != f["key"] or (not f["key"] and b["ws"][i]["n"] != f["n"])):
+            i += 1
+        if i < len(b["ws"]):
+            came[f["ts"]] = b["ws"][i]
+            i += 1
+    rows, missed = [], []
+    for n, d in enumerate(downs):
+        at = page(d)
+        until = page(downs[n + 1]) if n + 1 < len(downs) else at + 1400
+        before = [c for t, c in shown if t < at]
+        want = ORDER[(ORDER.index(before[-1]) + 1) % 4] if before else None
+        ts = next((t for t in sorted(outs) if at < outs[t] < until and colours.get(t) == want), None)
+        seen = next((t for t, c in shown if at < t < until and c == want), None)
+        if ts is None or seen is None or ts not in came:
+            missed.append({"n": n, "colour": want, "decoded": ts, "shown": seen})
+            continue
+        w = came[ts]
+        rows.append({"n": n, "at": at, "until": until, "came": page(w["t"]), "pts": w["pts"], "bytes": w["n"],
+                     "decode": round(outs[ts] - page(w["t"]), 3), "draw": round(seen - outs[ts], 3), "total": round(seen - at, 3)})
+    return rows, missed
+
+
+def split(r):
+    """The presses of a lease, each with its five stages in milliseconds, and those that did not show."""
+    away = [(c["at"], c["offset_ns"]) for c in r["clock"]]
+    here = lambda t: (t - between(away, t)) / 1e6  # Host nanoseconds to milliseconds of this Mac
+    frames = {f["pts"]: here(f["t"]) for f in r["host"] if f["k"] == "frame"}
+    touches = [here(t["t"]) for t in r["host"] if t["k"] == "touch" and t["action"] == 0]
+    phone = {}
+    for line in r["phone"]:
+        w = line.split()
+        if w and w[0] in ("press", "draw"):
+            phone.setdefault(int(w[1]), {}).update({w[k]: int(w[k + 1]) for k in range(2, len(w) - 1, 2)})
+    marks = sorted(phone)
+    seen, missed = split_page(r["browser"])
+    rows = []
+    for p in seen:
+        touch = next((t for t in touches if p["at"] - 5 < t < p["until"]), None)
+        if touch is None or p["pts"] not in frames:
+            missed.append({"n": p["n"], "touch": touch, "pts": p["pts"]})
+            continue
+        host = frames[p["pts"]]
+        row = {"input": touch - p["at"], "phone_encoder": host - touch, "network": p["came"] - host,
+               "decode": p["decode"], "draw": p["draw"], "total": p["total"], "bytes": p["bytes"]}
+        # The phone's own clock times the phone's own parts: from the event to the
+        # app's drawing, and from there to the capture that the encoder is given.
+        m = phone.get(marks[p["n"]]) if len(marks) == len(r["browser"]["down"]) else None
+        if m and "at_us" in m:
+            row["app"], row["compose"] = (m["at_us"] - m["event_us"]) / 1000, (p["pts"] - m["at_us"]) / 1000
+        rows.append({k: round(v, 3) for k, v in row.items()})
+    return rows, missed
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so that the lease still ends below
+    path, rounds = sys.argv[1], int(sys.argv[2])
+    arms = []
+    for a in sys.argv[3:]:
+        name, rest = a.split("=", 1)
+        binary, _, options = rest.partition(",")
+        arms.append((name, binary, options))
+    os.makedirs(f"{LOCAL}/state/lend", mode=0o700, exist_ok=True)
+    with open(f"{LOCAL}/state/lend/config.json", "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+        json.dump({"version": 1, "brokers": [URL]}, f)
+    log = open(f"{LOCAL}/broker.log", "w")
+    broker = subprocess.Popen([arms[0][1], "broker", "serve", "--listen", f"127.0.0.1:{BROKER}", "--path-prefix", "/slot"], stdout=log, stderr=log)
+    tunnel = HOST and subprocess.Popen(SSH[:-1] + ["-N", "-o", "ExitOnForwardFailure=yes", "-R", f"127.0.0.1:{BROKER}:127.0.0.1:{BROKER}", HOST], stderr=log)
+    time.sleep(3)
+    try:
+        for k in range(rounds):
+            for i in range(len(arms)):
+                name, binary, options = arms[(k + i) % len(arms)]
+                r = {"arm": name, "options": options, "round": k, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+                r.update(lease(binary, options))
+                try:
+                    r["presses"], r["missed"] = split(r)
+                except (KeyError, IndexError) as e:
+                    r["presses"], r["missed"] = [], []
+                    r.setdefault("error", f"no split: {e!r}")
+                with open(path, "a") as f:
+                    f.write(json.dumps(r) + "\n")
+                tot = sorted(p["total"] for p in r["presses"])
+                mid = {s: round(sorted(p[s] for p in r["presses"])[len(tot) // 2], 1) for s in STAGES} if tot else None
+                print(k, name, r.get("path"), len(tot), "presses", len(r["missed"]), "missed", tot and tot[len(tot) // 2], mid,
+                      r.get("browser", {}).get("swipe_fps"), r.get("error") or r.get("browser", {}).get("error"), flush=True)
+    finally:
+        if tunnel:
+            tunnel.terminate()
+        broker.terminate()
+
+
+if __name__ == "__main__":
+    main()
