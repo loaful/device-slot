@@ -302,14 +302,16 @@ func (m *relayPicture) messages(t *testing.T, span time.Duration) {
 	c.Moving, c.Still, c.Lanes = append(c.Moving, moving), append(c.Still, still), lanes
 }
 
-// TestRelayPicture measures the picture under the relay's ceilings. With
-// DEVICE_SLOT_EVIDENCE_DIR it also writes what it measured there; the
-// published record is made by scripts/record-relay-picture.sh.
+// TestRelayPicture checks the picture under the relay's ceilings. With
+// DEVICE_SLOT_EVIDENCE_DIR it measures five times as often and writes the
+// result there; the published record is made by
+// scripts/record-relay-picture.sh.
 func TestRelayPicture(t *testing.T) {
 	m := &relayPicture{}
-	runs, swipes, span := 5, 6, 8*time.Second
-	if testing.Short() {
-		runs, swipes, span = 1, 3, 4*time.Second
+	dir := os.Getenv("DEVICE_SLOT_EVIDENCE_DIR")
+	runs, swipes, span := 1, 3, 4*time.Second
+	if dir != "" {
+		runs, swipes, span = 5, 6, 8*time.Second
 	}
 	const turnRTT = 100 * time.Millisecond
 	t.Run("all", func(t *testing.T) {
@@ -339,7 +341,20 @@ func TestRelayPicture(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("%s", b)
-	if dir := os.Getenv("DEVICE_SLOT_EVIDENCE_DIR"); dir != "" && !raceDetector {
+	if m.Relay.Median < 30 || m.TURN.Median < 30 {
+		timed(t, "a drag shows %.1f pictures a second over the relay and %.1f over TURN, want 30", m.Relay.Median, m.TURN.Median)
+	}
+	// What a slow link carried before the ceilings went up.
+	if m.Slow.Median < 19 || m.Slower.Median < 19 {
+		timed(t, "a slow relay shows %.1f and %.1f pictures a second, want 20", m.Slow.Median, m.Slower.Median)
+	}
+	if m.Slow.Restarts > 1 || m.Slower.Restarts > 1 {
+		t.Errorf("the encoder restarted %d and %d times on a slow relay, want once at most", m.Slow.Restarts, m.Slower.Restarts)
+	}
+	if m.Messages.Median > 200 {
+		timed(t, "%.1f messages a second, want 200 at most", m.Messages.Median)
+	}
+	if dir != "" && !raceDetector {
 		if err := os.WriteFile(filepath.Join(dir, "relay-picture.json"), append(b, '\n'), 0o644); err != nil {
 			t.Fatal(err)
 		}
