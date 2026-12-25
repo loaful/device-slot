@@ -1,1619 +1,1638 @@
 {
-  "line_probe": {
-    "route": "tun",
-    "requests_to_broker": 190,
-    "same_cloudflare_site_on_both_ways": false,
-    "via_proxy": {
-      "small": {
-        "runs": 24,
-        "failed": 0,
-        "first_byte_ms_median": 179.7,
-        "p95": 1559.0,
-        "max": 1727.4,
-        "stalled": 2,
-        "retransmitted_runs": 0,
-        "retransmitted_bytes_max": 0,
-        "segment_bytes": [
-          8948
-        ],
-        "tls_ms_median": 411.8,
-        "connect_ms_median": 0.6
-      },
-      "large": {
-        "runs": 24,
-        "failed": 0,
-        "first_byte_ms_median": 1599.2,
-        "p95": 1856.8,
-        "max": 1859.5,
-        "stalled": 15,
-        "retransmitted_runs": 0,
-        "retransmitted_bytes_max": 0,
-        "segment_bytes": [
-          8948
-        ],
-        "tls_ms_median": 412.8,
-        "connect_ms_median": 0.5
-      },
-      "shipped_hello": {
-        "runs": 24,
-        "failed": 0,
-        "first_byte_ms_median": 1577.8,
-        "p95": 1860.2,
-        "max": 1981.3,
-        "stalled": 15,
-        "retransmitted_runs": 1,
-        "retransmitted_bytes_max": 4118,
-        "segment_bytes": [
-          8948
-        ],
-        "tls_ms_median": 417.1,
-        "connect_ms_median": 0.5,
-        "tls_stalled": 1
-      },
-      "upstream": {
-        "stalled": {
-          "runs": 22,
-          "retransmitted_bytes_median": 7827.0,
-          "retransmitted_bytes_min": 0,
-          "retransmitted_bytes_max": 8408,
-          "unattributed": 10
-        },
-        "not_stalled": {
-          "runs": 30,
-          "retransmitted_bytes_median": 1208.0,
-          "retransmitted_bytes_min": 0,
-          "retransmitted_bytes_max": 2560,
-          "unattributed": 10
-        }
-      },
-      "by_size": [
-        {
-          "request_bytes": 1200,
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 171.7,
-          "p95": 178.3,
-          "max": 178.3,
-          "stalled": 0,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            8948
-          ],
-          "tls_ms_median": 405.4,
-          "connect_ms_median": 0.5
-        },
-        {
-          "request_bytes": 1300,
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 179.0,
-          "p95": 1773.3,
-          "max": 1773.3,
-          "stalled": 1,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            8948
-          ],
-          "tls_ms_median": 411.9,
-          "connect_ms_median": 0.5
-        },
-        {
-          "request_bytes": 1400,
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 1584.2,
-          "p95": 1683.0,
-          "max": 1683.0,
-          "stalled": 9,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            8948
-          ],
-          "tls_ms_median": 410.9,
-          "connect_ms_median": 0.5
-        },
-        {
-          "request_bytes": 1500,
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 1558.3,
-          "p95": 1616.4,
-          "max": 1616.4,
-          "stalled": 7,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            8948
-          ],
-          "tls_ms_median": 413.3,
-          "connect_ms_median": 0.4
-        },
-        {
-          "request_bytes": 2000,
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 1646.3,
-          "p95": 1795.4,
-          "max": 1795.4,
-          "stalled": 8,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            8948
-          ],
-          "tls_ms_median": 410.6,
-          "connect_ms_median": 0.5
-        }
-      ],
-      "padded_then_large": {
-        "padding": {
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 1587.0,
-          "p95": 1675.1,
-          "max": 1675.1,
-          "stalled": 10,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            8948
-          ],
-          "tls_ms_median": 404.8,
-          "connect_ms_median": 0.4
-        },
-        "then": {
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 429.6,
-          "p95": 444.5,
-          "max": 444.5,
-          "stalled": 0,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            8948
-          ],
-          "tls_ms_median": 404.8,
-          "connect_ms_median": 0.4
-        }
-      }
+ "line_probe": {
+  "route": "tun",
+  "requests_to_broker": 190,
+  "same_cloudflare_site_on_both_ways": false,
+  "via_proxy": {
+   "small": {
+    "runs": 24,
+    "failed": 0,
+    "first_byte_ms_median": 179.7,
+    "p95": 1559.0,
+    "max": 1727.4,
+    "stalled": 2,
+    "retransmitted_runs": 0,
+    "retransmitted_bytes_max": 0,
+    "segment_bytes": [
+     8948
+    ],
+    "tls_ms_median": 411.8,
+    "connect_ms_median": 0.6
+   },
+   "large": {
+    "runs": 24,
+    "failed": 0,
+    "first_byte_ms_median": 1599.2,
+    "p95": 1856.8,
+    "max": 1859.5,
+    "stalled": 15,
+    "retransmitted_runs": 0,
+    "retransmitted_bytes_max": 0,
+    "segment_bytes": [
+     8948
+    ],
+    "tls_ms_median": 412.8,
+    "connect_ms_median": 0.5
+   },
+   "shipped_hello": {
+    "runs": 24,
+    "failed": 0,
+    "first_byte_ms_median": 1577.8,
+    "p95": 1860.2,
+    "max": 1981.3,
+    "stalled": 15,
+    "retransmitted_runs": 1,
+    "retransmitted_bytes_max": 4118,
+    "segment_bytes": [
+     8948
+    ],
+    "tls_ms_median": 417.1,
+    "connect_ms_median": 0.5,
+    "tls_stalled": 1
+   },
+   "upstream": {
+    "stalled": {
+     "runs": 22,
+     "retransmitted_bytes_median": 7827.0,
+     "retransmitted_bytes_min": 0,
+     "retransmitted_bytes_max": 8408,
+     "unattributed": 10
     },
-    "direct_no_proxy": {
-      "small": {
-        "runs": 24,
-        "failed": 0,
-        "first_byte_ms_median": 398.6,
-        "p95": 1032.1,
-        "max": 1112.8,
-        "stalled": 0,
-        "retransmitted_runs": 0,
-        "retransmitted_bytes_max": 0,
-        "segment_bytes": [
-          1388
-        ],
-        "tls_ms_median": 236.3,
-        "connect_ms_median": 222.7
-      },
-      "large": {
-        "runs": 24,
-        "failed": 0,
-        "first_byte_ms_median": 395.2,
-        "p95": 1140.2,
-        "max": 1636.1,
-        "stalled": 1,
-        "retransmitted_runs": 0,
-        "retransmitted_bytes_max": 0,
-        "segment_bytes": [
-          1388
-        ],
-        "tls_ms_median": 229.2,
-        "connect_ms_median": 223.1
-      }
+    "not_stalled": {
+     "runs": 30,
+     "retransmitted_bytes_median": 1208.0,
+     "retransmitted_bytes_min": 0,
+     "retransmitted_bytes_max": 2560,
+     "unattributed": 10
+    }
+   },
+   "by_size": [
+    {
+     "request_bytes": 1200,
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 171.7,
+     "p95": 178.3,
+     "max": 178.3,
+     "stalled": 0,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 405.4,
+     "connect_ms_median": 0.5
     },
-    "recorded_at": {
-      "broker": "2026-12-25T06:05:52Z",
-      "controls": "2026-12-25T06:07:32Z"
+    {
+     "request_bytes": 1300,
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 179.0,
+     "p95": 1773.3,
+     "max": 1773.3,
+     "stalled": 1,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 411.9,
+     "connect_ms_median": 0.5
     },
-    "controls": {
-      "proxied_not_cloudflare": {
-        "small": {
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 134.8,
-          "p95": 137.9,
-          "max": 137.9,
-          "stalled": 0,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            8948
-          ],
-          "tls_ms_median": 411.8,
-          "connect_ms_median": 0.3,
-          "segment_shrunk_runs": 0
-        },
-        "large_in_small_writes": {
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 958.4,
-          "p95": 1693.3,
-          "max": 1693.3,
-          "stalled": 5,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            8948
-          ],
-          "tls_ms_median": 408.2,
-          "connect_ms_median": 0.4,
-          "segment_shrunk_runs": 0
-        },
-        "large": {
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 1559.3,
-          "p95": 1677.0,
-          "max": 1677.0,
-          "stalled": 8,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            8948
-          ],
-          "tls_ms_median": 411.6,
-          "connect_ms_median": 0.3,
-          "segment_shrunk_runs": 0
-        }
-      },
-      "direct_not_cloudflare": {
-        "small": {
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 79.5,
-          "p95": 152.8,
-          "max": 152.8,
-          "stalled": 0,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            1424
-          ],
-          "tls_ms_median": 74.3,
-          "connect_ms_median": 73.6,
-          "segment_shrunk_runs": 0
-        },
-        "large_in_small_writes": {
-          "runs": 10,
-          "failed": 0,
-          "first_byte_ms_median": 117.5,
-          "p95": 190.3,
-          "max": 190.3,
-          "stalled": 0,
-          "retransmitted_runs": 0,
-          "retransmitted_bytes_max": 0,
-          "segment_bytes": [
-            1424
-          ],
-          "tls_ms_median": 115.2,
-          "connect_ms_median": 75.8,
-          "segment_shrunk_runs": 0
-        },
-        "large": {
-          "runs": 10,
-          "failed": 1,
-          "first_byte_ms_median": 1091.3,
-          "p95": "failed",
-          "max": 1111.7,
-          "stalled": 5,
-          "retransmitted_runs": 8,
-          "retransmitted_bytes_max": 7836,
-          "segment_bytes": [
-            1424
-          ],
-          "tls_ms_median": 126.1,
-          "connect_ms_median": 69.8,
-          "errors": {
-            "EOFError": 1
-          },
-          "segment_shrunk_runs": 8
-        }
-      }
+    {
+     "request_bytes": 1400,
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 1584.2,
+     "p95": 1683.0,
+     "max": 1683.0,
+     "stalled": 9,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 410.9,
+     "connect_ms_median": 0.5
     },
-    "gateway": {
-      "packet_bytes": 1500,
-      "sent": 10,
-      "answered": 10
+    {
+     "request_bytes": 1500,
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 1558.3,
+     "p95": 1616.4,
+     "max": 1616.4,
+     "stalled": 7,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 413.3,
+     "connect_ms_median": 0.4
     },
-    "recorder": "python3 -I scripts/record-line-probe.py record broker controls --proxy-process <name> --proxied-site <host/path> --direct-site <host/path>",
-    "definitions": "Every run is a connection of its own to the deployed broker, which it asks for /healthz with a padding header, so that the whole request is one write of the size that is asked for. small is 1000 bytes and large 4096. tls_ms is the TLS handshake and first_byte_ms runs from the write to the first byte of the answer. A run is stalled when first_byte_ms is 1000 ms or more above the median of the small ones on the same way. p95 is the time that 95 of 100 runs stay within, a failed one being over every time. Without any answer on the direct way there is only its error, and no verdict. The ClientHello has 0.3 KB, so that the request is the first large write; only shipped_hello has one that is as large as that of the shipped binary (about 1.6 KB), before a large request. via_proxy goes where the shipped binary goes: through the proxy of the environment if there is one, or else to the address that the system resolves, which is one of the local proxy's own when it runs as a network device (route: tun, the address is reached through one). direct_no_proxy bypasses it within this process: the socket is bound to the physical interface, and so is the DNS query to the resolver of that interface. by_size are requests of other sizes, and padded_then_large sends 1500 bytes (relayproto.LargePacket) and, after the answer, 8000 on the same connection. retransmitted_bytes are of the probe's own socket, from the write to the first byte. On the way through the proxy that socket ends in the proxy on this machine, so it says nothing about the line. upstream is about the sockets that the proxy itself has on the physical interface, as nettop shows them: it is the one that was new after a run, had sent as much as the run, and was gone once the probe had closed its own. Runs with none or several of those are unattributed. controls ask two well-known sites that are not at Cloudflare, which whoever runs this names: one through the proxy, and one directly, which takes larger segments than the broker does. large_in_small_writes is the large request in writes of 1024 bytes, 3 ms apart: directly no packet of it is full, but the proxy may join them again. segment_shrunk_runs counts those in which the kernel made the segments of the connection smaller before the first byte came. gateway sends full packets to the router of this network. verdict names the ways to the broker that stall, not who is to blame for it: proxy_stall is only the way through the proxy, path_or_cf_stall only the direct one, both_stall both, calm_not_reproduced none. A way stalls when at least one in four large runs does and three times as many as small ones. cause is size_sensitive_loss when the large writes to the broker stall, the proxy's sockets send more again in those runs, and the direct control stalls with full packets and not with small ones. Where on the way the packets get lost, this does not show.",
-    "verdict": "proxy_stall",
-    "cause": "size_sensitive_loss",
-    "reasoning": "Through the proxy 15 of 24 large first writes to the broker stalled and 2 of 24 small ones; directly 1 of 24 and 0 of 24. Through the same proxy 8 of 10 large ones stalled to a site that is not at Cloudflare, and 5 of 10 in small writes. The proxy's own sockets on the physical interface had sent 7827.0 bytes again (median) in the stalled runs and 1208.0 in the others. Without any proxy 5 of 10 large writes stalled to a site that is not at Cloudflare and takes segments of 1424 bytes, and 0 of 10 in small writes; the kernel made the segments smaller in 8 runs of the large ones. Directly the broker takes segments of 1388 bytes at most. The router of this network answered 10 of 10 packets of 1500 bytes. Where the packets are lost is not shown."
+    {
+     "request_bytes": 2000,
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 1646.3,
+     "p95": 1795.4,
+     "max": 1795.4,
+     "stalled": 8,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 410.6,
+     "connect_ms_median": 0.5
+    }
+   ],
+   "padded_then_large": {
+    "padding": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 1587.0,
+     "p95": 1675.1,
+     "max": 1675.1,
+     "stalled": 10,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 404.8,
+     "connect_ms_median": 0.4
+    },
+    "then": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 429.6,
+     "p95": 444.5,
+     "max": 444.5,
+     "stalled": 0,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 404.8,
+     "connect_ms_median": 0.4
+    }
+   }
   },
-  "legacy_cleanup": {
-    "summary": "One claim protocol, one lease protocol and one control socket layout are left. A peer of another version is refused in the TLS handshake, before a ticket exists. The connections that a lease makes later have no form for an older peer either.",
-    "mixed_version_compat_removed": true,
-    "base": "4b666399c9db3d6a60510664013140e80c94aea7",
-    "removed": [
-      {
-        "what": "the second claim ALPN for the early relay start, and the claim without it",
-        "now": "device-slot-claim/3 alone",
-        "commit": "b63afb5"
-      },
-      {
-        "what": "the lease secret mixed from the offer key for one claim form and from the session for the other",
-        "now": "an export of the claim's TLS session alone (device-slot-lend/9)",
-        "commit": "b63afb5"
-      },
-      {
-        "what": "the Grant's host key checked in one claim form only",
-        "now": "it has to be the offer key in every claim",
-        "commit": "b63afb5"
-      },
-      {
-        "what": "the Host's answer with the relay ceilings that it knows, by which a Caller told an older Host",
-        "now": "the Host answers with none, and the Caller goes by its own request",
-        "commit": "b63afb5"
-      },
-      {
-        "what": "control sockets of releases before v0.7.1 inside the state directory: the direct path, its fallback, its reopen name and their sweeping",
-        "now": "the private directory with its pointer file",
-        "commit": "b63afb5"
-      },
-      {
-        "what": "rows and flags of the recorders that ran a lease between two versions",
-        "now": "both sides of a lease are of one build",
-        "commit": "b63afb5"
-      },
-      {
-        "what": "three connections made and bound by the Hello before a lease (device-slot-lease/1)",
-        "now": "device-slot-lease/2: the interactive one, and the others when they are needed",
-        "commit": "261c798"
-      },
-      {
-        "what": "WebDriverAgent builds of releases that had no build generation, and the newest one taken when none was named",
-        "now": "the build that the configuration names, or none",
-        "commit": "b055a09"
-      }
+  "direct_no_proxy": {
+   "small": {
+    "runs": 24,
+    "failed": 0,
+    "first_byte_ms_median": 398.6,
+    "p95": 1032.1,
+    "max": 1112.8,
+    "stalled": 0,
+    "retransmitted_runs": 0,
+    "retransmitted_bytes_max": 0,
+    "segment_bytes": [
+     1388
     ],
-    "kept": [
-      {
-        "what": "config keys of withdrawn features",
-        "why": "they are refused with their name, which is no compatibility"
-      },
-      {
-        "what": "the shell fallback for DevTools discovery",
-        "why": "it is for the adbd of older phones, not for an older device-slot"
-      }
+    "tls_ms_median": 236.3,
+    "connect_ms_median": 222.7
+   },
+   "large": {
+    "runs": 24,
+    "failed": 0,
+    "first_byte_ms_median": 395.2,
+    "p95": 1140.2,
+    "max": 1636.1,
+    "stalled": 1,
+    "retransmitted_runs": 0,
+    "retransmitted_bytes_max": 0,
+    "segment_bytes": [
+     1388
     ],
-    "checked_by": [
-      "internal/lend TestAClaimRefusesAnotherHostKey",
-      "internal/lend claim and lend ALPN rows of attribution_budgets_test.go",
-      "internal/leaseconn TestALaterConnectionBelongsToItsLease"
+    "tls_ms_median": 229.2,
+    "connect_ms_median": 223.1
+   }
+  },
+  "recorded_at": {
+   "broker": "2026-12-25T06:05:52Z",
+   "controls": "2026-12-25T06:07:32Z"
+  },
+  "controls": {
+   "proxied_not_cloudflare": {
+    "small": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 134.8,
+     "p95": 137.9,
+     "max": 137.9,
+     "stalled": 0,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 411.8,
+     "connect_ms_median": 0.3,
+     "segment_shrunk_runs": 0
+    },
+    "large_in_small_writes": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 958.4,
+     "p95": 1693.3,
+     "max": 1693.3,
+     "stalled": 5,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 408.2,
+     "connect_ms_median": 0.4,
+     "segment_shrunk_runs": 0
+    },
+    "large": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 1559.3,
+     "p95": 1677.0,
+     "max": 1677.0,
+     "stalled": 8,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 411.6,
+     "connect_ms_median": 0.3,
+     "segment_shrunk_runs": 0
+    }
+   },
+   "direct_not_cloudflare": {
+    "small": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 79.5,
+     "p95": 152.8,
+     "max": 152.8,
+     "stalled": 0,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      1424
+     ],
+     "tls_ms_median": 74.3,
+     "connect_ms_median": 73.6,
+     "segment_shrunk_runs": 0
+    },
+    "large_in_small_writes": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 117.5,
+     "p95": 190.3,
+     "max": 190.3,
+     "stalled": 0,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      1424
+     ],
+     "tls_ms_median": 115.2,
+     "connect_ms_median": 75.8,
+     "segment_shrunk_runs": 0
+    },
+    "large": {
+     "runs": 10,
+     "failed": 1,
+     "first_byte_ms_median": 1091.3,
+     "p95": "failed",
+     "max": 1111.7,
+     "stalled": 5,
+     "retransmitted_runs": 8,
+     "retransmitted_bytes_max": 7836,
+     "segment_bytes": [
+      1424
+     ],
+     "tls_ms_median": 126.1,
+     "connect_ms_median": 69.8,
+     "errors": {
+      "EOFError": 1
+     },
+     "segment_shrunk_runs": 8
+    }
+   }
+  },
+  "gateway": {
+   "packet_bytes": 1500,
+   "sent": 10,
+   "answered": 10
+  },
+  "recorder": "python3 -I scripts/record-line-probe.py record broker controls --proxy-process <name> --proxied-site <host/path> --direct-site <host/path>",
+  "definitions": "Every run is a connection of its own to the deployed broker, which it asks for /healthz with a padding header, so that the whole request is one write of the size that is asked for. small is 1000 bytes and large 4096. tls_ms is the TLS handshake and first_byte_ms runs from the write to the first byte of the answer. A run is stalled when first_byte_ms is 1000 ms or more above the median of the small ones on the same way. p95 is the time that 95 of 100 runs stay within, a failed one being over every time. Without any answer on the direct way there is only its error, and no verdict. The ClientHello has 0.3 KB, so that the request is the first large write; only shipped_hello has one that is as large as that of the shipped binary (about 1.6 KB), before a large request. via_proxy goes where the shipped binary goes: through the proxy of the environment if there is one, or else to the address that the system resolves, which is one of the local proxy's own when it runs as a network device (route: tun, the address is reached through one). direct_no_proxy bypasses it within this process: the socket is bound to the physical interface, and so is the DNS query to the resolver of that interface. by_size are requests of other sizes, and padded_then_large sends 1500 bytes (relayproto.LargePacket) and, after the answer, 8000 on the same connection. retransmitted_bytes are of the probe's own socket, from the write to the first byte. On the way through the proxy that socket ends in the proxy on this machine, so it says nothing about the line. upstream is about the sockets that the proxy itself has on the physical interface, as nettop shows them: it is the one that was new after a run, had sent as much as the run, and was gone once the probe had closed its own. Runs with none or several of those are unattributed. controls ask two well-known sites that are not at Cloudflare, which whoever runs this names: one through the proxy, and one directly, which takes larger segments than the broker does. large_in_small_writes is the large request in writes of 1024 bytes, 3 ms apart: directly no packet of it is full, but the proxy may join them again. segment_shrunk_runs counts those in which the kernel made the segments of the connection smaller before the first byte came. gateway sends full packets to the router of this network. verdict names the ways to the broker that stall, not who is to blame for it: proxy_stall is only the way through the proxy, path_or_cf_stall only the direct one, both_stall both, calm_not_reproduced none. A way stalls when at least one in four large runs does and three times as many as small ones. cause is size_sensitive_loss when the large writes to the broker stall, the proxy's sockets send more again in those runs, and the direct control stalls with full packets and not with small ones. Where on the way the packets get lost, this does not show.",
+  "verdict": "proxy_stall",
+  "cause": "size_sensitive_loss",
+  "reasoning": "Through the proxy 15 of 24 large first writes to the broker stalled and 2 of 24 small ones; directly 1 of 24 and 0 of 24. Through the same proxy 8 of 10 large ones stalled to a site that is not at Cloudflare, and 5 of 10 in small writes. The proxy's own sockets on the physical interface had sent 7827.0 bytes again (median) in the stalled runs and 1208.0 in the others. Without any proxy 5 of 10 large writes stalled to a site that is not at Cloudflare and takes segments of 1424 bytes, and 0 of 10 in small writes; the kernel made the segments smaller in 8 runs of the large ones. Directly the broker takes segments of 1388 bytes at most. The router of this network answered 10 of 10 packets of 1500 bytes. Where the packets are lost is not shown."
+ },
+ "legacy_cleanup": {
+  "summary": "One claim protocol, one lease protocol and one control socket layout are left. A peer of another version is refused in the TLS handshake, before a ticket exists. The connections that a lease makes later have no form for an older peer either.",
+  "mixed_version_compat_removed": true,
+  "base": "4b666399c9db3d6a60510664013140e80c94aea7",
+  "removed": [
+   {
+    "what": "the second claim ALPN for the early relay start, and the claim without it",
+    "now": "device-slot-claim/3 alone",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "the lease secret mixed from the offer key for one claim form and from the session for the other",
+    "now": "an export of the claim's TLS session alone (device-slot-lend/9)",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "the Grant's host key checked in one claim form only",
+    "now": "it has to be the offer key in every claim",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "the Host's answer with the relay ceilings that it knows, by which a Caller told an older Host",
+    "now": "the Host answers with none, and the Caller goes by its own request",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "control sockets of releases before v0.7.1 inside the state directory: the direct path, its fallback, its reopen name and their sweeping",
+    "now": "the private directory with its pointer file",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "rows and flags of the recorders that ran a lease between two versions",
+    "now": "both sides of a lease are of one build",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "three connections made and bound by the Hello before a lease (device-slot-lease/1)",
+    "now": "device-slot-lease/2: the interactive one, and the others when they are needed",
+    "commit": "261c798"
+   },
+   {
+    "what": "WebDriverAgent builds of releases that had no build generation, and the newest one taken when none was named",
+    "now": "the build that the configuration names, or none",
+    "commit": "b055a09"
+   }
+  ],
+  "kept": [
+   {
+    "what": "config keys of withdrawn features",
+    "why": "they are refused with their name, which is no compatibility"
+   },
+   {
+    "what": "the shell fallback for DevTools discovery",
+    "why": "it is for the adbd of older phones, not for an older device-slot"
+   }
+  ],
+  "checked_by": [
+   "internal/lend TestAClaimRefusesAnotherHostKey",
+   "internal/lend claim and lend ALPN rows of attribution_budgets_test.go",
+   "internal/leaseconn TestALaterConnectionBelongsToItsLease"
+  ]
+ },
+ "ios_h264": {
+  "license_analysis": "devicekit-ios 0.0.10 to 0.0.18 are Apache-2.0 and are the only releases with GET /h264. Commit 5f17f66 (2026-05-24) changes the licence to FSL-1.1 with Apache-2.0 as the future licence (SPDX FSL-1.1-ALv2) and nothing else; the next commit deletes /h264. devicekit-ios since 0.0.19 and all of devicekit-ios-h264 are FSL-1.1; the file leaves out the paragraph that limits liability and words the future grant differently from the published text. Each version becomes Apache-2.0 two years after it became available: 2028-11-13 for devicekit-ios 0.0.38, 2028-09-19 for devicekit-ios-h264 1.0.3. FSL forbids offering the software to others in a commercial product or service that replaces it or does substantially the same, which is what device-slot does, so only 'commercial' keeps device-slot out of that. Calling a copy the user installed: allowed for their internal use. Downloading it for the user: defensible while device-slot is not commercial; anyone who builds a product on device-slot inherits the question. Bundling: a redistribution under FSL terms, and the package is no longer all open source. An engineer's reading, not legal advice.",
+  "recommendation": "Do not adopt DeviceKit. Its /h264 is gone, its last version is slower than WebDriverAgent here, its successor needs a ReplayKit consent for each broadcast and does not run on a simulator, and it is FSL-1.1. H.264 itself is worth it: try idb's sim-video (MIT) for simulators first, and for phones encode WebDriverAgent's pictures on the Host. Adopting any dependency is est9's decision.",
+  "devicekit_sim": {
+   "runs": 5,
+   "fps_median": 33.4,
+   "first_frame_ms_median": 61,
+   "half": {
+    "runs": 5,
+    "size": "602x1310",
+    "profile": "Constrained Baseline",
+    "fps_median": 33.4,
+    "fps_each": [
+     33.2,
+     36.6,
+     35.1,
+     33.4,
+     31.9
+    ],
+    "first_frame_ms_median": 61,
+    "first_frame_ms_each": [
+     56,
+     61,
+     69,
+     68,
+     53
+    ],
+    "mbit_per_s_median": 2.22,
+    "kib_per_picture_median": 8.0,
+    "screen_to_host_ms_median": 48,
+    "screen_to_host_ms_each": [
+     54,
+     49,
+     48,
+     46,
+     39
+    ],
+    "gap_p95_ms_median": 32,
+    "load_each": [
+     25.1,
+     10.3,
+     10.0,
+     7.3,
+     8.5
+    ],
+    "sps_pps_with_every_keyframe": true,
+    "keyframe_every_pictures": 60,
+    "keyframe_every_ms": 1764,
+    "keyframe_kib": 38.7,
+    "b_frames": 0,
+    "decode_errors": 0
+   },
+   "third": {
+    "runs": 5,
+    "size": "396x864",
+    "profile": "Constrained Baseline",
+    "fps_median": 35.1,
+    "fps_each": [
+     35.1,
+     36.5,
+     35.3,
+     33.8,
+     32.2
+    ],
+    "first_frame_ms_median": 51,
+    "first_frame_ms_each": [
+     48,
+     48,
+     51,
+     56,
+     59
+    ],
+    "mbit_per_s_median": 0.57,
+    "kib_per_picture_median": 2.0,
+    "screen_to_host_ms_median": 43,
+    "screen_to_host_ms_each": [
+     52,
+     49,
+     43,
+     42,
+     41
+    ],
+    "gap_p95_ms_median": 31,
+    "load_each": [
+     23.9,
+     9.7,
+     9.6,
+     7.6,
+     10.1
+    ],
+    "sps_pps_with_every_keyframe": true,
+    "keyframe_every_pictures": 60,
+    "keyframe_every_ms": 1715,
+    "keyframe_kib": 12.4,
+    "b_frames": 0,
+    "decode_errors": 0
+   },
+   "note": "devicekit-ios 0.0.18, the last release with GET /h264; the figures at the top are of the half size, fps=60, bitrate=4000000, quality=60",
+   "defaults": {
+    "runs": 5,
+    "size": "602x1310",
+    "profile": "Constrained Baseline",
+    "fps_median": 28.4,
+    "fps_each": [
+     28.1,
+     28.3,
+     28.7,
+     28.4,
+     28.9
+    ],
+    "first_frame_ms_median": 54,
+    "first_frame_ms_each": [
+     49,
+     65,
+     54,
+     49,
+     62
+    ],
+    "mbit_per_s_median": 3.78,
+    "kib_per_picture_median": 16.6,
+    "screen_to_host_ms_median": 52,
+    "screen_to_host_ms_each": [
+     52,
+     44,
+     44,
+     57,
+     57
+    ],
+    "gap_p95_ms_median": 38,
+    "load_each": [
+     22.7,
+     9.5,
+     9.6,
+     8.5,
+     10.7
+    ],
+    "sps_pps_with_every_keyframe": true,
+    "keyframe_every_pictures": 30,
+    "keyframe_every_ms": 1052,
+    "keyframe_kib": 58.9,
+    "b_frames": 0,
+    "decode_errors": 0
+   },
+   "first_frame_ms_after_runner_start": [
+    450,
+    321,
+    282,
+    236,
+    433
+   ],
+   "own_mjpeg_fps_median": {
+    "full size, quality 90": 53.3,
+    "half, quality 60": 36.8
+   },
+   "listens_on": "loopback only",
+   "frames": "XCTest JPEG screenshots into VideoToolbox, one after the other",
+   "runner_log": "CVPixelBufferCreate returned err -6680 while /h264 ran; cost not determined"
+  },
+  "devicekit_replaykit_sim": {
+   "blocked_because": "devicekit-ios-h264 builds, installs and launches, but the simulator shows no broadcast picker: ReplayKit logs 'RPSystemBroadcastPickerView buttonPressed:' and nothing after it, no replayd is among the services, and nothing listens on port 12005"
+  },
+  "idb_sim": {
+   "runs": 5,
+   "fps_median": 60.0,
+   "first_frame_ms_median": 695,
+   "half": {
+    "runs": 5,
+    "size": "604x1312",
+    "profile": "High",
+    "fps_median": 60.0,
+    "fps_each": [
+     60.0,
+     60.0,
+     60.0,
+     60.0,
+     60.0
+    ],
+    "first_frame_ms_median": 695,
+    "first_frame_ms_each": [
+     777,
+     695,
+     482,
+     500,
+     1046
+    ],
+    "mbit_per_s_median": 2.51,
+    "kib_per_picture_median": 5.1,
+    "screen_to_host_ms_median": 17,
+    "screen_to_host_ms_each": [
+     22,
+     21,
+     13,
+     13,
+     17
+    ],
+    "gap_p95_ms_median": 17,
+    "load_each": [
+     20.0,
+     8.2,
+     8.5,
+     8.5,
+     11.0
+    ],
+    "sps_pps_with_every_keyframe": true,
+    "keyframe_every_pictures": 242,
+    "keyframe_every_ms": 3976,
+    "keyframe_kib": 21.1,
+    "b_frames": 0,
+    "decode_errors": 0
+   },
+   "third": {
+    "runs": 5,
+    "size": "398x866",
+    "profile": "High",
+    "fps_median": 60.0,
+    "fps_each": [
+     60.0,
+     60.0,
+     60.0,
+     60.0,
+     60.0
+    ],
+    "first_frame_ms_median": 141,
+    "first_frame_ms_each": [
+     114,
+     141,
+     134,
+     183,
+     164
+    ],
+    "mbit_per_s_median": 0.54,
+    "kib_per_picture_median": 1.1,
+    "screen_to_host_ms_median": 17,
+    "screen_to_host_ms_each": [
+     12,
+     22,
+     14,
+     17,
+     21
+    ],
+    "gap_p95_ms_median": 17,
+    "load_each": [
+     18.7,
+     7.6,
+     8.4,
+     8.2,
+     10.4
+    ],
+    "sps_pps_with_every_keyframe": true,
+    "keyframe_every_pictures": 238,
+    "keyframe_every_ms": 4007,
+    "keyframe_kib": 6.2,
+    "b_frames": 0,
+    "decode_errors": 0
+   },
+   "note": "idb 1.8.0, the video_stream request of idb video-stream --format h264, over a Unix socket"
+  },
+  "sim_video_sim": {
+   "runs": 5,
+   "fps_median": 60.0,
+   "first_frame_ms_median": 509,
+   "half": {
+    "runs": 5,
+    "size": "604x1312",
+    "profile": "High",
+    "fps_median": 60.0,
+    "fps_each": [
+     60.0,
+     60.0,
+     60.0,
+     60.0,
+     60.0
+    ],
+    "first_frame_ms_median": 509,
+    "first_frame_ms_each": [
+     454,
+     405,
+     509,
+     607,
+     564
+    ],
+    "mbit_per_s_median": 3.94,
+    "kib_per_picture_median": 8.0,
+    "screen_to_host_ms_median": 11,
+    "screen_to_host_ms_each": [
+     21,
+     9,
+     9,
+     11,
+     13
+    ],
+    "gap_p95_ms_median": 17,
+    "load_each": [
+     16.4,
+     7.7,
+     8.5,
+     8.3,
+     9.3
+    ],
+    "sps_pps_with_every_keyframe": true,
+    "keyframe_kib": 32.4,
+    "b_frames": 0,
+    "decode_errors": 0
+   },
+   "third": {
+    "runs": 5,
+    "size": "398x866",
+    "profile": "High",
+    "fps_median": 60.0,
+    "fps_each": [
+     60.0,
+     60.0,
+     60.0,
+     60.0,
+     60.0
+    ],
+    "first_frame_ms_median": 384,
+    "first_frame_ms_each": [
+     384,
+     322,
+     331,
+     602,
+     508
+    ],
+    "mbit_per_s_median": 0.99,
+    "kib_per_picture_median": 2.0,
+    "screen_to_host_ms_median": 12,
+    "screen_to_host_ms_each": [
+     16,
+     8,
+     9,
+     12,
+     21
+    ],
+    "gap_p95_ms_median": 17,
+    "load_each": [
+     15.5,
+     8.0,
+     8.6,
+     9.4,
+     9.8
+    ],
+    "sps_pps_with_every_keyframe": true,
+    "keyframe_kib": 11.8,
+    "b_frames": 0,
+    "decode_errors": 0
+   },
+   "note": "sim-video of the idb 1.8.0 release, asked for 4 and 1 Mbit/s and a keyframe every 10 s; the first picture includes the start of the tool"
+  },
+  "wda_sim": {
+   "runs": 4,
+   "fps_median": 55.9,
+   "first_frame_ms_median": 274.0,
+   "half": {
+    "runs": 4,
+    "fps_median": 55.9,
+    "fps_each": [
+     53.7,
+     57.1,
+     56.3,
+     55.5
+    ],
+    "first_frame_ms_median": 274.0,
+    "first_frame_ms_each": [
+     616,
+     176,
+     245,
+     304
+    ],
+    "mbit_per_s_median": 56.43,
+    "kib_per_picture_median": 123.2,
+    "screen_to_host_ms_median": 34.0,
+    "screen_to_host_ms_each": [
+     44,
+     34,
+     35,
+     28
+    ],
+    "gap_p95_ms_median": 22.0,
+    "load_each": [
+     12.9,
+     11.8,
+     7.9,
+     9.7
     ]
-  },
-  "ios_h264": {
-    "license_analysis": "devicekit-ios 0.0.10 to 0.0.18 are Apache-2.0 and are the only releases with GET /h264. Commit 5f17f66 (2026-05-24) changes the licence to FSL-1.1 with Apache-2.0 as the future licence (SPDX FSL-1.1-ALv2) and nothing else; the next commit deletes /h264. devicekit-ios since 0.0.19 and all of devicekit-ios-h264 are FSL-1.1; the file leaves out the paragraph that limits liability and words the future grant differently from the published text. Each version becomes Apache-2.0 two years after it became available: 2028-11-13 for devicekit-ios 0.0.38, 2028-09-19 for devicekit-ios-h264 1.0.3. FSL forbids offering the software to others in a commercial product or service that replaces it or does substantially the same, which is what device-slot does, so only 'commercial' keeps device-slot out of that. Calling a copy the user installed: allowed for their internal use. Downloading it for the user: defensible while device-slot is not commercial; anyone who builds a product on device-slot inherits the question. Bundling: a redistribution under FSL terms, and the package is no longer all open source. An engineer's reading, not legal advice.",
-    "recommendation": "Do not adopt DeviceKit. Its /h264 is gone, its last version is slower than WebDriverAgent here, its successor needs a ReplayKit consent for each broadcast and does not run on a simulator, and it is FSL-1.1. H.264 itself is worth it: try idb's sim-video (MIT) for simulators first, and for phones encode WebDriverAgent's pictures on the Host. Adopting any dependency is est9's decision.",
-    "devicekit_sim": {
-      "runs": 5,
-      "fps_median": 33.4,
-      "first_frame_ms_median": 61,
-      "half": {
-        "runs": 5,
-        "size": "602x1310",
-        "profile": "Constrained Baseline",
-        "fps_median": 33.4,
-        "fps_each": [
-          33.2,
-          36.6,
-          35.1,
-          33.4,
-          31.9
-        ],
-        "first_frame_ms_median": 61,
-        "first_frame_ms_each": [
-          56,
-          61,
-          69,
-          68,
-          53
-        ],
-        "mbit_per_s_median": 2.22,
-        "kib_per_picture_median": 8.0,
-        "screen_to_host_ms_median": 48,
-        "screen_to_host_ms_each": [
-          54,
-          49,
-          48,
-          46,
-          39
-        ],
-        "gap_p95_ms_median": 32,
-        "load_each": [
-          25.1,
-          10.3,
-          10.0,
-          7.3,
-          8.5
-        ],
-        "sps_pps_with_every_keyframe": true,
-        "keyframe_every_pictures": 60,
-        "keyframe_every_ms": 1764,
-        "keyframe_kib": 38.7,
-        "b_frames": 0,
-        "decode_errors": 0
-      },
-      "third": {
-        "runs": 5,
-        "size": "396x864",
-        "profile": "Constrained Baseline",
-        "fps_median": 35.1,
-        "fps_each": [
-          35.1,
-          36.5,
-          35.3,
-          33.8,
-          32.2
-        ],
-        "first_frame_ms_median": 51,
-        "first_frame_ms_each": [
-          48,
-          48,
-          51,
-          56,
-          59
-        ],
-        "mbit_per_s_median": 0.57,
-        "kib_per_picture_median": 2.0,
-        "screen_to_host_ms_median": 43,
-        "screen_to_host_ms_each": [
-          52,
-          49,
-          43,
-          42,
-          41
-        ],
-        "gap_p95_ms_median": 31,
-        "load_each": [
-          23.9,
-          9.7,
-          9.6,
-          7.6,
-          10.1
-        ],
-        "sps_pps_with_every_keyframe": true,
-        "keyframe_every_pictures": 60,
-        "keyframe_every_ms": 1715,
-        "keyframe_kib": 12.4,
-        "b_frames": 0,
-        "decode_errors": 0
-      },
-      "note": "devicekit-ios 0.0.18, the last release with GET /h264; the figures at the top are of the half size, fps=60, bitrate=4000000, quality=60",
-      "defaults": {
-        "runs": 5,
-        "size": "602x1310",
-        "profile": "Constrained Baseline",
-        "fps_median": 28.4,
-        "fps_each": [
-          28.1,
-          28.3,
-          28.7,
-          28.4,
-          28.9
-        ],
-        "first_frame_ms_median": 54,
-        "first_frame_ms_each": [
-          49,
-          65,
-          54,
-          49,
-          62
-        ],
-        "mbit_per_s_median": 3.78,
-        "kib_per_picture_median": 16.6,
-        "screen_to_host_ms_median": 52,
-        "screen_to_host_ms_each": [
-          52,
-          44,
-          44,
-          57,
-          57
-        ],
-        "gap_p95_ms_median": 38,
-        "load_each": [
-          22.7,
-          9.5,
-          9.6,
-          8.5,
-          10.7
-        ],
-        "sps_pps_with_every_keyframe": true,
-        "keyframe_every_pictures": 30,
-        "keyframe_every_ms": 1052,
-        "keyframe_kib": 58.9,
-        "b_frames": 0,
-        "decode_errors": 0
-      },
-      "first_frame_ms_after_runner_start": [
-        450,
-        321,
-        282,
-        236,
-        433
-      ],
-      "own_mjpeg_fps_median": {
-        "full size, quality 90": 53.3,
-        "half, quality 60": 36.8
-      },
-      "listens_on": "loopback only",
-      "frames": "XCTest JPEG screenshots into VideoToolbox, one after the other",
-      "runner_log": "CVPixelBufferCreate returned err -6680 while /h264 ran; cost not determined"
-    },
-    "devicekit_replaykit_sim": {
-      "blocked_because": "devicekit-ios-h264 builds, installs and launches, but the simulator shows no broadcast picker: ReplayKit logs 'RPSystemBroadcastPickerView buttonPressed:' and nothing after it, no replayd is among the services, and nothing listens on port 12005"
-    },
-    "idb_sim": {
-      "runs": 5,
-      "fps_median": 60.0,
-      "first_frame_ms_median": 695,
-      "half": {
-        "runs": 5,
-        "size": "604x1312",
-        "profile": "High",
-        "fps_median": 60.0,
-        "fps_each": [
-          60.0,
-          60.0,
-          60.0,
-          60.0,
-          60.0
-        ],
-        "first_frame_ms_median": 695,
-        "first_frame_ms_each": [
-          777,
-          695,
-          482,
-          500,
-          1046
-        ],
-        "mbit_per_s_median": 2.51,
-        "kib_per_picture_median": 5.1,
-        "screen_to_host_ms_median": 17,
-        "screen_to_host_ms_each": [
-          22,
-          21,
-          13,
-          13,
-          17
-        ],
-        "gap_p95_ms_median": 17,
-        "load_each": [
-          20.0,
-          8.2,
-          8.5,
-          8.5,
-          11.0
-        ],
-        "sps_pps_with_every_keyframe": true,
-        "keyframe_every_pictures": 242,
-        "keyframe_every_ms": 3976,
-        "keyframe_kib": 21.1,
-        "b_frames": 0,
-        "decode_errors": 0
-      },
-      "third": {
-        "runs": 5,
-        "size": "398x866",
-        "profile": "High",
-        "fps_median": 60.0,
-        "fps_each": [
-          60.0,
-          60.0,
-          60.0,
-          60.0,
-          60.0
-        ],
-        "first_frame_ms_median": 141,
-        "first_frame_ms_each": [
-          114,
-          141,
-          134,
-          183,
-          164
-        ],
-        "mbit_per_s_median": 0.54,
-        "kib_per_picture_median": 1.1,
-        "screen_to_host_ms_median": 17,
-        "screen_to_host_ms_each": [
-          12,
-          22,
-          14,
-          17,
-          21
-        ],
-        "gap_p95_ms_median": 17,
-        "load_each": [
-          18.7,
-          7.6,
-          8.4,
-          8.2,
-          10.4
-        ],
-        "sps_pps_with_every_keyframe": true,
-        "keyframe_every_pictures": 238,
-        "keyframe_every_ms": 4007,
-        "keyframe_kib": 6.2,
-        "b_frames": 0,
-        "decode_errors": 0
-      },
-      "note": "idb 1.8.0, the video_stream request of idb video-stream --format h264, over a Unix socket"
-    },
-    "sim_video_sim": {
-      "runs": 5,
-      "fps_median": 60.0,
-      "first_frame_ms_median": 509,
-      "half": {
-        "runs": 5,
-        "size": "604x1312",
-        "profile": "High",
-        "fps_median": 60.0,
-        "fps_each": [
-          60.0,
-          60.0,
-          60.0,
-          60.0,
-          60.0
-        ],
-        "first_frame_ms_median": 509,
-        "first_frame_ms_each": [
-          454,
-          405,
-          509,
-          607,
-          564
-        ],
-        "mbit_per_s_median": 3.94,
-        "kib_per_picture_median": 8.0,
-        "screen_to_host_ms_median": 11,
-        "screen_to_host_ms_each": [
-          21,
-          9,
-          9,
-          11,
-          13
-        ],
-        "gap_p95_ms_median": 17,
-        "load_each": [
-          16.4,
-          7.7,
-          8.5,
-          8.3,
-          9.3
-        ],
-        "sps_pps_with_every_keyframe": true,
-        "keyframe_kib": 32.4,
-        "b_frames": 0,
-        "decode_errors": 0
-      },
-      "third": {
-        "runs": 5,
-        "size": "398x866",
-        "profile": "High",
-        "fps_median": 60.0,
-        "fps_each": [
-          60.0,
-          60.0,
-          60.0,
-          60.0,
-          60.0
-        ],
-        "first_frame_ms_median": 384,
-        "first_frame_ms_each": [
-          384,
-          322,
-          331,
-          602,
-          508
-        ],
-        "mbit_per_s_median": 0.99,
-        "kib_per_picture_median": 2.0,
-        "screen_to_host_ms_median": 12,
-        "screen_to_host_ms_each": [
-          16,
-          8,
-          9,
-          12,
-          21
-        ],
-        "gap_p95_ms_median": 17,
-        "load_each": [
-          15.5,
-          8.0,
-          8.6,
-          9.4,
-          9.8
-        ],
-        "sps_pps_with_every_keyframe": true,
-        "keyframe_kib": 11.8,
-        "b_frames": 0,
-        "decode_errors": 0
-      },
-      "note": "sim-video of the idb 1.8.0 release, asked for 4 and 1 Mbit/s and a keyframe every 10 s; the first picture includes the start of the tool"
-    },
-    "wda_sim": {
-      "runs": 4,
-      "fps_median": 55.9,
-      "first_frame_ms_median": 274.0,
-      "half": {
-        "runs": 4,
-        "fps_median": 55.9,
-        "fps_each": [
-          53.7,
-          57.1,
-          56.3,
-          55.5
-        ],
-        "first_frame_ms_median": 274.0,
-        "first_frame_ms_each": [
-          616,
-          176,
-          245,
-          304
-        ],
-        "mbit_per_s_median": 56.43,
-        "kib_per_picture_median": 123.2,
-        "screen_to_host_ms_median": 34.0,
-        "screen_to_host_ms_each": [
-          44,
-          34,
-          35,
-          28
-        ],
-        "gap_p95_ms_median": 22.0,
-        "load_each": [
-          12.9,
-          11.8,
-          7.9,
-          9.7
-        ]
-      },
-      "third": {
-        "runs": 4,
-        "fps_median": 55.8,
-        "fps_each": [
-          55.7,
-          56.0,
-          55.8,
-          39.4
-        ],
-        "first_frame_ms_median": 44.0,
-        "first_frame_ms_each": [
-          39,
-          49,
-          44,
-          43
-        ],
-        "mbit_per_s_median": 29.09,
-        "kib_per_picture_median": 63.6,
-        "screen_to_host_ms_median": 32.0,
-        "screen_to_host_ms_each": [
-          35,
-          31,
-          29,
-          33
-        ],
-        "gap_p95_ms_median": 22.0,
-        "load_each": [
-          11.7,
-          10.5,
-          7.4,
-          9.4
-        ]
-      },
-      "note": "WebDriverAgent v16.15.3 MJPEG at device-slot's settings for a direct way and the relay's size at 60 a second; one of five starts failed"
-    },
-    "wda_encoded_on_host": {
-      "half 4M": {
-        "runs": 4,
-        "source_kib_per_picture": 118.4,
-        "kib_per_picture": 8.91,
-        "ms_per_picture": 2.23,
-        "ssim": 0.995
-      },
-      "half 1M": {
-        "runs": 4,
-        "source_kib_per_picture": 118.4,
-        "kib_per_picture": 2.27,
-        "ms_per_picture": 2.23,
-        "ssim": 0.984
-      },
-      "third 1M": {
-        "runs": 4,
-        "source_kib_per_picture": 63.8,
-        "kib_per_picture": 2.24,
-        "ms_per_picture": 1.57,
-        "ssim": 0.991
-      },
-      "third 600k": {
-        "runs": 4,
-        "source_kib_per_picture": 63.8,
-        "kib_per_picture": 1.35,
-        "ms_per_picture": 1.51,
-        "ssim": 0.986
-      }
-    },
-    "recorded_at": "2026-12-24",
-    "devicekit_commit": "9562f3aa8e0aa4e1d1ededa37073aa911c1c31c5",
-    "devicekit_head_commit": "cba819da62999a3b760cba0dd11f91a0f9a6e164",
-    "devicekit_h264_commit": "015f93b937af1f6def794f602ed2c569555bab53",
-    "environment": "Apple M5 Pro, macOS (Darwin 27.3), Xcode 27.0 (27A5209h), iPhone 17 simulator with iOS 27.0 (24A5370g), throwaway device set, shared Mac, each round begun at 55 percent idle or more",
-    "document": "docs/evidence/ios-h264-eval.md"
-  },
-  "field": {
-    "measured": false,
-    "baseline": "v2.4.0",
-    "deferred_reason": "Amendment r2 of 2026-12-25: one phone session and one full make gate run at the end of OWL-135 (ds-ios-h264), before v3.0.0. Nothing here was measured on a phone.",
-    "recorder": "python3 -I scripts/record-phone.py record"
-  },
-  "startup": {
-    "recorder": "python3 -I scripts/record-relay-start.py record",
-    "definitions": "Every start is the shipped commands from outside, as in record-relay-setup.py, whose bench this uses: `lend offer`, then `borrow claim --hold --transport relay`. setup_ms runs from the start of `borrow claim` to its hold envelope. before is the code this one started from, and after is this one; both sides of a lease are of one version. All leases share one `broker serve` of before. Between a side and the broker is a TCP path with a delay: a round trip between the two sides crosses it four times, and a new connection takes two round trips to the broker more, for TCP and TLS, before its request goes out. A disturbed row disturbs the connections that either side makes from the start of `borrow claim` on, whatever they are for, one in eight at random: no-answer the request gets no answer; the broker gets every other one of them silent the socket opens, and then carries nothing either way cut the connection ends during its TLS handshake A disturbed connection stays open until its client closes it, and then ends for the broker too. disturbed_connections counts them by what they asked for. A connection that is cut has not asked yet: there it counts whether the broker had paired the claim with the offer, before which the claim is made and after which the room; some of these are spare ones that nothing would have been asked on. The row `cut` speaks real TLS to the path. For that its binaries are built with one change, a certificate authority that they trust besides (--tls), and calm_ms_median is of the same binaries. slow_broker answers every request 11 s late, and gets every other one of them 11 s late as well. After a start that failed, a second `borrow claim` of the same link from another state root shows whether the link was burnt: it gave no lease and gives none any more. leases_per_link counts the grants in the owner's audit log. requests are those that reached the end of the path, of both sides, from `borrow claim` to the lease, and their median and maximum are of all runs. Medians and maxima of times are of the starts that did not fail; the time that 95 of 100 stay within is of all of them, a failed one being over every time. lazy_on_demand is what a lease over the relay does after it began with one connection: TestLazyConnections in internal/cli, whole leases over a simulated relay of 400 ms. direct_breakdown is a start with `--transport auto --no-stun` whose two sides are both on this Mac and meet over its local addresses, with a broker 400 ms away. The steps up to claim_open are those that the broker sees, and the others those of the Caller's close report, each from the one before.",
-    "commits": {
-      "before": "4b666399c9db3d6a60510664013140e80c94aea7",
-      "after": "cafe0a082780fffdfb91d94d45c9e10fe8b0cfc6"
-    },
-    "recorded_at": {
-      "calm": "2026-12-25T13:38:06Z",
-      "bad": "2026-12-25T13:43:29Z",
-      "slow": "2026-12-25T13:43:58Z",
-      "lazy": "2026-12-25T13:44:13Z",
-      "direct": "2026-12-25T13:45:19Z"
-    },
-    "calm_20ms": {
-      "before": {
-        "runs": 20,
-        "failed": 0,
-        "setup_ms_median": 156.7,
-        "setup_ms_p95": 201.8,
-        "setup_ms_max": 215.9,
-        "requests_median": 7.0,
-        "requests_max": 7
-      },
-      "after": {
-        "runs": 20,
-        "failed": 0,
-        "setup_ms_median": 166.1,
-        "setup_ms_p95": 210.7,
-        "setup_ms_max": 219.9,
-        "requests_median": 3.0,
-        "requests_max": 3
-      }
-    },
-    "calm_100ms": {
-      "before": {
-        "runs": 20,
-        "failed": 0,
-        "setup_ms_median": 561.4,
-        "setup_ms_p95": 584.3,
-        "setup_ms_max": 602.0,
-        "requests_median": 7.0,
-        "requests_max": 7
-      },
-      "after": {
-        "runs": 20,
-        "failed": 0,
-        "setup_ms_median": 517.8,
-        "setup_ms_p95": 550.3,
-        "setup_ms_max": 552.7,
-        "requests_median": 3.0,
-        "requests_max": 3
-      }
-    },
-    "calm_400ms": {
-      "before": {
-        "runs": 20,
-        "failed": 0,
-        "setup_ms_median": 2051.6,
-        "setup_ms_p95": 2075.5,
-        "setup_ms_max": 2079.3,
-        "requests_median": 7.0,
-        "requests_max": 7
-      },
-      "after": {
-        "runs": 20,
-        "failed": 0,
-        "setup_ms_median": 1864.3,
-        "setup_ms_p95": 1892.2,
-        "setup_ms_max": 1897.1,
-        "requests_median": 3.0,
-        "requests_max": 3
-      }
-    },
-    "steps": [
-      {
-        "step": "claim_asked",
-        "what": "the claim's request reaches the broker",
-        "before_ms_median": 511.7,
-        "after_ms_median": 512.9
-      },
-      {
-        "step": "claim_open",
-        "what": "the broker has paired it with the offer",
-        "before_ms_median": 512.2,
-        "after_ms_median": 513.3
-      },
-      {
-        "step": "caller_room_asked",
-        "what": "the Caller's first room request reaches the broker",
-        "before_ms_median": 1137.3,
-        "after_ms_median": 1137.5
-      },
-      {
-        "step": "host_room_asked",
-        "what": "the Host's first room request reaches the broker",
-        "before_ms_median": 1340.3,
-        "after_ms_median": 1339.3
-      },
-      {
-        "step": "room_open",
-        "what": "both sides have a room socket",
-        "before_ms_median": 1340.8,
-        "after_ms_median": 1339.7
-      },
-      {
-        "step": "ready",
-        "what": "`borrow claim` prints the lease",
-        "before_ms_median": 2051.6,
-        "after_ms_median": 1864.3
-      }
+   },
+   "third": {
+    "runs": 4,
+    "fps_median": 55.8,
+    "fps_each": [
+     55.7,
+     56.0,
+     55.8,
+     39.4
     ],
-    "bad": [
-      {
-        "id": "no-answer",
-        "covers": [
-          "claim",
-          "room"
-        ],
-        "one_in": 8,
-        "rtt_ms": 400,
-        "calm_ms_median": 1875.6,
-        "calm_requests_median": 3.0,
-        "disturbed_connections": {
-          "room-host": 29,
-          "claim": 41,
-          "offer": 6,
-          "room-caller": 29
-        },
-        "after": {
-          "runs": 200,
-          "failed": 0,
-          "setup_ms_median": 1865.9,
-          "setup_ms_p95": 4789.0,
-          "setup_ms_max": 11203.2,
-          "requests_median": 3.0,
-          "requests_max": 11
-        },
-        "before": {
-          "runs": 30,
-          "failed": 0,
-          "setup_ms_median": 2656.5,
-          "setup_ms_p95": 4059.3,
-          "setup_ms_max": 4293.1,
-          "requests_median": 8.0,
-          "requests_max": 11,
-          "links_burnt": 0,
-          "leases_per_link_max": 1
-        }
-      },
-      {
-        "id": "silent",
-        "covers": [
-          "claim",
-          "room"
-        ],
-        "one_in": 8,
-        "rtt_ms": 400,
-        "calm_ms_median": 1875.6,
-        "calm_requests_median": 3.0,
-        "disturbed_connections": {
-          "claim": 26,
-          "offer": 4,
-          "room-caller": 37,
-          "room-host": 23
-        },
-        "after": {
-          "runs": 200,
-          "failed": 0,
-          "setup_ms_median": 1866.2,
-          "setup_ms_p95": 3398.2,
-          "setup_ms_max": 7110.8,
-          "requests_median": 3.0,
-          "requests_max": 9
-        },
-        "before": {
-          "runs": 30,
-          "failed": 0,
-          "setup_ms_median": 2884.7,
-          "setup_ms_p95": 4423.2,
-          "setup_ms_max": 4481.2,
-          "requests_median": 8.0,
-          "requests_max": 11,
-          "links_burnt": 0,
-          "leases_per_link_max": 1
-        }
-      },
-      {
-        "id": "cut",
-        "covers": [
-          "claim",
-          "room"
-        ],
-        "one_in": 8,
-        "rtt_ms": 400,
-        "calm_ms_median": 1875.6,
-        "calm_requests_median": 3.0,
-        "disturbed_connections": {
-          "unpaired": 117,
-          "paired": 77
-        },
-        "after": {
-          "runs": 200,
-          "failed": 0,
-          "setup_ms_median": 1862.9,
-          "setup_ms_p95": 2495.2,
-          "setup_ms_max": 3241.1,
-          "requests_median": 3.0,
-          "requests_max": 3
-        },
-        "before": {
-          "runs": 30,
-          "failed": 0,
-          "setup_ms_median": 2055.9,
-          "setup_ms_p95": 2594.8,
-          "setup_ms_max": 2598.3,
-          "requests_median": 7.0,
-          "requests_max": 7,
-          "links_burnt": 0,
-          "leases_per_link_max": 1
-        }
-      }
+    "first_frame_ms_median": 44.0,
+    "first_frame_ms_each": [
+     39,
+     49,
+     44,
+     43
     ],
-    "claim": {
-      "runs": 600,
-      "links_burnt": 0,
-      "leases_per_link_max": 1
+    "mbit_per_s_median": 29.09,
+    "kib_per_picture_median": 63.6,
+    "screen_to_host_ms_median": 32.0,
+    "screen_to_host_ms_each": [
+     35,
+     31,
+     29,
+     33
+    ],
+    "gap_p95_ms_median": 22.0,
+    "load_each": [
+     11.7,
+     10.5,
+     7.4,
+     9.4
+    ]
+   },
+   "note": "WebDriverAgent v16.15.3 MJPEG at device-slot's settings for a direct way and the relay's size at 60 a second; one of five starts failed"
+  },
+  "wda_encoded_on_host": {
+   "half 4M": {
+    "runs": 4,
+    "source_kib_per_picture": 118.4,
+    "kib_per_picture": 8.91,
+    "ms_per_picture": 2.23,
+    "ssim": 0.995
+   },
+   "half 1M": {
+    "runs": 4,
+    "source_kib_per_picture": 118.4,
+    "kib_per_picture": 2.27,
+    "ms_per_picture": 2.23,
+    "ssim": 0.984
+   },
+   "third 1M": {
+    "runs": 4,
+    "source_kib_per_picture": 63.8,
+    "kib_per_picture": 2.24,
+    "ms_per_picture": 1.57,
+    "ssim": 0.991
+   },
+   "third 600k": {
+    "runs": 4,
+    "source_kib_per_picture": 63.8,
+    "kib_per_picture": 1.35,
+    "ms_per_picture": 1.51,
+    "ssim": 0.986
+   }
+  },
+  "recorded_at": "2026-12-24",
+  "devicekit_commit": "9562f3aa8e0aa4e1d1ededa37073aa911c1c31c5",
+  "devicekit_head_commit": "cba819da62999a3b760cba0dd11f91a0f9a6e164",
+  "devicekit_h264_commit": "015f93b937af1f6def794f602ed2c569555bab53",
+  "environment": "Apple M5 Pro, macOS (Darwin 27.3), Xcode 27.0 (27A5209h), iPhone 17 simulator with iOS 27.0 (24A5370g), throwaway device set, shared Mac, each round begun at 55 percent idle or more",
+  "document": "docs/evidence/ios-h264-eval.md"
+ },
+ "field": {
+  "measured": false,
+  "baseline": "v2.4.0",
+  "deferred_reason": "Amendment r2 of 2026-12-25: one phone session and one full make gate run at the end of OWL-135 (ds-ios-h264), before v3.0.0. Nothing here was measured on a phone.",
+  "recorder": "python3 -I scripts/record-phone.py record"
+ },
+ "startup": {
+  "recorder": "python3 -I scripts/record-relay-start.py record",
+  "definitions": "Every start is the shipped commands from outside, as in record-relay-setup.py, whose bench this uses: `lend offer`, then `borrow claim --hold --transport relay`. setup_ms runs from the start of `borrow claim` to its hold envelope. before is the code this one started from, and after is this one; both sides of a lease are of one version. All leases share one `broker serve` of before. Between a side and the broker is a TCP path with a delay: a round trip between the two sides crosses it four times, and a new connection takes two round trips to the broker more, for TCP and TLS, before its request goes out. A disturbed row disturbs the connections that either side makes from the start of `borrow claim` on, whatever they are for, one in eight at random: no-answer the request gets no answer; the broker gets every other one of them silent the socket opens, and then carries nothing either way cut the connection ends during its TLS handshake A disturbed connection stays open until its client closes it, and then ends for the broker too. disturbed_connections counts them by what they asked for. A connection that is cut has not asked yet: there it counts whether the broker had paired the claim with the offer, before which the claim is made and after which the room; some of these are spare ones that nothing would have been asked on. The row `cut` speaks real TLS to the path. For that its binaries are built with one change, a certificate authority that they trust besides (--tls), and calm_ms_median is of the same binaries. slow_broker answers every request 11 s late, and gets every other one of them 11 s late as well. After a start that failed, a second `borrow claim` of the same link from another state root shows whether the link was burnt: it gave no lease and gives none any more. leases_per_link counts the grants in the owner's audit log. requests are those that reached the end of the path, of both sides, from `borrow claim` to the lease, and their median and maximum are of all runs. Medians and maxima of times are of the starts that did not fail; the time that 95 of 100 stay within is of all of them, a failed one being over every time. lazy_on_demand is what a lease over the relay does after it began with one connection: TestLazyConnections in internal/cli, whole leases over a simulated relay of 400 ms. direct_breakdown is a start with `--transport auto --no-stun` whose two sides are both on this Mac and meet over its local addresses, with a broker 400 ms away. The steps up to claim_open are those that the broker sees, and the others those of the Caller's close report, each from the one before.",
+  "commits": {
+   "before": "4b666399c9db3d6a60510664013140e80c94aea7",
+   "after": "cafe0a082780fffdfb91d94d45c9e10fe8b0cfc6"
+  },
+  "recorded_at": {
+   "calm": "2026-12-25T13:38:06Z",
+   "bad": "2026-12-25T13:43:29Z",
+   "slow": "2026-12-25T13:43:58Z",
+   "lazy": "2026-12-25T13:44:13Z",
+   "direct": "2026-12-25T13:45:19Z"
+  },
+  "calm_20ms": {
+   "before": {
+    "runs": 20,
+    "failed": 0,
+    "setup_ms_median": 156.7,
+    "setup_ms_p95": 201.8,
+    "setup_ms_max": 215.9,
+    "requests_median": 7.0,
+    "requests_max": 7
+   },
+   "after": {
+    "runs": 20,
+    "failed": 0,
+    "setup_ms_median": 166.1,
+    "setup_ms_p95": 210.7,
+    "setup_ms_max": 219.9,
+    "requests_median": 3.0,
+    "requests_max": 3
+   }
+  },
+  "calm_100ms": {
+   "before": {
+    "runs": 20,
+    "failed": 0,
+    "setup_ms_median": 561.4,
+    "setup_ms_p95": 584.3,
+    "setup_ms_max": 602.0,
+    "requests_median": 7.0,
+    "requests_max": 7
+   },
+   "after": {
+    "runs": 20,
+    "failed": 0,
+    "setup_ms_median": 517.8,
+    "setup_ms_p95": 550.3,
+    "setup_ms_max": 552.7,
+    "requests_median": 3.0,
+    "requests_max": 3
+   }
+  },
+  "calm_400ms": {
+   "before": {
+    "runs": 20,
+    "failed": 0,
+    "setup_ms_median": 2051.6,
+    "setup_ms_p95": 2075.5,
+    "setup_ms_max": 2079.3,
+    "requests_median": 7.0,
+    "requests_max": 7
+   },
+   "after": {
+    "runs": 20,
+    "failed": 0,
+    "setup_ms_median": 1864.3,
+    "setup_ms_p95": 1892.2,
+    "setup_ms_max": 1897.1,
+    "requests_median": 3.0,
+    "requests_max": 3
+   }
+  },
+  "steps": [
+   {
+    "step": "claim_asked",
+    "what": "the claim's request reaches the broker",
+    "before_ms_median": 511.7,
+    "after_ms_median": 512.9
+   },
+   {
+    "step": "claim_open",
+    "what": "the broker has paired it with the offer",
+    "before_ms_median": 512.2,
+    "after_ms_median": 513.3
+   },
+   {
+    "step": "caller_room_asked",
+    "what": "the Caller's first room request reaches the broker",
+    "before_ms_median": 1137.3,
+    "after_ms_median": 1137.5
+   },
+   {
+    "step": "host_room_asked",
+    "what": "the Host's first room request reaches the broker",
+    "before_ms_median": 1340.3,
+    "after_ms_median": 1339.3
+   },
+   {
+    "step": "room_open",
+    "what": "both sides have a room socket",
+    "before_ms_median": 1340.8,
+    "after_ms_median": 1339.7
+   },
+   {
+    "step": "ready",
+    "what": "`borrow claim` prints the lease",
+    "before_ms_median": 2051.6,
+    "after_ms_median": 1864.3
+   }
+  ],
+  "bad": [
+   {
+    "id": "no-answer",
+    "covers": [
+     "claim",
+     "room"
+    ],
+    "one_in": 8,
+    "rtt_ms": 400,
+    "calm_ms_median": 1875.6,
+    "calm_requests_median": 3.0,
+    "disturbed_connections": {
+     "room-host": 29,
+     "claim": 41,
+     "offer": 6,
+     "room-caller": 29
     },
-    "slow_broker": {
-      "answer_ms": 11000,
-      "rtt_ms": 100,
-      "runs": 12,
-      "failed": 0,
-      "setup_ms_median": 27347.4,
-      "setup_ms_p95": 27356.5,
-      "setup_ms_max": 27356.5,
-      "requests_median": 13.0,
-      "requests_max": 13,
-      "before": {
-        "runs": 4,
-        "failed": 0,
-        "setup_ms_median": 24113.9,
-        "setup_ms_p95": 25452.2,
-        "setup_ms_max": 25452.2,
-        "requests_median": 13.0,
-        "requests_max": 13
-      }
+    "after": {
+     "runs": 200,
+     "failed": 0,
+     "setup_ms_median": 1865.9,
+     "setup_ms_p95": 4789.0,
+     "setup_ms_max": 11203.2,
+     "requests_median": 3.0,
+     "requests_max": 11
     },
-    "lazy_on_demand": {
-      "what": "a held lease on a relay of 400 ms opens its screen, or pushes a file, after a command",
-      "screen_runs": 10,
-      "screen_failed": 0,
-      "screen_first_picture_ms_median": 826,
-      "bulk_runs": 10,
-      "bulk_failed": 0,
-      "bulk_first_byte_ms_median": 841,
-      "screen_first_picture_ms": [
-        833,
-        826,
-        826,
-        831,
-        831,
-        826,
-        847,
-        824,
-        818,
-        819
-      ],
-      "bulk_first_byte_ms": [
-        826,
-        851,
-        841,
-        845,
-        841,
-        837,
-        841,
-        846,
-        839,
-        838
-      ]
-    },
-    "direct_breakdown": {
-      "runs": 20,
-      "broker_rtt_ms": 400,
-      "before": {
-        "runs": 20,
-        "failed": 0,
-        "setup_ms_median": 1865.5,
-        "setup_ms_p95": 1876.5,
-        "setup_ms_max": 1887.6,
-        "requests_median": 1.0,
-        "requests_max": 1
-      },
-      "after": {
-        "runs": 20,
-        "failed": 0,
-        "setup_ms_median": 1869.1,
-        "setup_ms_p95": 1883.7,
-        "setup_ms_max": 1884.6,
-        "requests_median": 1.0,
-        "requests_max": 1
-      },
-      "steps": [
-        {
-          "step": "claim_asked",
-          "what": "the claim's request reaches the broker",
-          "before_ms_median": 512.5,
-          "after_ms_median": 513.3
-        },
-        {
-          "step": "claim_open",
-          "what": "the broker has paired it with the offer",
-          "before_ms_median": 0.6,
-          "after_ms_median": 0.5
-        },
-        {
-          "step": "granted",
-          "what": "the claim's TLS session, the request and the Grant",
-          "before_ms_median": 940.7,
-          "after_ms_median": 944.8
-        },
-        {
-          "step": "gathered",
-          "what": "the Caller has its local addresses",
-          "before_ms_median": 1.0,
-          "after_ms_median": 1.0
-        },
-        {
-          "step": "candidates",
-          "what": "the Host's addresses arrive through the claim's channel",
-          "before_ms_median": 405.5,
-          "after_ms_median": 406.0
-        },
-        {
-          "step": "pair",
-          "what": "a pair of addresses answers",
-          "before_ms_median": 1.0,
-          "after_ms_median": 1.0
-        },
-        {
-          "step": "quic",
-          "what": "the lease's first connection",
-          "before_ms_median": 1.0,
-          "after_ms_median": 1.0
-        },
-        {
-          "step": "commit",
-          "what": "Hello and its answer",
-          "before_ms_median": 1.0,
-          "after_ms_median": 1.0
-        }
-      ]
+    "before": {
+     "runs": 30,
+     "failed": 0,
+     "setup_ms_median": 2656.5,
+     "setup_ms_p95": 4059.3,
+     "setup_ms_max": 4293.1,
+     "requests_median": 8.0,
+     "requests_max": 11,
+     "links_burnt": 0,
+     "leases_per_link_max": 1
     }
-  },
-  "relay_picture": {
-    "cause_verified": true,
-    "cause": "In the base the host queue holds 16 frames, 266 ms at 60 pictures a second. While the relay stands still the queue overflows and the picture is dropped, and the base takes three overflows within 10 s for a relay that is too slow: the lease falls to the slow tier (20 pictures a second) for good, with an encoder restart. Raising the queue alone in the base to 96 frames, 1.6 s, ends that; raising the credit window, raising the QUIC window or sending acknowledgements at once does not. A queue of 48 frames, 800 ms, is as long as the longest standstill here: alone in the base it prevents most falls and not all. The version after therefore holds 48 frames and has another rule, without the 10 s: a relay is too slow when it falls 800 ms behind the picture, or when the queue overflows three times in turn, with credit from the viewer between them and no frame that left within 100 ms.",
-    "cause_counters": {
-      "host_queue_96_frames": {
-        "fps": [
-          59.9,
-          57,
-          55.1,
-          60,
-          58.8
-        ],
-        "fps_median": 58.8,
-        "encoder_restarts": 0,
-        "tier_falls": 0,
-        "overflows": 3,
-        "picture_age_ms_median": 261.5,
-        "tap_ack_ms_median": 402.6,
-        "stood_ms": [
-          812,
-          726,
-          713,
-          693,
-          639
-        ],
-        "runs": 5
-      },
-      "host_queue_48_frames": {
-        "fps": [
-          55,
-          58.4,
-          57.6,
-          57.4,
-          60
-        ],
-        "fps_median": 57.6,
-        "encoder_restarts": 0,
-        "tier_falls": 0,
-        "overflows": 7,
-        "picture_age_ms_median": 225.1,
-        "tap_ack_ms_median": 402.8,
-        "stood_ms": [
-          833,
-          653,
-          593,
-          541,
-          669
-        ],
-        "runs": 5
-      },
-      "credit_window_60_frames": {
-        "fps": [
-          20.9,
-          20,
-          24.7,
-          28.8,
-          20
-        ],
-        "fps_median": 20.9,
-        "encoder_restarts": 5,
-        "tier_falls": 5,
-        "overflows": 15,
-        "picture_age_ms_median": 200.6,
-        "tap_ack_ms_median": 402.5,
-        "stood_ms": [
-          822,
-          707,
-          705,
-          735,
-          587
-        ],
-        "runs": 5
-      },
-      "quic_window_256_kib": {
-        "fps": [
-          27.7,
-          20,
-          27.9,
-          42.2,
-          27.6
-        ],
-        "fps_median": 27.7,
-        "encoder_restarts": 5,
-        "tier_falls": 5,
-        "overflows": 19,
-        "picture_age_ms_median": 200.8,
-        "tap_ack_ms_median": 402.4,
-        "stood_ms": [
-          857,
-          925,
-          733,
-          687,
-          720
-        ],
-        "runs": 5
-      },
-      "no_ack_linger": {
-        "fps": [
-          27.9,
-          20,
-          24.6,
-          27.6,
-          19.9
-        ],
-        "fps_median": 24.6,
-        "encoder_restarts": 5,
-        "tier_falls": 5,
-        "overflows": 16,
-        "picture_age_ms_median": 201,
-        "tap_ack_ms_median": 402.4,
-        "stood_ms": [
-          790,
-          837,
-          647,
-          684,
-          808
-        ],
-        "runs": 5
-      }
-    },
-    "jitter_400ms": {
-      "runs": 5,
-      "before": {
-        "fps": [
-          20.6,
-          20,
-          24.6,
-          27.6,
-          20
-        ],
-        "fps_median": 20.6,
-        "encoder_restarts": 5,
-        "tier_falls": 5,
-        "overflows": 15,
-        "picture_age_ms_median": 200.6,
-        "tap_ack_ms_median": 401.6,
-        "stood_ms": [
-          108,
-          47,
-          67,
-          89,
-          83
-        ]
-      },
-      "after": {
-        "fps": [
-          60,
-          60,
-          60,
-          55,
-          60
-        ],
-        "fps_median": 60,
-        "encoder_restarts": 0,
-        "tier_falls": 0,
-        "overflows": 4,
-        "picture_age_ms_median": 221.1,
-        "tap_ack_ms_median": 402.7,
-        "stood_ms": [
-          273,
-          43,
-          89,
-          42,
-          118
-        ]
-      }
-    },
-    "default_relay": {
-      "max_size": 1024,
-      "max_fps": 20,
-      "video_bit_rate": 1000000,
-      "fps": 20,
-      "moving_per_s": 89.3
-    },
-    "messages": {
-      "runs": 5,
-      "moving_per_s": 157.2,
-      "before_moving_per_s": 152.3,
-      "still_per_s": 8,
-      "before_still_per_s": 8,
-      "still_per_s_each": [
-        7.98,
-        8,
-        7.95,
-        7.92,
-        7.98
-      ],
-      "before_still_per_s_each": [
-        7.97,
-        7.92,
-        7.95,
-        8,
-        7.98
-      ]
-    },
-    "slow_link": {
-      "runs": 5,
-      "relay_bytes_per_s": 400000,
-      "before": {
-        "fps_median": 60,
-        "encoder_restarts": 0,
-        "tap_ack_ms_median": 400.8,
-        "picture_age_ms_median": 200.4
-      },
-      "after": {
-        "fps_median": 60,
-        "encoder_restarts": 0,
-        "tap_ack_ms_median": 400.7,
-        "picture_age_ms_median": 200.4
-      }
-    },
-    "commits": {
-      "before": "4b666399c9db3d6a60510664013140e80c94aea7",
-      "after": "f67c3c37d303974cb4a4074663a816cbbde8717f"
-    },
-    "recorded_at": "2026-12-25T16:28:18Z",
-    "definitions": {
-      "setup": "Whole leases over a simulated broker with a round trip of 400 ms, asked for 60 pictures a second and 2 Mbit/s; the phone is simulated and everything on its screen moves. default_relay asks for nothing.",
-      "jitter_400ms": "Once every 2 s the relay stands still for 0.2 to 0.8 s, both ways and for both sides; what waits goes on afterwards. The first 4 s are not counted, the next 20 s are. Run n has the same stalls before and after.",
-      "fps": "pictures that reached the viewer per second; the medians are over the runs",
-      "encoder_restarts": "over all runs of the row, like tier_falls and overflows",
-      "tier_falls": "leases that ended at the slow tier",
-      "overflows": "keyframes after the first, that of a restarted encoder included: each time the picture before it was dropped",
-      "picture_age_ms_median": "from the phone to the viewer",
-      "tap_ack_ms_median": "from a tap to its answer",
-      "stood_ms": "how long something else kept a run from running at all",
-      "messages": "messages at the broker per second, of both sides together, with a finger that drags all the time and with a still screen. Each still run is counted for a minute, and still_per_s is what all runs together sent",
-      "cause_counters": "the jitter row of the base with this one limit raised, and the same stalls. host_queue_48_frames is there for comparison and is no part of cause_verified"
-    }
-  },
-  "screen_prewarm": {
-    "recorder": "python3 -I scripts/record-first-picture.py record",
-    "definitions": "Every lease is the shipped commands from outside, as in record-relay-start.py, whose bench and line this uses: `lend offer`, then `borrow claim --hold`, then the screen over the lease's screen.sock as record-field.py opens it. first_picture_ms runs from asking for the screen to the first picture. direct is a direct_lan lease between two processes of one Mac, and relay_400ms one over a `broker serve` with a round trip of 400 ms between the two sides. There the screen is asked for 2 s after the claim's envelope; the rows at_once ask as soon as that is there. The two builds take turns in random order, and four leases run at a time, each with a phone of its own. p95 is of all runs, a failed one being over every time. The phone is a fake one behind a fake adb server. What it charges is measured on a Pixel 9 over USB (docs/evidence/v230-04-encoder.json): the push of the jar 45 ms (86 with its read-back), a read-back 41 ms, 367 ms from the launch of a server until it listens, and from the second connection to the first keyframe 159 ms on a server that has just been launched (566.5 - 41 - 367) and 254.5 ms on one that has waited for half a second or more. A cleanup command takes 759 ms, which there is the whole end of a capture, so it is an upper bound. A shell command and the way over USB cost nothing, and the parts do not slow each other down as they may on a phone. steps are of the relay's rows, 2 s after the lease began, in ms after asking; a negative one was done before. first_command_ms, of the rows at_once, is one shell command sent beside the request for the screen. no_screen_cleanup ends leases that never opened a screen, at a random moment of the first 1.2 s where the end can be chosen. released: `borrow release`. stopped: `lend stop`. expired: at the end of a lease of 10 s. dropped: the borrower is killed, and the lender gives up after the 120 s that a lease lives without a route. killed: the lender's worker is killed, a later slot command reaps its lease, and `unpark` cleans the phone, which a killed worker cannot. leaked_jars and leaked_procs are what the phone has afterwards; reached counts how far the preparation was when the lease ended, and slot_free_ms is from that end until the lender's worker is gone.",
-    "direct": {
-      "runs": 12,
-      "before": {
-        "failed": 0,
-        "first_picture_ms_median": 655.9,
-        "p95": 662.4
-      },
-      "after": {
-        "failed": 0,
-        "first_picture_ms_median": 257.6,
-        "p95": 260.1
-      }
-    },
-    "relay_400ms": {
-      "runs": 12,
-      "before": {
-        "failed": 0,
-        "first_picture_ms_median": 1459.7,
-        "p95": 1471.5
-      },
-      "after": {
-        "failed": 0,
-        "first_picture_ms_median": 1066.1,
-        "p95": 1069.4
-      }
-    },
-    "direct_at_once": {
-      "runs": 12,
-      "before": {
-        "failed": 0,
-        "first_picture_ms_median": 654.5,
-        "p95": 667.0,
-        "first_command_ms_median": 1.2
-      },
-      "after": {
-        "failed": 0,
-        "first_picture_ms_median": 647.6,
-        "p95": 661.3,
-        "first_command_ms_median": 1.4
-      }
-    },
-    "relay_400ms_at_once": {
-      "runs": 12,
-      "before": {
-        "failed": 0,
-        "first_picture_ms_median": 1460.8,
-        "p95": 1466.4,
-        "first_command_ms_median": 402.8
-      },
-      "after": {
-        "failed": 0,
-        "first_picture_ms_median": 1459.8,
-        "p95": 1465.6,
-        "first_command_ms_median": 403.0
-      }
-    },
-    "steps": [
-      {
-        "step": "jar",
-        "what": "the jar is on the phone and read back",
-        "before_ms_median": 309.1,
-        "after_ms_median": -1692.3
-      },
-      {
-        "step": "launched",
-        "what": "a server is launched",
-        "before_ms_median": 310.0,
-        "after_ms_median": -1691.5
-      },
-      {
-        "step": "listens",
-        "what": "it listens",
-        "before_ms_median": 678.1,
-        "after_ms_median": -1322.3
-      },
-      {
-        "step": "connected",
-        "what": "the Host is connected to it, and its encoder starts",
-        "before_ms_median": 695.0,
-        "after_ms_median": 203.3
-      },
-      {
-        "step": "keyframe",
-        "what": "the phone has sent the first keyframe",
-        "before_ms_median": 854.6,
-        "after_ms_median": 458.5
-      },
-      {
-        "step": "picture",
-        "what": "the borrower has the picture",
-        "before_ms_median": 1459.7,
-        "after_ms_median": 1066.1
-      }
+   },
+   {
+    "id": "silent",
+    "covers": [
+     "claim",
+     "room"
     ],
-    "no_screen_cleanup": {
-      "runs": 60,
-      "failed": 0,
-      "ends": [
-        {
-          "end": "released",
-          "runs": 12,
-          "leaked_jars": 0,
-          "leaked_procs": 0,
-          "parked": 0,
-          "reached": {
-            "launched": 6,
-            "waiting": 6
-          },
-          "slot_free_ms_median": 1565.6
-        },
-        {
-          "end": "stopped",
-          "runs": 12,
-          "leaked_jars": 0,
-          "leaked_procs": 0,
-          "parked": 0,
-          "reached": {
-            "launched": 4,
-            "waiting": 8
-          },
-          "slot_free_ms_median": 1570.7
-        },
-        {
-          "end": "expired",
-          "runs": 12,
-          "leaked_jars": 0,
-          "leaked_procs": 0,
-          "parked": 0,
-          "reached": {
-            "waiting": 12
-          },
-          "slot_free_ms_median": null
-        },
-        {
-          "end": "dropped",
-          "runs": 12,
-          "leaked_jars": 0,
-          "leaked_procs": 0,
-          "parked": 0,
-          "reached": {
-            "waiting": 12
-          },
-          "slot_free_ms_median": 120834.6
-        },
-        {
-          "end": "killed",
-          "runs": 12,
-          "leaked_jars": 0,
-          "leaked_procs": 0,
-          "parked": 0,
-          "reached": {
-            "launched": 3,
-            "waiting": 9
-          },
-          "slot_free_ms_median": 20.2,
-          "jars_before_unpark": 12,
-          "procs_before_unpark": 0
-        }
-      ],
-      "leaked_jars": 0,
-      "leaked_procs": 0
+    "one_in": 8,
+    "rtt_ms": 400,
+    "calm_ms_median": 1875.6,
+    "calm_requests_median": 3.0,
+    "disturbed_connections": {
+     "claim": 26,
+     "offer": 4,
+     "room-caller": 37,
+     "room-host": 23
     },
-    "errors": [],
-    "left_after_a_screen": 0,
-    "commits": {
-      "before": "4b666399c9db3d6a60510664013140e80c94aea7",
-      "after": "cafe0a082780fffdfb91d94d45c9e10fe8b0cfc6"
+    "after": {
+     "runs": 200,
+     "failed": 0,
+     "setup_ms_median": 1866.2,
+     "setup_ms_p95": 3398.2,
+     "setup_ms_max": 7110.8,
+     "requests_median": 3.0,
+     "requests_max": 9
     },
-    "recorded_at": "2026-12-25T14:04:32Z"
+    "before": {
+     "runs": 30,
+     "failed": 0,
+     "setup_ms_median": 2884.7,
+     "setup_ms_p95": 4423.2,
+     "setup_ms_max": 4481.2,
+     "requests_median": 8.0,
+     "requests_max": 11,
+     "links_burnt": 0,
+     "leases_per_link_max": 1
+    }
+   },
+   {
+    "id": "cut",
+    "covers": [
+     "claim",
+     "room"
+    ],
+    "one_in": 8,
+    "rtt_ms": 400,
+    "calm_ms_median": 1875.6,
+    "calm_requests_median": 3.0,
+    "disturbed_connections": {
+     "unpaired": 117,
+     "paired": 77
+    },
+    "after": {
+     "runs": 200,
+     "failed": 0,
+     "setup_ms_median": 1862.9,
+     "setup_ms_p95": 2495.2,
+     "setup_ms_max": 3241.1,
+     "requests_median": 3.0,
+     "requests_max": 3
+    },
+    "before": {
+     "runs": 30,
+     "failed": 0,
+     "setup_ms_median": 2055.9,
+     "setup_ms_p95": 2594.8,
+     "setup_ms_max": 2598.3,
+     "requests_median": 7.0,
+     "requests_max": 7,
+     "links_burnt": 0,
+     "leases_per_link_max": 1
+    }
+   }
+  ],
+  "claim": {
+   "runs": 600,
+   "links_burnt": 0,
+   "leases_per_link_max": 1
+  },
+  "slow_broker": {
+   "answer_ms": 11000,
+   "rtt_ms": 100,
+   "runs": 12,
+   "failed": 0,
+   "setup_ms_median": 27347.4,
+   "setup_ms_p95": 27356.5,
+   "setup_ms_max": 27356.5,
+   "requests_median": 13.0,
+   "requests_max": 13,
+   "before": {
+    "runs": 4,
+    "failed": 0,
+    "setup_ms_median": 24113.9,
+    "setup_ms_p95": 25452.2,
+    "setup_ms_max": 25452.2,
+    "requests_median": 13.0,
+    "requests_max": 13
+   }
+  },
+  "lazy_on_demand": {
+   "what": "a held lease on a relay of 400 ms opens its screen, or pushes a file, after a command",
+   "screen_runs": 10,
+   "screen_failed": 0,
+   "screen_first_picture_ms_median": 826,
+   "bulk_runs": 10,
+   "bulk_failed": 0,
+   "bulk_first_byte_ms_median": 841,
+   "screen_first_picture_ms": [
+    833,
+    826,
+    826,
+    831,
+    831,
+    826,
+    847,
+    824,
+    818,
+    819
+   ],
+   "bulk_first_byte_ms": [
+    826,
+    851,
+    841,
+    845,
+    841,
+    837,
+    841,
+    846,
+    839,
+    838
+   ]
+  },
+  "direct_breakdown": {
+   "runs": 20,
+   "broker_rtt_ms": 400,
+   "before": {
+    "runs": 20,
+    "failed": 0,
+    "setup_ms_median": 1865.5,
+    "setup_ms_p95": 1876.5,
+    "setup_ms_max": 1887.6,
+    "requests_median": 1.0,
+    "requests_max": 1
+   },
+   "after": {
+    "runs": 20,
+    "failed": 0,
+    "setup_ms_median": 1869.1,
+    "setup_ms_p95": 1883.7,
+    "setup_ms_max": 1884.6,
+    "requests_median": 1.0,
+    "requests_max": 1
+   },
+   "steps": [
+    {
+     "step": "claim_asked",
+     "what": "the claim's request reaches the broker",
+     "before_ms_median": 512.5,
+     "after_ms_median": 513.3
+    },
+    {
+     "step": "claim_open",
+     "what": "the broker has paired it with the offer",
+     "before_ms_median": 0.6,
+     "after_ms_median": 0.5
+    },
+    {
+     "step": "granted",
+     "what": "the claim's TLS session, the request and the Grant",
+     "before_ms_median": 940.7,
+     "after_ms_median": 944.8
+    },
+    {
+     "step": "gathered",
+     "what": "the Caller has its local addresses",
+     "before_ms_median": 1.0,
+     "after_ms_median": 1.0
+    },
+    {
+     "step": "candidates",
+     "what": "the Host's addresses arrive through the claim's channel",
+     "before_ms_median": 405.5,
+     "after_ms_median": 406.0
+    },
+    {
+     "step": "pair",
+     "what": "a pair of addresses answers",
+     "before_ms_median": 1.0,
+     "after_ms_median": 1.0
+    },
+    {
+     "step": "quic",
+     "what": "the lease's first connection",
+     "before_ms_median": 1.0,
+     "after_ms_median": 1.0
+    },
+    {
+     "step": "commit",
+     "what": "Hello and its answer",
+     "before_ms_median": 1.0,
+     "after_ms_median": 1.0
+    }
+   ]
   }
+ },
+ "relay_picture": {
+  "cause_verified": true,
+  "cause": "In the base the host queue holds 16 frames, 266 ms at 60 pictures a second. While the relay stands still the queue overflows and the picture is dropped, and the base takes three overflows within 10 s for a relay that is too slow: the lease falls to the slow tier (20 pictures a second) for good, with an encoder restart. Raising the queue alone in the base to 96 frames, 1.6 s, ends that; raising the credit window, raising the QUIC window or sending acknowledgements at once does not. A queue of 48 frames, 800 ms, is as long as the longest standstill here: alone in the base it prevents most falls and not all. The version after therefore holds 48 frames and has another rule, without the 10 s: a relay is too slow when it falls 800 ms behind the picture, or when the queue overflows three times in turn, with credit from the viewer between them and no frame that left within 100 ms.",
+  "cause_counters": {
+   "host_queue_96_frames": {
+    "fps": [
+     59.9,
+     57,
+     55.1,
+     60,
+     58.8
+    ],
+    "fps_median": 58.8,
+    "encoder_restarts": 0,
+    "tier_falls": 0,
+    "overflows": 3,
+    "picture_age_ms_median": 261.5,
+    "tap_ack_ms_median": 402.6,
+    "stood_ms": [
+     812,
+     726,
+     713,
+     693,
+     639
+    ],
+    "runs": 5
+   },
+   "host_queue_48_frames": {
+    "fps": [
+     55,
+     58.4,
+     57.6,
+     57.4,
+     60
+    ],
+    "fps_median": 57.6,
+    "encoder_restarts": 0,
+    "tier_falls": 0,
+    "overflows": 7,
+    "picture_age_ms_median": 225.1,
+    "tap_ack_ms_median": 402.8,
+    "stood_ms": [
+     833,
+     653,
+     593,
+     541,
+     669
+    ],
+    "runs": 5
+   },
+   "credit_window_60_frames": {
+    "fps": [
+     20.9,
+     20,
+     24.7,
+     28.8,
+     20
+    ],
+    "fps_median": 20.9,
+    "encoder_restarts": 5,
+    "tier_falls": 5,
+    "overflows": 15,
+    "picture_age_ms_median": 200.6,
+    "tap_ack_ms_median": 402.5,
+    "stood_ms": [
+     822,
+     707,
+     705,
+     735,
+     587
+    ],
+    "runs": 5
+   },
+   "quic_window_256_kib": {
+    "fps": [
+     27.7,
+     20,
+     27.9,
+     42.2,
+     27.6
+    ],
+    "fps_median": 27.7,
+    "encoder_restarts": 5,
+    "tier_falls": 5,
+    "overflows": 19,
+    "picture_age_ms_median": 200.8,
+    "tap_ack_ms_median": 402.4,
+    "stood_ms": [
+     857,
+     925,
+     733,
+     687,
+     720
+    ],
+    "runs": 5
+   },
+   "no_ack_linger": {
+    "fps": [
+     27.9,
+     20,
+     24.6,
+     27.6,
+     19.9
+    ],
+    "fps_median": 24.6,
+    "encoder_restarts": 5,
+    "tier_falls": 5,
+    "overflows": 16,
+    "picture_age_ms_median": 201,
+    "tap_ack_ms_median": 402.4,
+    "stood_ms": [
+     790,
+     837,
+     647,
+     684,
+     808
+    ],
+    "runs": 5
+   }
+  },
+  "jitter_400ms": {
+   "runs": 5,
+   "before": {
+    "fps": [
+     20.6,
+     20,
+     24.6,
+     27.6,
+     20
+    ],
+    "fps_median": 20.6,
+    "encoder_restarts": 5,
+    "tier_falls": 5,
+    "overflows": 15,
+    "picture_age_ms_median": 200.6,
+    "tap_ack_ms_median": 401.6,
+    "stood_ms": [
+     108,
+     47,
+     67,
+     89,
+     83
+    ]
+   },
+   "after": {
+    "fps": [
+     60,
+     60,
+     60,
+     55,
+     60
+    ],
+    "fps_median": 60,
+    "encoder_restarts": 0,
+    "tier_falls": 0,
+    "overflows": 4,
+    "picture_age_ms_median": 221.1,
+    "tap_ack_ms_median": 402.7,
+    "stood_ms": [
+     273,
+     43,
+     89,
+     42,
+     118
+    ]
+   }
+  },
+  "default_relay": {
+   "max_size": 1024,
+   "max_fps": 20,
+   "video_bit_rate": 1000000,
+   "fps": 20,
+   "moving_per_s": 89.3
+  },
+  "messages": {
+   "runs": 5,
+   "moving_per_s": 157.2,
+   "before_moving_per_s": 152.3,
+   "still_per_s": 8,
+   "before_still_per_s": 8,
+   "still_per_s_each": [
+    7.98,
+    8,
+    7.95,
+    7.92,
+    7.98
+   ],
+   "before_still_per_s_each": [
+    7.97,
+    7.92,
+    7.95,
+    8,
+    7.98
+   ]
+  },
+  "slow_link": {
+   "runs": 5,
+   "relay_bytes_per_s": 400000,
+   "before": {
+    "fps_median": 60,
+    "encoder_restarts": 0,
+    "tap_ack_ms_median": 400.8,
+    "picture_age_ms_median": 200.4
+   },
+   "after": {
+    "fps_median": 60,
+    "encoder_restarts": 0,
+    "tap_ack_ms_median": 400.7,
+    "picture_age_ms_median": 200.4
+   }
+  },
+  "commits": {
+   "before": "4b666399c9db3d6a60510664013140e80c94aea7",
+   "after": "f67c3c37d303974cb4a4074663a816cbbde8717f"
+  },
+  "recorded_at": "2026-12-25T16:28:18Z",
+  "definitions": {
+   "setup": "Whole leases over a simulated broker with a round trip of 400 ms, asked for 60 pictures a second and 2 Mbit/s; the phone is simulated and everything on its screen moves. default_relay asks for nothing.",
+   "jitter_400ms": "Once every 2 s the relay stands still for 0.2 to 0.8 s, both ways and for both sides; what waits goes on afterwards. The first 4 s are not counted, the next 20 s are. Run n has the same stalls before and after.",
+   "fps": "pictures that reached the viewer per second; the medians are over the runs",
+   "encoder_restarts": "over all runs of the row, like tier_falls and overflows",
+   "tier_falls": "leases that ended at the slow tier",
+   "overflows": "keyframes after the first, that of a restarted encoder included: each time the picture before it was dropped",
+   "picture_age_ms_median": "from the phone to the viewer",
+   "tap_ack_ms_median": "from a tap to its answer",
+   "stood_ms": "how long something else kept a run from running at all",
+   "messages": "messages at the broker per second, of both sides together, with a finger that drags all the time and with a still screen. Each still run is counted for a minute, and still_per_s is what all runs together sent",
+   "cause_counters": "the jitter row of the base with this one limit raised, and the same stalls. host_queue_48_frames is there for comparison and is no part of cause_verified"
+  }
+ },
+ "screen_prewarm": {
+  "recorder": "python3 -I scripts/record-first-picture.py record",
+  "definitions": "Every lease is the shipped commands from outside, as in record-relay-start.py, whose bench and line this uses: `lend offer`, then `borrow claim --hold`, then the screen over the lease's screen.sock as record-field.py opens it. first_picture_ms runs from asking for the screen to the first picture. direct is a direct_lan lease between two processes of one Mac, and relay_400ms one over a `broker serve` with a round trip of 400 ms between the two sides. There the screen is asked for 2 s after the claim's envelope; the rows at_once ask as soon as that is there. The two builds take turns in random order, and four leases run at a time, each with a phone of its own. p95 is of all runs, a failed one being over every time. The phone is a fake one behind a fake adb server. What it charges is measured on a Pixel 9 over USB (docs/evidence/v230-04-encoder.json): the push of the jar 45 ms (86 with its read-back), a read-back 41 ms, 367 ms from the launch of a server until it listens, and from the second connection to the first keyframe 159 ms on a server that has just been launched (566.5 - 41 - 367) and 254.5 ms on one that has waited for half a second or more. A cleanup command takes 759 ms, which there is the whole end of a capture, so it is an upper bound. A shell command and the way over USB cost nothing, and the parts do not slow each other down as they may on a phone. steps are of the relay's rows, 2 s after the lease began, in ms after asking; a negative one was done before. first_command_ms, of the rows at_once, is one shell command sent beside the request for the screen. no_screen_cleanup ends leases that never opened a screen, at a random moment of the first 1.2 s where the end can be chosen. released: `borrow release`. stopped: `lend stop`. expired: at the end of a lease of 10 s. dropped: the borrower is killed, and the lender gives up after the 120 s that a lease lives without a route. killed: the lender's worker is killed, a later slot command reaps its lease, and `unpark` cleans the phone, which a killed worker cannot. leaked_jars and leaked_procs are what the phone has afterwards; reached counts how far the preparation was when the lease ended, and slot_free_ms is from that end until the lender's worker is gone.",
+  "direct": {
+   "runs": 12,
+   "before": {
+    "failed": 0,
+    "first_picture_ms_median": 655.9,
+    "p95": 662.4
+   },
+   "after": {
+    "failed": 0,
+    "first_picture_ms_median": 257.6,
+    "p95": 260.1
+   }
+  },
+  "relay_400ms": {
+   "runs": 12,
+   "before": {
+    "failed": 0,
+    "first_picture_ms_median": 1459.7,
+    "p95": 1471.5
+   },
+   "after": {
+    "failed": 0,
+    "first_picture_ms_median": 1066.1,
+    "p95": 1069.4
+   }
+  },
+  "direct_at_once": {
+   "runs": 12,
+   "before": {
+    "failed": 0,
+    "first_picture_ms_median": 654.5,
+    "p95": 667.0,
+    "first_command_ms_median": 1.2
+   },
+   "after": {
+    "failed": 0,
+    "first_picture_ms_median": 647.6,
+    "p95": 661.3,
+    "first_command_ms_median": 1.4
+   }
+  },
+  "relay_400ms_at_once": {
+   "runs": 12,
+   "before": {
+    "failed": 0,
+    "first_picture_ms_median": 1460.8,
+    "p95": 1466.4,
+    "first_command_ms_median": 402.8
+   },
+   "after": {
+    "failed": 0,
+    "first_picture_ms_median": 1459.8,
+    "p95": 1465.6,
+    "first_command_ms_median": 403.0
+   }
+  },
+  "steps": [
+   {
+    "step": "jar",
+    "what": "the jar is on the phone and read back",
+    "before_ms_median": 309.1,
+    "after_ms_median": -1692.3
+   },
+   {
+    "step": "launched",
+    "what": "a server is launched",
+    "before_ms_median": 310.0,
+    "after_ms_median": -1691.5
+   },
+   {
+    "step": "listens",
+    "what": "it listens",
+    "before_ms_median": 678.1,
+    "after_ms_median": -1322.3
+   },
+   {
+    "step": "connected",
+    "what": "the Host is connected to it, and its encoder starts",
+    "before_ms_median": 695.0,
+    "after_ms_median": 203.3
+   },
+   {
+    "step": "keyframe",
+    "what": "the phone has sent the first keyframe",
+    "before_ms_median": 854.6,
+    "after_ms_median": 458.5
+   },
+   {
+    "step": "picture",
+    "what": "the borrower has the picture",
+    "before_ms_median": 1459.7,
+    "after_ms_median": 1066.1
+   }
+  ],
+  "no_screen_cleanup": {
+   "runs": 60,
+   "failed": 0,
+   "ends": [
+    {
+     "end": "released",
+     "runs": 12,
+     "leaked_jars": 0,
+     "leaked_procs": 0,
+     "parked": 0,
+     "reached": {
+      "launched": 6,
+      "waiting": 6
+     },
+     "slot_free_ms_median": 1565.6
+    },
+    {
+     "end": "stopped",
+     "runs": 12,
+     "leaked_jars": 0,
+     "leaked_procs": 0,
+     "parked": 0,
+     "reached": {
+      "launched": 4,
+      "waiting": 8
+     },
+     "slot_free_ms_median": 1570.7
+    },
+    {
+     "end": "expired",
+     "runs": 12,
+     "leaked_jars": 0,
+     "leaked_procs": 0,
+     "parked": 0,
+     "reached": {
+      "waiting": 12
+     },
+     "slot_free_ms_median": null
+    },
+    {
+     "end": "dropped",
+     "runs": 12,
+     "leaked_jars": 0,
+     "leaked_procs": 0,
+     "parked": 0,
+     "reached": {
+      "waiting": 12
+     },
+     "slot_free_ms_median": 120834.6
+    },
+    {
+     "end": "killed",
+     "runs": 12,
+     "leaked_jars": 0,
+     "leaked_procs": 0,
+     "parked": 0,
+     "reached": {
+      "launched": 3,
+      "waiting": 9
+     },
+     "slot_free_ms_median": 20.2,
+     "jars_before_unpark": 12,
+     "procs_before_unpark": 0
+    }
+   ],
+   "leaked_jars": 0,
+   "leaked_procs": 0
+  },
+  "errors": [],
+  "left_after_a_screen": 0,
+  "commits": {
+   "before": "4b666399c9db3d6a60510664013140e80c94aea7",
+   "after": "cafe0a082780fffdfb91d94d45c9e10fe8b0cfc6"
+  },
+  "recorded_at": "2026-12-25T14:04:32Z"
+ },
+ "fast_check": {
+  "commands": [
+   "make build",
+   "gofmt -l cmd internal",
+   "go vet ./...",
+   "go test -short -race -count=1 ./...",
+   "verify-cli-contract.sh --profile tests/device-slot.env bin/device-slot"
+  ],
+  "commit": "9ed48662bfbfa72292ca530a70b48ef44353cb3d",
+  "exit": 0,
+  "build_exit": 0,
+  "gofmt_exit": 0,
+  "vet_exit": 0,
+  "short_race_exit": 0,
+  "cli_contract_exit": 0,
+  "took_s": 785,
+  "at": "2026-12-25T17:15:50Z",
+  "left_for_the_next_goal": "the full make gate, whose timed lease tests -short leaves out"
+ }
 }
