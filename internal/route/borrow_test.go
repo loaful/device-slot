@@ -97,7 +97,37 @@ func TestABorrowedSocketServesItsOwnClassFirst(t *testing.T) {
 		fill()
 		now += 20 * ms
 	}
-	if taken == 0 || taken > borrowLimit+maxMessage {
-		t.Errorf("bulk took %d bytes of the interactive socket, want at most %d and one message", taken, borrowLimit)
+	if taken > borrowLimit || taken < borrowLimit-headerBytes-2-1200 {
+		t.Errorf("bulk took %d bytes of the interactive socket, want at most %d and no packet less", taken, borrowLimit)
+	}
+	if s.lanes[Bulk].bytes == 0 {
+		t.Error("what did not fit is gone")
+	}
+}
+
+// That the peer had a socket for a class in an earlier stay says nothing about
+// this one: a class borrows again until the peer is there again.
+func TestAnEarlierStayMakesNoPeerThere(t *testing.T) {
+	s := newSim(t, 1, Auto, 2*ms, 100*ms)
+	s.direct(Direct)
+	s.run(3 * time.Second)
+	for stay := range 2 {
+		s.udpCut = [2]bool{true, true}
+		for range 100 {
+			s.side[0].offer(Bulk)
+			s.run(50 * ms)
+		}
+		for i, e := range s.side {
+			if p := &e.sel.probes[laneSlot(Bulk)]; p.link == nil || !p.there || e.sel.inRoom(Bulk) != int(laneSlot(Bulk)) {
+				t.Fatalf("stay %d: side %d has no bulk socket of its own\n%s", stay, i, s.trace())
+			}
+		}
+		s.udpCut = [2]bool{}
+		s.run(30 * time.Second)
+		for i, e := range s.side {
+			if p := &e.sel.probes[laneSlot(Bulk)]; p.link != nil || p.there {
+				t.Fatalf("stay %d: side %d is out of the room: %t, and holds the peer to be there: %t\n%s", stay, i, p.link == nil, p.there, s.trace())
+			}
+		}
 	}
 }

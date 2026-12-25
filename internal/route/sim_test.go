@@ -303,10 +303,10 @@ func made(s *Selector) {
 }
 
 // everyClass makes s hold a room socket for every class, and says that the peer
-// had them in an earlier stay.
+// has them already.
 func everyClass(s *Selector) {
 	for c := range Class(Classes) {
-		s.lanes[c].used, s.probes[laneSlot(c)].peerJoin = true, 9
+		s.lanes[c].used, s.probes[laneSlot(c)].there = true, true
 	}
 }
 

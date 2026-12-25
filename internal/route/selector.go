@@ -887,7 +887,7 @@ func (s *Selector) assign(now time.Duration) {
 func (s *Selector) inRoom(c Class) int {
 	p := &s.probes[laneSlot(c)]
 	switch {
-	case p.link != nil && (c == Interactive || p.heard >= p.opened || p.peerJoin != 0):
+	case p.link != nil && (c == Interactive || p.heard >= p.opened || p.there):
 		return int(p.slot)
 	case c != Interactive && s.probes[slotRelay].link != nil:
 		return int(slotRelay)
@@ -1015,7 +1015,7 @@ func (s *Selector) dialRoom(now time.Duration) {
 		if !wanted && p.link != nil && peerLeft {
 			s.observe(now, "room_left", p.slot, false)
 			l := p.link
-			p.link, p.asking = nil, false
+			p.link, p.asking, p.there = nil, false, false
 			ln.dial = 0
 			s.dropQueue(c)
 			_ = l.Close()
@@ -1247,28 +1247,29 @@ func (s *Selector) message(c Class, now time.Duration) []byte {
 		if s.via[c] == int(slotRelay) {
 			return nil // the interactive socket has it
 		}
-		return s.data(p, c, now)
+		return s.data(p, c, maxMessage, now)
 	}
-	b := s.data(p, c, now)
+	b := s.data(p, c, maxMessage, now)
 	for k := c + 1; k < Classes && b == nil; k++ {
-		if s.via[k] == int(slotRelay) && s.lanes[k].blind < borrowLimit {
-			b = s.data(p, k, now)
+		if s.via[k] == int(slotRelay) {
+			b = s.data(p, k, min(maxMessage, borrowLimit-s.lanes[k].blind), now)
 		}
 	}
 	return b
 }
 
-// data composes a room message for p of what waits in the queue of c.
-func (s *Selector) data(p *probe, c Class, now time.Duration) []byte {
+// data composes a room message for p, of most bytes, of what waits in the queue
+// of c. nil: nothing does, or not even one packet fits.
+func (s *Selector) data(p *probe, c Class, most int, now time.Duration) []byte {
 	ln := &s.lanes[c]
-	if len(ln.queue) == 0 || s.lingers(c, now) {
+	if len(ln.queue) == 0 || s.lingers(c, now) || headerBytes+2+len(ln.queue[0]) > most {
 		return nil
 	}
-	b := make([]byte, headerBytes, headerBytes+min(ln.bytes+2*len(ln.queue), maxMessage))
+	b := make([]byte, headerBytes, min(headerBytes+ln.bytes+2*len(ln.queue), most))
 	n := 0
 	for ; n < len(ln.queue); n++ {
 		q := ln.queue[n]
-		if n > 0 && len(b)+2+len(q) > maxMessage {
+		if len(b)+2+len(q) > most {
 			break
 		}
 		b = append(b, byte(len(q)>>8), byte(len(q)))
@@ -1475,7 +1476,7 @@ func (s *Selector) hear(p *probe, w Way, st ping, now time.Duration) {
 			}
 		}
 		if q.slot.relay() && st.joins[i] != q.peerJoin {
-			q.peerJoin = st.joins[i]
+			q.peerJoin, q.there = st.joins[i], true
 			q.kick = true // the peer's new socket has not heard anything yet
 			s.reset(q.slot)
 		}
