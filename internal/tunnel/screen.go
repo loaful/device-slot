@@ -38,15 +38,16 @@ type ScreenLink interface {
 }
 
 // ScreenOpenRequest is the picture a Caller asks for; zero leaves the default.
+// It is part of the `open_screen` request of every platform as it is here.
 type ScreenOpenRequest struct {
 	// MaxSize, MaxFPS and VideoBitRate lower the picture on every path.
-	MaxSize      int
-	MaxFPS       int
-	VideoBitRate int
+	MaxSize      int `json:"max_size,omitempty"`
+	MaxFPS       int `json:"max_fps,omitempty"`
+	VideoBitRate int `json:"video_bit_rate,omitempty"`
 	// RelayMaxFPS and RelayVideoBitRate replace the defaults of the relay and
 	// of TURN, up to their ceilings. A direct picture does not follow them.
-	RelayMaxFPS       int
-	RelayVideoBitRate int
+	RelayMaxFPS       int `json:"relay_max_fps,omitempty"`
+	RelayVideoBitRate int `json:"relay_video_bit_rate,omitempty"`
 }
 
 // ScreenStats counts what the screens of a lease carried, in records and their

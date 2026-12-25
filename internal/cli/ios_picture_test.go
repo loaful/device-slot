@@ -145,7 +145,7 @@ func TestIOSPicture(t *testing.T) {
 		// Without MacTools the setup leaves the Mac's own applications alone.
 		p := envProcess("device-slot", []string{"--json", "lend", "setup", "--ios"}, job.StateDir, pictureEnv(job.StateDir),
 			envelope.Streams{In: strings.NewReader(""), Out: os.Stderr, Err: os.Stderr})
-		p.SimVideoFetch = &upgrade.PinnedFetchConfig{}
+		p.WDAFetch, p.SimVideoFetch = &upgrade.PinnedFetchConfig{}, &upgrade.PinnedFetchConfig{}
 		if code := Execute(BuildFor("device-slot"), p); code != 0 {
 			t.Fatalf("lend setup --ios: exit %d", code)
 		}
@@ -485,7 +485,7 @@ func borrowPicture(t *testing.T, job pictureJob, p picturePath, msgs *messageCou
 	}
 	both.Go(func() {
 		_, err := lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
-			OpenLease: openLease, StateDir: dir(), ConfiguredBrokers: []string{brokerURL},
+			OpenLease: openLease, StateDir: job.StateDir, ConfiguredBrokers: []string{brokerURL},
 			Transport: p.transport, Direct: l.direct(labHost), StartControl: startControlAdapter,
 			HostDriver: ioshost.Driver{
 				Ops: ios.Runner{}, Getenv: func(k string) string { return host[k] }, PIDAlive: pidAlive,
@@ -537,23 +537,28 @@ func (l *pictureLease) end() {
 	}
 }
 
-// screenUI serves the page of the lease's screen, until the lease ends.
+// screenUI serves the page of the lease's screen, until the lease ends. The
+// command gives up after 5 s, and WebDriverAgent takes longer to start.
 func (l *pictureLease) screenUI(socket string) (url string) {
-	outR, outW := io.Pipe()
-	l.page = make(chan struct{})
-	go func() {
-		defer close(l.page)
-		defer outW.Close()
-		Execute(BuildFor("device-slot"), l.process(outW, io.Discard, "screen", "ui", "--socket", socket, "--no-open"))
-	}()
 	var doc struct {
 		OK    bool
 		Data  screenUIInfo
 		Error json.RawMessage
 	}
-	if err := json.NewDecoder(outR).Decode(&doc); err != nil || !doc.OK {
-		l.t.Fatalf("no page: %v %s", err, doc.Error)
+	for began := time.Now(); !doc.OK; {
+		outR, outW := io.Pipe()
+		page := make(chan struct{})
+		l.page = page
+		go func() {
+			defer close(page)
+			defer outW.Close()
+			Execute(BuildFor("device-slot"), l.process(outW, io.Discard, "screen", "ui", "--socket", socket, "--no-open"))
+		}()
+		err := json.NewDecoder(outR).Decode(&doc)
+		go func() { _, _ = io.Copy(io.Discard, outR) }()
+		if err != nil || !doc.OK && time.Since(began) > time.Minute {
+			l.t.Fatalf("no page: %v %s", err, doc.Error)
+		}
 	}
-	go func() { _, _ = io.Copy(io.Discard, outR) }()
 	return doc.Data.URL
 }

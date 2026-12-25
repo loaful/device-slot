@@ -1,6 +1,7 @@
 package ioshost
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"math"
@@ -21,14 +22,17 @@ import (
 // stampedWDA says when each of WebDriverAgent's pictures was there.
 type stampedWDA struct {
 	screen.WDA
-	mu sync.Mutex
-	at []time.Time
+	mu   sync.Mutex
+	at   []time.Time
+	last []byte
 }
 
 func (s *stampedWDA) StreamMJPEG(ctx context.Context, onFrame func(wda.JPEGFrame) bool) error {
 	return s.WDA.StreamMJPEG(ctx, func(f wda.JPEGFrame) bool {
 		s.mu.Lock()
-		s.at = append(s.at, time.Now())
+		if !bytes.Equal(f.Data, s.last) { // one that repeats is not encoded
+			s.at, s.last = append(s.at, time.Now()), bytes.Clone(f.Data)
+		}
 		s.mu.Unlock()
 		return onFrame(f)
 	})

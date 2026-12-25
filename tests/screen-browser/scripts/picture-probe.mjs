@@ -48,9 +48,19 @@ try {
       return { at: performance.now(), bytes: window.__bytes, arrived: s.videoPackets, rtt: s.echoRttMs, hello: s.hello, errors: s.errors };
     });
   // A picture counts as drawn when an animation frame shows it: of two that
-  // arrive together and are painted within one, nobody sees the first.
+  // arrive together and are painted within one, nobody sees the first. A video
+  // element says so itself, a canvas is as new as what was last painted on it.
   await page.evaluate(() => {
     window.__shown = [];
+    const video = document.querySelector("video#screen-display");
+    if (video) {
+      const shown = (now) => {
+        window.__shown.push(now);
+        video.requestVideoFrameCallback(shown);
+      };
+      video.requestVideoFrameCallback(shown);
+      return;
+    }
     let painted = window.__dsScreen.getState().decodedFrames;
     const poll = (now) => {
       const n = window.__dsScreen.getState().decodedFrames;
@@ -83,10 +93,12 @@ try {
     const box = await page.locator("#screen-display").boundingBox();
     await page.evaluate(
       ([x, y]) => {
-        const c = document.querySelector("#screen-display");
-        const ctx = c.getContext("2d");
+        const pixel = new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true });
         const red = () => {
-          const p = ctx.getImageData(Math.floor(c.width * x), Math.floor(c.height * y), 1, 1).data;
+          const c = document.querySelector("#screen-display");
+          const [w, h] = c.videoWidth ? [c.videoWidth, c.videoHeight] : [c.width, c.height];
+          pixel.drawImage(c, Math.floor(w * x), Math.floor(h * y), 1, 1, 0, 0, 1, 1);
+          const p = pixel.getImageData(0, 0, 1, 1).data;
           return p[0] > p[2];
         };
         const was = red();
@@ -129,7 +141,7 @@ try {
         ([landscape]) => {
           const c = document.querySelector("#screen-display");
           const h = window.__dsScreen.getState().hello;
-          return h.width > h.height === landscape && c.width > c.height === landscape;
+          return h.width > h.height === landscape && (c.videoWidth ?? c.width) > (c.videoHeight ?? c.height) === landscape;
         },
         [landscape],
         { timeout: 20000 },
