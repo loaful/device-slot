@@ -332,5 +332,67 @@
   "verdict": "proxy_stall",
   "cause": "size_sensitive_loss",
   "reasoning": "Through the proxy 15 of 24 large first writes to the broker stalled and 2 of 24 small ones; directly 1 of 24 and 0 of 24. Through the same proxy 8 of 10 large ones stalled to a site that is not at Cloudflare, and 5 of 10 in small writes. The proxy's own sockets on the physical interface had sent 7827.0 bytes again (median) in the stalled runs and 1208.0 in the others. Without any proxy 5 of 10 large writes stalled to a site that is not at Cloudflare and takes segments of 1424 bytes, and 0 of 10 in small writes; the kernel made the segments smaller in 8 runs of the large ones. Directly the broker takes segments of 1388 bytes at most. The router of this network answered 10 of 10 packets of 1500 bytes. Where the packets are lost is not shown."
+ },
+ "legacy_cleanup": {
+  "summary": "One claim protocol, one lease protocol and one control socket layout are left. A peer of another version is refused in the TLS handshake, before a ticket exists. The connections that a lease makes later have no form for an older peer either.",
+  "mixed_version_compat_removed": true,
+  "base": "4b666399c9db3d6a60510664013140e80c94aea7",
+  "removed": [
+   {
+    "what": "the second claim ALPN for the early relay start, and the claim without it",
+    "now": "device-slot-claim/3 alone",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "the lease secret mixed from the offer key for one claim form and from the session for the other",
+    "now": "an export of the claim's TLS session alone (device-slot-lend/9)",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "the Grant's host key checked in one claim form only",
+    "now": "it has to be the offer key in every claim",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "the Host's answer to a Caller that asked for the relay picture before the Host knew those fields",
+    "now": "the fields are always there",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "control sockets of releases before v0.7.1 inside the state directory: the direct path, its fallback, its reopen name and their sweeping",
+    "now": "the private directory with its pointer file",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "rows and flags of the recorders that ran a lease between two versions",
+    "now": "both sides of a lease are of one build",
+    "commit": "b63afb5"
+   },
+   {
+    "what": "three connections made and bound by the Hello before a lease (device-slot-lease/1)",
+    "now": "device-slot-lease/2: the interactive one, and the others when they are needed",
+    "commit": "261c798"
+   },
+   {
+    "what": "WebDriverAgent builds of releases that had no build generation, and the newest one taken when none was named",
+    "now": "the build that the configuration names, or none",
+    "commit": "b055a09"
+   }
+  ],
+  "kept": [
+   {
+    "what": "config keys of withdrawn features",
+    "why": "they are refused with their name, which is no compatibility"
+   },
+   {
+    "what": "the shell fallback for DevTools discovery",
+    "why": "it is for the adbd of older phones, not for an older device-slot"
+   }
+  ],
+  "checked_by": [
+   "internal/lend TestAClaimRefusesAnotherHostKey",
+   "internal/lend claim and lend ALPN rows of attribution_budgets_test.go",
+   "internal/leaseconn TestALaterConnectionBelongsToItsLease"
+  ]
  }
 }
