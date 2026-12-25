@@ -220,7 +220,7 @@ class Viewer:
         self.sock.connect(path)
         self.sock.settimeout(0.005)
         self.lock = threading.Lock()
-        self.hello, self.hellos = {}, 0
+        self.hello, self.gens = {}, set()
         self.pictures, self.trips, self.echoes, self.drags = [], [], {}, []
         self.down, self.first = None, []
         self.ended = False
@@ -262,8 +262,9 @@ class Viewer:
     def record(self, kind, body, now):
         if kind == RECORD_HELLO:
             self.hello = json.loads(body)
-            self.hellos += 1
-            if self.hellos == 1:
+            first = not self.gens
+            self.gens.add(self.hello["stream_gen"])  # one of the same capture may come again
+            if first:
                 self.send(RECORD_CONTROL, {"op": "stream", "fresh": True, "stream_gen": self.hello["stream_gen"]})
             return 0
         if kind == RECORD_VIDEO:
@@ -357,7 +358,7 @@ def lease(host, build, binary, broker, scratch, asked):
         got = viewer.result()
         if got is None:
             return None, "screen: no drag was answered"
-        return dict(got, broken=broken, encoder_restarts=viewer.hellos - 1), None
+        return dict(got, broken=broken, encoder_restarts=len(viewer.gens) - 1), None
     finally:
         if viewer:
             viewer.sock.close()

@@ -297,7 +297,9 @@
         "relay_bit_rate": 2000000
       }
     },
-    "measured": false
+    "measured": true,
+    "recorded_by": "scripts/phone-session.sh, 2026-12-24, one session of 27 minutes",
+    "encoder_restarts": "counted every hello after the first; a hello of the same capture, which is sent again when the picture is taken up after a gap, counted too, so the figures of the session are the most that can have been. The script counts captures since."
   },
   "relay_default": {
     "runs": 5,
@@ -559,5 +561,129 @@
         }
       }
     ]
-  }
+  },
+  "today": {
+    "id": "before",
+    "asked": {},
+    "runs": 5,
+    "swipe_fps": [
+      19.5,
+      19.5,
+      16.9,
+      18.8,
+      18.9
+    ],
+    "swipe_fps_median": 18.9,
+    "swipe_fps_median_not_shifted": 11.4,
+    "round_trip_ms_median": 428,
+    "broken_streams": 0,
+    "encoder_restarts": 0,
+    "failed_starts": [],
+    "load": [
+      4.1,
+      6.0,
+      5.0,
+      4.1,
+      4.7
+    ],
+    "spoiled": false,
+    "recorded_at": "2026-12-24T15:50:17Z",
+    "commit": "c8545c14b10090519ef3f1149c9e25c52de2b502",
+    "limited_by": "v2.3.0 asks the phone for 20 pictures a second and sends 20 moves a second over the relay: 18.9 of 20. The new default is the same on purpose and shows 18.8.",
+    "recorded_by_commit": "18b777d1b33eceed256d7e50835019a1f0e7233f"
+  },
+  "field": [
+    {
+      "id": "relay-400ms-default",
+      "asked": {},
+      "runs": 5,
+      "swipe_fps": [
+        17.3,
+        18.8,
+        19.1,
+        18.2,
+        19.2
+      ],
+      "swipe_fps_median": 18.8,
+      "swipe_fps_median_not_shifted": 11.6,
+      "round_trip_ms_median": 423,
+      "broken_streams": 0,
+      "encoder_restarts": 0,
+      "failed_starts": [],
+      "load": [
+        4.3,
+        4.4,
+        3.9,
+        4.3,
+        5.0
+      ],
+      "spoiled": false,
+      "recorded_at": "2026-12-24T15:52:34Z",
+      "commit": "18b777d1b33eceed256d7e50835019a1f0e7233f"
+    },
+    {
+      "id": "relay-400ms",
+      "asked": {
+        "relay_max_fps": 60,
+        "relay_bit_rate": 2000000
+      },
+      "runs": 5,
+      "swipe_fps": [
+        25.9,
+        29.4,
+        29.4,
+        32.0,
+        28.8
+      ],
+      "swipe_fps_median": 29.4,
+      "swipe_fps_median_not_shifted": 15.2,
+      "round_trip_ms_median": 420,
+      "broken_streams": 0,
+      "encoder_restarts": 1,
+      "failed_starts": [],
+      "load": [
+        4.5,
+        5.0,
+        4.8,
+        5.2,
+        5.1
+      ],
+      "spoiled": false,
+      "recorded_at": "2026-12-24T15:54:50Z",
+      "commit": "18b777d1b33eceed256d7e50835019a1f0e7233f",
+      "missed_because": "29.4 of 30, and the cause is not isolated. A likely part of it lies outside device-slot: the way between the two Macs delivers unevenly. Of small messages sent 40 ms apart 12 % arrive together with the one before and 8 % more than 80 ms after it (60 s, an hour after the session). device-slot sends the finger's moves over the relay at 40 a second, so moves that arrive together leave fewer pictures to show: on a simulated phone that draws once a move, waits like those take a drag from 39.9 to 35.3. A real phone does not draw once a move, and an emulator on the borrowing Mac showed 38.7 to 52.5 in the same row, so this does not explain the whole difference. The rest is unexplained: the phone was given back, and there is no second session."
+    },
+    {
+      "id": "deployed",
+      "asked": {
+        "relay_max_fps": 60,
+        "relay_bit_rate": 2000000
+      },
+      "runs": 5,
+      "swipe_fps": [
+        13.1,
+        25.0,
+        22.3,
+        31.0,
+        24.3
+      ],
+      "swipe_fps_median": 24.3,
+      "swipe_fps_median_not_shifted": 10.2,
+      "round_trip_ms_median": 538,
+      "broken_streams": 0,
+      "encoder_restarts": 3,
+      "failed_starts": [],
+      "load": [
+        4.8,
+        4.2,
+        4.7,
+        4.2,
+        3.4
+      ],
+      "spoiled": false,
+      "recorded_at": "2026-12-24T15:57:31Z",
+      "commit": "18b777d1b33eceed256d7e50835019a1f0e7233f",
+      "missed_because": "24.3 of 30. The likely cause is outside device-slot: the way of the lending Mac to the deployed broker is uneven. Of 608 echoes between two bare WebSockets from that Mac 23 % took more than twice the median of 0.23 s and one in a hundred more than 1.0 s; from the borrowing Mac 0.5 % did, at the same time through the same broker (within the hour after the session). Waits like that are enough to miss 30: with an emulator behind a relay that stands still for 0.2 to 0.8 s every two seconds six leases showed 19 to 47, median 22.7, and a simulated phone 29.8 of 39.9. One lease over the deployed broker with an emulator on the borrowing Mac as the lender showed 39.3. What the Pixel 9 itself adds is not isolated, and why the encoder may have been restarted more than once in two leases was not found."
+    }
+  ]
 }

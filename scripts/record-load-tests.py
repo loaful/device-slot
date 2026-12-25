@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the tests that once failed on a busy Mac 20 times each, under the race
 detector and on two processors, and writes the counts to `load_tests` of
-docs/evidence/final-run.json (about ten minutes).
+docs/evidence/final-run.json (about fifteen minutes).
 
 Two processors stand in for a busy machine without making this one busy. Bounds
 on time are not judged under the race detector (`make gate` and
@@ -21,7 +21,9 @@ TESTS = {
     "cli": [
         "TestReentry", "TestLendOfferOneCommandEveryDeviceKind", "TestLendGUIUnattendedPickerEndToEnd",
         "TestScreenServeIOSUnconfirmedTeardownParksWDACleanupAndUnparkRecovers", "TestLabWrongCallerKey",
+        "TestLendOfferHoldsNoCallerDescriptor", "TestScreenServeDetachWithUI", "TestScreenServeDetachHonorsWait",
     ],
+    "ios": ["TestRegressionS1_1HeldSimctlLaunchStopKillsIndependentRunnerBeforeRevokeReturns"],
 }
 PARTS = {"TestReentry": 5}  # so many processes share its runs
 

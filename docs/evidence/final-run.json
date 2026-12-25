@@ -1,0 +1,1872 @@
+{
+  "field": [
+    {
+      "id": "old-host",
+      "gate": "every lease starts, shows the picture, answers and carries every command and upload",
+      "phone": "Pixel 9",
+      "runs": 4,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "failed_starts": [],
+      "load_max": 5.3,
+      "spoiled": false,
+      "start_ms_median": 3869.0,
+      "first_command_ms_median": 4344.0,
+      "first_picture_ms_median": 1313.5,
+      "fps_median": 39.85,
+      "round_trip_ms_median": 234.5,
+      "picture_gap_ms_max": 852,
+      "second_picture_gap_ms_max": 665,
+      "input_gap_ms_max": 612,
+      "met": true,
+      "each": [
+        {
+          "start_ms": 3365,
+          "path_at_start": "direct_lan",
+          "first_command_ms": 3490,
+          "first_picture_ms": 555,
+          "size": "854x1920",
+          "captures": 1,
+          "watched_s": 12.0,
+          "fps": 59.6,
+          "picture_gap_ms": 119,
+          "second_picture_gap_ms": 118,
+          "input_gap_ms": 161,
+          "round_trip_ms": 8,
+          "commands": 11,
+          "uploads": 5,
+          "hash_errors": 0,
+          "ticks": 21,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "direct_lan",
+          "route": {
+            "path": "direct_lan",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "auto",
+          "load": 4.9
+        },
+        {
+          "start_ms": 4373,
+          "path_at_start": "relay",
+          "first_command_ms": 5198,
+          "first_picture_ms": 2324,
+          "size": "456x1024",
+          "captures": 1,
+          "watched_s": 12.0,
+          "fps": 20.1,
+          "picture_gap_ms": 334,
+          "second_picture_gap_ms": 328,
+          "input_gap_ms": 465,
+          "round_trip_ms": 461,
+          "commands": 8,
+          "uploads": 2,
+          "hash_errors": 0,
+          "ticks": 22,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 5.3
+        },
+        {
+          "start_ms": 2600,
+          "path_at_start": "direct_lan",
+          "first_command_ms": 2684,
+          "first_picture_ms": 614,
+          "size": "854x1920",
+          "captures": 1,
+          "watched_s": 12.0,
+          "fps": 60.0,
+          "picture_gap_ms": 111,
+          "second_picture_gap_ms": 107,
+          "input_gap_ms": 214,
+          "round_trip_ms": 7,
+          "commands": 11,
+          "uploads": 5,
+          "hash_errors": 0,
+          "ticks": 20,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "direct_lan",
+          "route": {
+            "path": "direct_lan",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "auto",
+          "load": 4.8
+        },
+        {
+          "start_ms": 6965,
+          "path_at_start": "relay",
+          "first_command_ms": 7873,
+          "first_picture_ms": 2013,
+          "size": "456x1024",
+          "captures": 1,
+          "watched_s": 12.0,
+          "fps": 19.2,
+          "picture_gap_ms": 852,
+          "second_picture_gap_ms": 665,
+          "input_gap_ms": 612,
+          "round_trip_ms": 557,
+          "commands": 8,
+          "uploads": 2,
+          "hash_errors": 0,
+          "ticks": 22,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.0
+        }
+      ],
+      "recorded_at": "2026-12-24T15:59:20Z",
+      "commit": "18b777d1b33eceed256d7e50835019a1f0e7233f",
+      "released": "v2.3.0",
+      "released_commit": "c8545c14b10090519ef3f1149c9e25c52de2b502"
+    },
+    {
+      "id": "old-caller",
+      "gate": "every lease starts, shows the picture, answers and carries every command and upload",
+      "phone": "Pixel 9",
+      "runs": 4,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "failed_starts": [],
+      "load_max": 5.1,
+      "spoiled": false,
+      "start_ms_median": 6233.0,
+      "first_command_ms_median": 6528.5,
+      "first_picture_ms_median": 1231.5,
+      "fps_median": 39.8,
+      "round_trip_ms_median": 253.5,
+      "picture_gap_ms_max": 384,
+      "second_picture_gap_ms_max": 305,
+      "input_gap_ms_max": 658,
+      "met": true,
+      "each": [
+        {
+          "start_ms": 4736,
+          "path_at_start": "direct_lan",
+          "first_command_ms": 4826,
+          "first_picture_ms": 602,
+          "size": "854x1920",
+          "captures": 1,
+          "watched_s": 12.0,
+          "fps": 59.6,
+          "picture_gap_ms": 126,
+          "second_picture_gap_ms": 126,
+          "input_gap_ms": 224,
+          "round_trip_ms": 7,
+          "commands": 11,
+          "uploads": 5,
+          "hash_errors": 0,
+          "ticks": 21,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "direct_lan",
+          "route": {
+            "path": "direct_lan",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "auto",
+          "load": 3.9
+        },
+        {
+          "start_ms": 8837,
+          "path_at_start": "relay",
+          "first_command_ms": 9331,
+          "first_picture_ms": 2130,
+          "size": "456x1024",
+          "captures": 1,
+          "watched_s": 12.0,
+          "fps": 20.0,
+          "picture_gap_ms": 384,
+          "second_picture_gap_ms": 305,
+          "input_gap_ms": 566,
+          "round_trip_ms": 500,
+          "commands": 7,
+          "uploads": 3,
+          "hash_errors": 0,
+          "ticks": 22,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.7
+        },
+        {
+          "start_ms": 3959,
+          "path_at_start": "direct_lan",
+          "first_command_ms": 4044,
+          "first_picture_ms": 564,
+          "size": "854x1920",
+          "captures": 1,
+          "watched_s": 12.0,
+          "fps": 59.5,
+          "picture_gap_ms": 130,
+          "second_picture_gap_ms": 128,
+          "input_gap_ms": 211,
+          "round_trip_ms": 7,
+          "commands": 11,
+          "uploads": 5,
+          "hash_errors": 0,
+          "ticks": 21,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "direct_lan",
+          "route": {
+            "path": "direct_lan",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "auto",
+          "load": 4.2
+        },
+        {
+          "start_ms": 7730,
+          "path_at_start": "relay",
+          "first_command_ms": 8231,
+          "first_picture_ms": 1861,
+          "size": "456x1024",
+          "captures": 1,
+          "watched_s": 12.0,
+          "fps": 20.1,
+          "picture_gap_ms": 326,
+          "second_picture_gap_ms": 266,
+          "input_gap_ms": 658,
+          "round_trip_ms": 505,
+          "commands": 7,
+          "uploads": 3,
+          "hash_errors": 0,
+          "ticks": 22,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 5.1
+        }
+      ],
+      "recorded_at": "2026-12-24T16:01:16Z",
+      "commit": "18b777d1b33eceed256d7e50835019a1f0e7233f",
+      "released": "v2.3.0",
+      "released_commit": "c8545c14b10090519ef3f1149c9e25c52de2b502"
+    },
+    {
+      "id": "picture-relay",
+      "gate": "at least 95 % of the pictures a second of the released build in the same session, nothing broken",
+      "phone": "Pixel 9",
+      "runs": 3,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "failed_starts": [],
+      "load_max": 7.2,
+      "spoiled": false,
+      "start_ms_median": 4608,
+      "first_command_ms_median": 5162,
+      "first_picture_ms_median": 2339,
+      "fps_median": 20.1,
+      "round_trip_ms_median": 481,
+      "picture_gap_ms_max": 981,
+      "second_picture_gap_ms_max": 852,
+      "input_gap_ms_max": 1088,
+      "released_build": {
+        "runs": 3,
+        "start_ms_median": 5451,
+        "fps_median": 20.0,
+        "broken_streams": 0
+      },
+      "met": true,
+      "each": [
+        {
+          "start_ms": 7187,
+          "path_at_start": "relay",
+          "first_command_ms": 8254,
+          "first_picture_ms": 1622,
+          "size": "456x1024",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 20.1,
+          "picture_gap_ms": 374,
+          "second_picture_gap_ms": 362,
+          "input_gap_ms": 570,
+          "round_trip_ms": 477,
+          "commands": 9,
+          "uploads": 3,
+          "hash_errors": 0,
+          "ticks": 26,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.5
+        },
+        {
+          "start_ms": 4407,
+          "path_at_start": "relay",
+          "first_command_ms": 4990,
+          "first_picture_ms": 2339,
+          "size": "456x1024",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 20.8,
+          "picture_gap_ms": 951,
+          "second_picture_gap_ms": 517,
+          "input_gap_ms": 597,
+          "round_trip_ms": 481,
+          "commands": 9,
+          "uploads": 3,
+          "hash_errors": 0,
+          "ticks": 26,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 6.2
+        },
+        {
+          "start_ms": 4608,
+          "path_at_start": "relay",
+          "first_command_ms": 5162,
+          "first_picture_ms": 2699,
+          "size": "456x1024",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 17.1,
+          "picture_gap_ms": 981,
+          "second_picture_gap_ms": 852,
+          "input_gap_ms": 1088,
+          "round_trip_ms": 518,
+          "commands": 8,
+          "uploads": 3,
+          "hash_errors": 0,
+          "ticks": 26,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 6.3
+        }
+      ],
+      "released_build_each": [
+        {
+          "start_ms": 5451,
+          "path_at_start": "relay",
+          "first_command_ms": 6233,
+          "first_picture_ms": 2330,
+          "size": "456x1024",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 20.0,
+          "picture_gap_ms": 384,
+          "second_picture_gap_ms": 357,
+          "input_gap_ms": 466,
+          "round_trip_ms": 468,
+          "commands": 10,
+          "uploads": 3,
+          "hash_errors": 0,
+          "ticks": 26,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.6
+        },
+        {
+          "start_ms": 5125,
+          "path_at_start": "relay",
+          "first_command_ms": 5830,
+          "first_picture_ms": 1788,
+          "size": "456x1024",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 19.9,
+          "picture_gap_ms": 407,
+          "second_picture_gap_ms": 347,
+          "input_gap_ms": 513,
+          "round_trip_ms": 519,
+          "commands": 9,
+          "uploads": 2,
+          "hash_errors": 0,
+          "ticks": 26,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 6.8
+        },
+        {
+          "start_ms": 7272,
+          "path_at_start": "relay",
+          "first_command_ms": 7886,
+          "first_picture_ms": 1975,
+          "size": "456x1024",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 20.5,
+          "picture_gap_ms": 435,
+          "second_picture_gap_ms": 338,
+          "input_gap_ms": 663,
+          "round_trip_ms": 519,
+          "commands": 9,
+          "uploads": 2,
+          "hash_errors": 0,
+          "ticks": 26,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 7.2
+        }
+      ],
+      "recorded_at": "2026-12-24T16:04:39Z",
+      "commit": "18b777d1b33eceed256d7e50835019a1f0e7233f",
+      "released": "v2.3.0",
+      "released_commit": "c8545c14b10090519ef3f1149c9e25c52de2b502"
+    },
+    {
+      "id": "picture-direct",
+      "gate": "at least 95 % of the pictures a second of the released build in the same session, nothing broken",
+      "phone": "Pixel 9",
+      "runs": 3,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "failed_starts": [],
+      "load_max": 6.0,
+      "spoiled": false,
+      "start_ms_median": 4227,
+      "first_command_ms_median": 4321,
+      "first_picture_ms_median": 636,
+      "fps_median": 59.7,
+      "round_trip_ms_median": 9,
+      "picture_gap_ms_max": 124,
+      "second_picture_gap_ms_max": 117,
+      "input_gap_ms_max": 210,
+      "released_build": {
+        "runs": 3,
+        "start_ms_median": 4125,
+        "fps_median": 59.7,
+        "broken_streams": 0
+      },
+      "met": true,
+      "each": [
+        {
+          "start_ms": 3924,
+          "path_at_start": "direct_lan",
+          "first_command_ms": 4012,
+          "first_picture_ms": 613,
+          "size": "854x1920",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 59.6,
+          "picture_gap_ms": 124,
+          "second_picture_gap_ms": 116,
+          "input_gap_ms": 202,
+          "round_trip_ms": 9,
+          "commands": 14,
+          "uploads": 6,
+          "hash_errors": 0,
+          "ticks": 24,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "direct_lan",
+          "route": {
+            "path": "direct_lan",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "direct",
+          "load": 5.7
+        },
+        {
+          "start_ms": 4239,
+          "path_at_start": "direct_lan",
+          "first_command_ms": 4345,
+          "first_picture_ms": 636,
+          "size": "854x1920",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 59.7,
+          "picture_gap_ms": 117,
+          "second_picture_gap_ms": 110,
+          "input_gap_ms": 209,
+          "round_trip_ms": 8,
+          "commands": 14,
+          "uploads": 6,
+          "hash_errors": 0,
+          "ticks": 25,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "direct_lan",
+          "route": {
+            "path": "direct_lan",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "direct",
+          "load": 6.0
+        },
+        {
+          "start_ms": 4227,
+          "path_at_start": "direct_lan",
+          "first_command_ms": 4321,
+          "first_picture_ms": 680,
+          "size": "854x1920",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 59.7,
+          "picture_gap_ms": 120,
+          "second_picture_gap_ms": 117,
+          "input_gap_ms": 210,
+          "round_trip_ms": 9,
+          "commands": 14,
+          "uploads": 6,
+          "hash_errors": 0,
+          "ticks": 25,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "direct_lan",
+          "route": {
+            "path": "direct_lan",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "direct",
+          "load": 4.8
+        }
+      ],
+      "released_build_each": [
+        {
+          "start_ms": 4381,
+          "path_at_start": "direct_lan",
+          "first_command_ms": 4463,
+          "first_picture_ms": 664,
+          "size": "854x1920",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 59.7,
+          "picture_gap_ms": 131,
+          "second_picture_gap_ms": 120,
+          "input_gap_ms": 194,
+          "round_trip_ms": 7,
+          "commands": 14,
+          "uploads": 7,
+          "hash_errors": 0,
+          "ticks": 25,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "direct_lan",
+          "route": {
+            "path": "direct_lan",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "direct",
+          "load": 4.6
+        },
+        {
+          "start_ms": 4027,
+          "path_at_start": "direct_lan",
+          "first_command_ms": 4158,
+          "first_picture_ms": 556,
+          "size": "854x1920",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 59.7,
+          "picture_gap_ms": 146,
+          "second_picture_gap_ms": 114,
+          "input_gap_ms": 218,
+          "round_trip_ms": 8,
+          "commands": 14,
+          "uploads": 6,
+          "hash_errors": 0,
+          "ticks": 25,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "direct_lan",
+          "route": {
+            "path": "direct_lan",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "direct",
+          "load": 4.9
+        },
+        {
+          "start_ms": 4125,
+          "path_at_start": "direct_lan",
+          "first_command_ms": 4221,
+          "first_picture_ms": 599,
+          "size": "854x1920",
+          "captures": 1,
+          "watched_s": 15.0,
+          "fps": 59.4,
+          "picture_gap_ms": 121,
+          "second_picture_gap_ms": 117,
+          "input_gap_ms": 211,
+          "round_trip_ms": 6,
+          "commands": 14,
+          "uploads": 6,
+          "hash_errors": 0,
+          "ticks": 25,
+          "broken": [],
+          "exit": 0,
+          "path_at_end": "direct_lan",
+          "route": {
+            "path": "direct_lan",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "direct",
+          "load": 4.7
+        }
+      ],
+      "recorded_at": "2026-12-24T16:07:19Z",
+      "commit": "18b777d1b33eceed256d7e50835019a1f0e7233f",
+      "released": "v2.3.0",
+      "released_commit": "c8545c14b10090519ef3f1149c9e25c52de2b502"
+    },
+    {
+      "id": "relay-start",
+      "gate": "the median start is at most 5 % later than that of the released build in the same session, every lease starts",
+      "phone": "Pixel 9",
+      "runs": 20,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "failed_starts": [
+        "claim: broker_unreachable"
+      ],
+      "load_max": 6.7,
+      "spoiled": false,
+      "start_ms_median": 5712.5,
+      "first_command_ms_median": 6271.5,
+      "released_build": {
+        "runs": 20,
+        "start_ms_median": 6191.0,
+        "fps_median": null,
+        "broken_streams": 0,
+        "slow_starts": 15
+      },
+      "slow_start_over_ms": 5466,
+      "slow_starts": 12,
+      "met": false,
+      "each": [
+        {
+          "start_ms": 12401,
+          "path_at_start": "relay",
+          "first_command_ms": 12923,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.3
+        },
+        {
+          "start_ms": 5637,
+          "path_at_start": "relay",
+          "first_command_ms": 6137,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.7
+        },
+        {
+          "start_ms": 4913,
+          "path_at_start": "relay",
+          "first_command_ms": 5448,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.1
+        },
+        {
+          "start_ms": 5788,
+          "path_at_start": "relay",
+          "first_command_ms": 6451,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.8
+        },
+        {
+          "start_ms": 4591,
+          "path_at_start": "relay",
+          "first_command_ms": 5417,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 6.1
+        },
+        {
+          "start_ms": 4402,
+          "path_at_start": "relay",
+          "first_command_ms": 4915,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 6.1
+        },
+        {
+          "start_ms": 3966,
+          "path_at_start": "relay",
+          "first_command_ms": 4632,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 5.7
+        },
+        {
+          "start_ms": 5817,
+          "path_at_start": "relay",
+          "first_command_ms": 6312,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 6.7
+        },
+        {
+          "start_ms": 4249,
+          "path_at_start": "relay",
+          "first_command_ms": 4735,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 5.7
+        },
+        {
+          "start_ms": 4650,
+          "path_at_start": "relay",
+          "first_command_ms": 5660,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 5.5
+        },
+        {
+          "start_ms": 4734,
+          "path_at_start": "relay",
+          "first_command_ms": 5288,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.2
+        },
+        {
+          "start_ms": 4229,
+          "path_at_start": "relay",
+          "first_command_ms": 4698,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.6
+        },
+        {
+          "start_ms": 5606,
+          "path_at_start": "relay",
+          "first_command_ms": 6231,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.7
+        },
+        {
+          "start_ms": 6466,
+          "path_at_start": "relay",
+          "first_command_ms": 7053,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.5
+        },
+        {
+          "start_ms": 8353,
+          "path_at_start": "relay",
+          "first_command_ms": 8808,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.0
+        },
+        {
+          "start_ms": 7820,
+          "path_at_start": "relay",
+          "first_command_ms": 8304,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.1
+        },
+        {
+          "start_ms": 5897,
+          "path_at_start": "relay",
+          "first_command_ms": 6858,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.3
+        },
+        {
+          "start_ms": 8074,
+          "path_at_start": "relay",
+          "first_command_ms": 8604,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.3
+        },
+        {
+          "start_ms": 8144,
+          "path_at_start": "relay",
+          "first_command_ms": 8704,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.9
+        },
+        {
+          "start_ms": 6086,
+          "path_at_start": "relay",
+          "first_command_ms": 6818,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.9
+        }
+      ],
+      "released_build_each": [
+        {
+          "start_ms": 7112,
+          "path_at_start": "relay",
+          "first_command_ms": 7619,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.1
+        },
+        {
+          "start_ms": 4345,
+          "path_at_start": "relay",
+          "first_command_ms": 4974,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.4
+        },
+        {
+          "start_ms": 5595,
+          "path_at_start": "relay",
+          "first_command_ms": 6154,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.9
+        },
+        {
+          "start_ms": 4571,
+          "path_at_start": "relay",
+          "first_command_ms": 5333,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 5.5
+        },
+        {
+          "start_ms": 5840,
+          "path_at_start": "relay",
+          "first_command_ms": 6313,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 5.4
+        },
+        {
+          "start_ms": 5660,
+          "path_at_start": "relay",
+          "first_command_ms": 6263,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 6.0
+        },
+        {
+          "start_ms": 4736,
+          "path_at_start": "relay",
+          "first_command_ms": 5409,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 5.6
+        },
+        {
+          "start_ms": 4934,
+          "path_at_start": "relay",
+          "first_command_ms": 5537,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 6.2
+        },
+        {
+          "start_ms": 5970,
+          "path_at_start": "relay",
+          "first_command_ms": 7069,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 5.0
+        },
+        {
+          "start_ms": 5647,
+          "path_at_start": "relay",
+          "first_command_ms": 6199,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.6
+        },
+        {
+          "start_ms": 6412,
+          "path_at_start": "relay",
+          "first_command_ms": 6934,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.0
+        },
+        {
+          "start_ms": 4989,
+          "path_at_start": "relay",
+          "first_command_ms": 5488,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.4
+        },
+        {
+          "start_ms": 7664,
+          "path_at_start": "relay",
+          "first_command_ms": 8424,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.8
+        },
+        {
+          "start_ms": 7418,
+          "path_at_start": "relay",
+          "first_command_ms": 8115,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.1
+        },
+        {
+          "start_ms": 7490,
+          "path_at_start": "relay",
+          "first_command_ms": 7989,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.1
+        },
+        {
+          "start_ms": 6896,
+          "path_at_start": "relay",
+          "first_command_ms": 7413,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 4.4
+        },
+        {
+          "start_ms": 9055,
+          "path_at_start": "relay",
+          "first_command_ms": 9643,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.9
+        },
+        {
+          "start_ms": 7895,
+          "path_at_start": "relay",
+          "first_command_ms": 8983,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.2
+        },
+        {
+          "start_ms": 8293,
+          "path_at_start": "relay",
+          "first_command_ms": 8786,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.6
+        },
+        {
+          "start_ms": 8032,
+          "path_at_start": "relay",
+          "first_command_ms": 8865,
+          "broken": [],
+          "hash_errors": 0,
+          "exit": 0,
+          "path_at_end": "relay",
+          "route": {
+            "path": "relay",
+            "epoch": 1,
+            "reconnects": 0,
+            "switches": 0
+          },
+          "transport": "relay",
+          "load": 3.6
+        }
+      ],
+      "recorded_at": "2026-12-24T16:14:43Z",
+      "commit": "18b777d1b33eceed256d7e50835019a1f0e7233f",
+      "released": "v2.3.0",
+      "released_commit": "c8545c14b10090519ef3f1149c9e25c52de2b502",
+      "cause": "One start of 21 of this build ended with broker_unreachable; the median is 8 % earlier than that of v2.3.0, 5.7 s against 6.2 s. The cause of that failure is not proven: only the code was kept, not the message, and the phase it failed in is not known. It took about 24 s (the ssh log of the lending Mac), so it was not a connection that failed at once. The time fits the 20 s that a lease has for the relay to come up, after the steps before it. One mechanism that fits was found in the code of both builds: a room socket whose request the broker never answered was dialed again only after 20 s, so that one such request of the six ended the start. In 200 simulated starts of either build with one request of eight unanswered 109 failed. That requests do get lost was seen: in 40 minutes of bare WebSocket probes an hour later 52 of 280 from the borrowing Mac failed and none of 300 from the lending Mac at the same time, through the same broker. The trouble is on the borrowing Mac's side then; which part of its way is at fault was not isolated. In 60 starts each over the deployed broker, in turn, neither build failed, and 17 of each took over 5 s, 31 of these 34 in the same two periods of about three minutes. The probes that ran during the second of these periods did not fail, so its cause is open.",
+      "follow_up": "Fixed after the session: the first unanswered request is given up after 5 s and made again (internal/roomroute, TestARequestWithoutAnAnswerIsMadeAgain); of the same simulated starts 1 of 200 fails. Not measured on the phone again. To find the cause if it happens again, keep the message of the failed claim. Open: the wait for the answer to the first request of a claim (/v1/lend) has no limit; a socket that opens and then stays silent is replaced after 5 s, and starts after it took up to 18.7 s in the simulation."
+    }
+  ],
+  "causes": {
+    "relay_start": {
+      "deployed_broker_emulator": {
+        "pairs": 60,
+        "new": {
+          "median_ms": 2877,
+          "max_ms": 10583,
+          "over_5_s": 17,
+          "failed": 0,
+          "median_outside_the_slow_periods_ms": 2785
+        },
+        "v2.3.0": {
+          "median_ms": 3464,
+          "max_ms": 13359,
+          "over_5_s": 17,
+          "failed": 0,
+          "median_outside_the_slow_periods_ms": 3315
+        },
+        "slow_periods_utc": [
+          "16:31:42 to 16:35:00",
+          "16:41:49 to 16:44:13"
+        ],
+        "slow_starts_inside_the_slow_periods": "31 of 34"
+      },
+      "bare_websockets": {
+        "setup": "two room sockets of one program and four echoes between them, every 8 s for 40 minutes, from both Macs at once",
+        "borrowing_mac": {
+          "probes": 280,
+          "failed": 52,
+          "slow_or_failed": 94
+        },
+        "lending_mac": {
+          "probes": 300,
+          "failed": 0,
+          "slow_or_failed": 16
+        },
+        "from_17:02:30_to_17:12_utc": {
+          "borrowing_mac": {
+            "probes": 59,
+            "failed": 27,
+            "slow_or_failed": 43
+          },
+          "lending_mac": {
+            "probes": 71,
+            "failed": 0,
+            "slow_or_failed": 2
+          }
+        },
+        "echoes_in_quiet_time": {
+          "borrowing_mac": {
+            "median_s": 0.3,
+            "p90_s": 0.33,
+            "p99_s": 0.51,
+            "over_twice_the_median": "0.5 %"
+          },
+          "lending_mac": {
+            "median_s": 0.23,
+            "p90_s": 0.54,
+            "p99_s": 1.04,
+            "over_twice_the_median": "23 %"
+          }
+        },
+        "slow_means": "a step took more than 1.2 s",
+        "during_the_second_slow_period": "18 probes from each Mac, none failed"
+      },
+      "simulated_starts": {
+        "setup": "200 starts each of the lease transport alone through a real broker; not kept as a test. no fault; one of eight requests never answered; one of eight sockets opens and stays silent",
+        "one_request_unanswered": {
+          "v2.3.0": {
+            "started": 91,
+            "of": 200,
+            "median_ms": 1030,
+            "p90_ms": 1043,
+            "max_ms": 1052
+          },
+          "before_the_fix": {
+            "started": 91,
+            "of": 200,
+            "median_ms": 844,
+            "p90_ms": 856,
+            "max_ms": 859
+          },
+          "after_the_fix": {
+            "started": 199,
+            "of": 200,
+            "median_ms": 6104,
+            "p90_ms": 11400,
+            "max_ms": 18103
+          }
+        },
+        "one_socket_silent": {
+          "v2.3.0": {
+            "started": 153,
+            "of": 200,
+            "median_ms": 1031,
+            "p90_ms": 7230,
+            "max_ms": 13640
+          },
+          "before_the_fix": {
+            "started": 193,
+            "of": 200,
+            "median_ms": 7043,
+            "p90_ms": 17844,
+            "max_ms": 18109
+          },
+          "after_the_fix": {
+            "started": 194,
+            "of": 200,
+            "median_ms": 7045,
+            "p90_ms": 17866,
+            "max_ms": 18695
+          }
+        },
+        "no_fault": {
+          "v2.3.0": {
+            "started": 200,
+            "of": 200,
+            "median_ms": 1031,
+            "p90_ms": 1031,
+            "max_ms": 1042
+          },
+          "before_the_fix": {
+            "started": 200,
+            "of": 200,
+            "median_ms": 845,
+            "p90_ms": 852,
+            "max_ms": 856
+          },
+          "after_the_fix": {
+            "started": 200,
+            "of": 200,
+            "median_ms": 847,
+            "p90_ms": 854,
+            "max_ms": 862
+          }
+        },
+        "note": "the times are of the starts that came up"
+      }
+    },
+    "relay_picture_gaps": {
+      "setup": "whole leases over a simulated relay, default setting, 12 leases of 20 s each build and line; the longest wait for a picture in ms, median and longest of the leases",
+      "rows": [
+        {
+          "line": "steady",
+          "new": [
+            59,
+            60
+          ],
+          "v2.3.0": [
+            55,
+            60
+          ]
+        },
+        {
+          "line": "standing still for about 0.3 s now and then",
+          "new": [
+            500,
+            803
+          ],
+          "v2.3.0": [
+            503,
+            806
+          ]
+        },
+        {
+          "line": "standing still for about 0.8 s now and then",
+          "new": [
+            1542,
+            2930
+          ],
+          "v2.3.0": [
+            1356,
+            1718
+          ]
+        },
+        {
+          "line": "200 KB/s with transfers",
+          "new": [
+            270,
+            396
+          ],
+          "v2.3.0": [
+            269,
+            358
+          ]
+        },
+        {
+          "line": "300 KB/s with transfers",
+          "new": [
+            62,
+            62
+          ],
+          "v2.3.0": [
+            62,
+            62
+          ]
+        },
+        {
+          "line": "400 KB/s with transfers, standing still for about 0.3 s now and then",
+          "new": [
+            501,
+            887
+          ],
+          "v2.3.0": [
+            504,
+            746
+          ]
+        }
+      ],
+      "emulator": {
+        "setup": "leases on an emulator in turn, default setting, 400 ms there and back, load of this Mac 7 to 52; the longest wait for a picture in ms. Of the leases that ran to the end; one was ended by the clean-up when the first round was stopped",
+        "new": [
+          61,
+          62,
+          64,
+          65,
+          79,
+          96,
+          97,
+          111,
+          136,
+          137,
+          141,
+          142,
+          146,
+          147,
+          155,
+          191,
+          214,
+          217,
+          295,
+          333,
+          506,
+          512,
+          602
+        ],
+        "v2.3.0": [
+          59,
+          63,
+          65,
+          65,
+          74,
+          78,
+          85,
+          85,
+          105,
+          119,
+          139,
+          140,
+          142,
+          142,
+          142,
+          158,
+          167,
+          209,
+          234,
+          245,
+          291,
+          346
+        ],
+        "median": [
+          142,
+          139.5
+        ]
+      },
+      "note": "one round of 12 leases; a second round was stopped and is not used",
+      "waits_over_400_ms_a_lease": {
+        "standing still for about 0.3 s": {
+          "new": 5.08,
+          "v2.3.0": 5.0
+        },
+        "standing still for about 0.8 s": {
+          "new": 11.58,
+          "v2.3.0": 11.75
+        }
+      }
+    },
+    "drag_at_60_asked": {
+      "setup": "the simulated phone of TestRelayPicture, 8 leases of 10 drags each",
+      "steady_fps": 39.9,
+      "as_uneven_as_between_the_macs_fps": 35.3,
+      "as_uneven_as_to_the_broker_fps": 29.8,
+      "simulated_phone_draws": "once for each move, which a real phone does not",
+      "each": {
+        "steady": [
+          39.9,
+          39.9,
+          39.9,
+          39.9,
+          39.6,
+          39.9,
+          39.9,
+          39.9
+        ],
+        "as_uneven_as_between_the_macs": [
+          35.3,
+          35.5,
+          38.7,
+          34.4,
+          35.2,
+          35,
+          35,
+          35.5
+        ],
+        "as_uneven_as_to_the_broker": [
+          31.2,
+          22.3,
+          28.6,
+          26.3,
+          30.9,
+          36.1,
+          33.8,
+          28.6
+        ]
+      },
+      "emulator": {
+        "relay-400ms": [
+          52.5,
+          38.7,
+          39.3
+        ],
+        "deployed": [
+          39.3
+        ],
+        "relay that stands still for 0.2 to 0.8 s every 2 s": [
+          47.3,
+          22.4,
+          27.8,
+          21.4,
+          19.2,
+          23.0
+        ]
+      }
+    }
+  },
+  "load": {
+    "recorded_at": "2026-12-24T18:00:53Z",
+    "commit": "ba2aaeb653a67310235d277a83d2802d5ca07dac",
+    "race": true,
+    "load": [
+      6.4,
+      14.3
+    ],
+    "gomaxprocs": 2,
+    "times_judged": false
+  },
+  "load_tests": [
+    {
+      "id": "TestAHeldBackWriterIsLetGo",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestCloseDoesNotWaitForAStalledRoute",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestLabWrongCallerKey",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestLeavingConfirmsTheTerminalMessage",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestLendGUIUnattendedPickerEndToEnd",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestLendOfferOneCommandEveryDeviceKind",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestOwnerStopIsHeardAfterTheDataEnds",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestReentry",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestScreenLaneDirectEndToEndAndBarrier",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestScreenServeIOSUnconfirmedTeardownParksWDACleanupAndUnparkRecovers",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestStreamOutlivesEveryRoute",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestV100MatrixA3VirtualDeviceMutexRaceTable",
+      "runs": 20,
+      "failures": 0
+    }
+  ],
+  "first_run": {
+    "commit": "ba2aaeb653a67310235d277a83d2802d5ca07dac",
+    "what": "the full run was begun on this commit and stopped after its third suite, because tests of it had to be repaired",
+    "suites": [
+      {
+        "id": "quic-patch",
+        "exit": 0,
+        "seconds": 21,
+        "load": [
+          14.3,
+          12.3
+        ],
+        "recorded_at": "2026-12-24T18:01:16Z"
+      },
+      {
+        "id": "gate",
+        "exit": 2,
+        "seconds": 1123,
+        "load": [
+          12.3,
+          6.4
+        ],
+        "recorded_at": "2026-12-24T18:19:59Z"
+      },
+      {
+        "id": "all-tests",
+        "exit": 1,
+        "seconds": 1418,
+        "load": [
+          6.4,
+          12.6
+        ],
+        "recorded_at": "2026-12-24T18:43:37Z"
+      }
+    ],
+    "failed": [
+      "TestLendOfferHoldsNoCallerDescriptor",
+      "TestScreenServeDetachWithUI",
+      "TestScreenServeDetachHonorsWait",
+      "TestRegressionS1_1HeldSimctlLaunchStopKillsIndependentRunnerBeforeRevokeReturns",
+      "TestLendOfferOneCommandEveryDeviceKind"
+    ],
+    "cause": "four of the five wrote new programs and timed their first run. macOS asks Apple about each new program and holds it back for 3 s when there is no answer: during the first gate 65 of 1227 such looks took over 2.5 s, against 1 of about 1700 before 08:44 the same day. The fifth, TestScreenServeDetachHonorsWait, waited for a slot to be free that the next in line may take at once; it failed since the tests build the command with the race detector.",
+    "repair": "1f61a7b: a new program is run once before its time counts, and the test waits for the lease that ends. No bound was changed."
+  }
+}
