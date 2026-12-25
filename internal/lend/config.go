@@ -199,8 +199,8 @@ func (c *IOSWDAConfig) EffectiveWDAVersion() string {
 	return c.WDAVersion
 }
 
-// EffectiveGeneration returns the committed build generation ID, or "" for
-// configs predating the generation field.
+// EffectiveGeneration returns the committed build generation ID, or "" when no
+// build was committed.
 func (c *IOSWDAConfig) EffectiveGeneration() string {
 	if c == nil {
 		return ""
