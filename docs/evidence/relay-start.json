@@ -334,5 +334,16 @@
   "runs": 600,
   "links_burnt": 0,
   "leases_per_link_max": 1
+ },
+ "gate": {
+  "command": "make gate",
+  "commit": "3bc912ae5d12b1b46b25dc891ee6b953bf29b860",
+  "exit": 0,
+  "took_s": 2370,
+  "at": "2026-12-25T05:16:15Z"
+ },
+ "field": {
+  "measured": false,
+  "deferred_reason": "No start was measured on a phone here. est9 put the phone session off on 2026-12-24: one session after ds-perf-pack will cover both. `python3 -I scripts/record-relay-start.py record field` records it."
  }
 }
