@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -199,4 +200,82 @@ func TestAFirstPacketWrittenLateIsSentAndRepeated(t *testing.T) {
 			return
 		}
 	}
+}
+
+// A lease may connect before its terms are there. It is no lease before both
+// sides have them: a Caller that has its own waits for the Host's answer.
+func TestBeginMakesNoLeaseBeforeTheTerms(t *testing.T) {
+	t.Parallel()
+	var (
+		terms lend.LeaseTerms
+		links atomic.Int32
+	)
+	p := newPair(t, lend.TransportRelay, func(cfg *Config) {
+		terms = cfg.LeaseTerms
+		cfg.PeerKey, cfg.LeaseTerms = pinned(terms.Ticket, cfg.Caller), lend.LeaseTerms{}
+	})
+	for _, c := range []*Conn{p.caller, p.host} {
+		c.Begin()
+		c.Begin() // once
+	}
+	for _, c := range []*Conn{p.caller, p.host} {
+		select {
+		case <-c.connected:
+		case <-time.After(hang):
+			t.Fatal("the connections wait for the terms")
+		}
+		if c.connectErr != nil {
+			t.Fatal(c.connectErr)
+		}
+	}
+	other := *terms.Ticket
+	other.HostPubKey, other.CallerIDPub = other.CallerIDPub, other.HostPubKey
+	if err := p.host.Grant(lend.LeaseTerms{Ticket: &other}); err == nil {
+		t.Fatal("the Host took terms for another Caller")
+	}
+	if err := p.caller.Grant(terms); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), hang)
+	defer cancel()
+	callerErr := make(chan error, 1)
+	go func() { callerErr <- p.caller.Handshake(ctx) }()
+	select {
+	case err := <-callerErr:
+		t.Fatalf("the Caller has a lease (%v) without the Host's terms", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	terms.OnLink = func(lend.LinkStatus) { links.Add(1) }
+	if err := p.host.Grant(terms); err != nil {
+		t.Fatal(err)
+	}
+	if links.Load() == 0 {
+		t.Error("nobody told the Host's side of the route that serves")
+	}
+	if err := p.host.Grant(terms); err == nil {
+		t.Error("the terms changed")
+	}
+	if err := p.host.Handshake(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-callerErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Without its terms a lease can only end.
+func TestALeaseWithoutTermsEnds(t *testing.T) {
+	t.Parallel()
+	p := newPair(t, lend.TransportRelay, func(cfg *Config) {
+		cfg.PeerKey, cfg.LeaseTerms = pinned(cfg.Ticket, cfg.Caller), lend.LeaseTerms{}
+	})
+	p.caller.Begin()
+	if err := p.caller.Handshake(context.Background()); err == nil {
+		t.Fatal("a handshake without terms succeeded")
+	}
+	p.host.Begin()
+	if err := p.host.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p.host.Begin() // after the end: nothing
 }

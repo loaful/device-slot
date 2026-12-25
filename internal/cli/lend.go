@@ -1687,6 +1687,7 @@ func hostLendWorkerConfig(env *registry.Env, stateDir string, cfg lend.Config, a
 		TURNCredential:    turnCred,
 		Direct:            directProviderFor(env),
 		OpenLease:         openLease,
+		OpenRelay:         svc.relayOpener(),
 		DiscoverDevices: func(dctx context.Context, p lend.PlatformFilter) ([]lend.DeviceOption, error) {
 			return discoverLendDevices(dctx, env, cfg, adbPort, p)
 		},

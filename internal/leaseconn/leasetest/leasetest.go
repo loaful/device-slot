@@ -109,7 +109,7 @@ func (l *Lease) Connect(t testing.TB, o Options) (caller, host *leaseconn.Conn) 
 	}
 	side := func(isCaller bool, key ed25519.PrivateKey) *leaseconn.Conn {
 		cfg := leaseconn.Config{Room: noRoom{}, LeaseConfig: lend.LeaseConfig{
-			Caller: isCaller, Transport: mode, Ticket: l.Ticket, Key: key, Secret: l.Secret,
+			Caller: isCaller, Transport: mode, Key: key, Secret: l.Secret, LeaseTerms: lend.LeaseTerms{Ticket: l.Ticket},
 		}}
 		if o.Relay != nil {
 			link := &o.Relay.Host

@@ -108,6 +108,14 @@ type roundResult struct {
 // binding, a fence, a deadline, a policy) ends the lease.
 func Negotiate(ctx context.Context, p NegotiateParams) (Negotiated, error) {
 	n := &negotiation{p: p, start: time.Now()}
+	if p.Boot != nil {
+		defer func() { // unless it was taken over
+			if p.Boot.begun != nil {
+				_ = p.Boot.begun.Close()
+				p.Boot.begun = nil
+			}
+		}()
+	}
 	if p.Boot == nil || p.Boot.Grant == nil || p.Boot.Grant.Ticket == nil || p.Boot.Signaling == nil || p.Open == nil {
 		return n.failed(tunnel.PhaseSignaling, envelope.New(envelope.CodeInvalidInput, "path negotiation requires a completed bootstrap"))
 	}
@@ -135,7 +143,12 @@ func Negotiate(ctx context.Context, p NegotiateParams) (Negotiated, error) {
 		return n.failed(tunnel.PhaseSignaling, n.expired())
 	}
 	var err error
-	if n.lease, err = p.Open(n.leaseConfig()); err != nil {
+	if cfg := n.leaseConfig(); p.Boot.begun == nil {
+		n.lease, err = p.Open(cfg)
+	} else if err = p.Boot.begun.Grant(cfg.LeaseTerms); err == nil {
+		n.lease, p.Boot.begun = p.Boot.begun, nil
+	}
+	if err != nil {
 		return n.failed(tunnel.PhaseSignaling, err)
 	}
 	keepLease := false
@@ -353,10 +366,12 @@ func readSignaling(ctx context.Context, s *SignalingConn, remote chan<- PathCand
 func (n *negotiation) leaseConfig() LeaseConfig {
 	p := n.p
 	cfg := LeaseConfig{
-		Caller: n.caller, Transport: n.mode, Ticket: n.tk, Key: p.Key, Secret: p.Boot.Secret,
-		Broker: p.Broker, HTTPClient: p.HTTPClient,
-		CheckFence: p.CheckFence, CheckCtlFence: p.CheckCtlFence,
-		Now: p.Now, OnLink: p.OnLink, OnBootPhase: p.OnBootPhase,
+		Caller: n.caller, Transport: n.mode, Key: p.Key, Secret: p.Boot.Secret,
+		Broker: p.Broker, HTTPClient: p.HTTPClient, Now: p.Now,
+		LeaseTerms: LeaseTerms{
+			Ticket: n.tk, CheckFence: p.CheckFence, CheckCtlFence: p.CheckCtlFence,
+			OnLink: p.OnLink, OnBootPhase: p.OnBootPhase,
+		},
 	}
 	if p.LeaseDL != nil {
 		cfg.CheckDeadline = p.LeaseDL.Check
@@ -397,6 +412,9 @@ func (n *negotiation) leaseConfig() LeaseConfig {
 // useRoom lets the relay in on this side.
 func (n *negotiation) useRoom(why tunnel.FallbackReason) {
 	n.roomAt, n.reason = time.Now(), why
+	if n.mode == TransportRelay { // which had the relay from the start
+		n.roomAt = n.lease.Timing().Opened
+	}
 	n.lease.UseRoom()
 }
 

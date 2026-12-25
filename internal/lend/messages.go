@@ -657,6 +657,7 @@ type GrantSpec struct {
 	OwnerTransport TransportMode // optional; defaults to TransportAuto
 	OwnerSTUN      *bool         // optional; defaults to true
 	DeviceProps    map[string]string
+	HostKey        ed25519.PrivateKey // of the lease; empty: a fresh one
 }
 
 func resolveGrantPlatformKind(platform, kind, serial string) (string, string, error) {
@@ -740,6 +741,9 @@ func buildSignedGrant(req Request, reqHash []byte, spec GrantSpec) (*Grant, ed25
 	hostPub, hostPriv, hostEphPriv, err := mintHostGrantKeys()
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if len(spec.HostKey) == ed25519.PrivateKeySize {
+		hostPriv, hostPub = spec.HostKey, spec.HostKey.Public().(ed25519.PublicKey)
 	}
 
 	hostID := spec.HostID

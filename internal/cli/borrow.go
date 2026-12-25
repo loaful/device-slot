@@ -1139,11 +1139,12 @@ func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr 
 		}
 		return registry.Result{}, err
 	}
-	defer bootRes.Signaling.Close()
+	defer bootRes.Close()
 
 	run := callerGrantedRun{
 		command:       "borrow.run",
 		boot:          bootRes,
+		open:          openLease,
 		secret:        sec,
 		broker:        canonBroker,
 		stunURI:       stunURI,
@@ -1172,6 +1173,7 @@ func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr 
 type callerGrantedRun struct {
 	command       string // envelope meta command of the hold envelope
 	boot          *lend.BootstrapResult
+	open          lend.LeaseOpener
 	secret        *lend.CallerSecret
 	broker        string
 	httpClient    *http.Client // of the room; nil in production
@@ -1229,7 +1231,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		Key:              r.secret.CallerPriv,
 		Broker:           r.broker,
 		HTTPClient:       r.httpClient,
-		Open:             openLease,
+		Open:             r.open,
 		Direct:           directProviderFor(env),
 		STUNURI:          r.stunURI,
 		DisableSTUN:      r.noSTUN,

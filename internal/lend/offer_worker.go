@@ -337,6 +337,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 			Slot: serial, Serial: serial, Executor: "lend", LeaseID: res.leaseID, Fence: res.fence,
 			Rights: terms.Rights, TTL: terms.TTL, IssuedAt: res.startedAt,
 			OwnerTransport: wc.effectiveTransport(), OwnerSTUN: &ownerSTUN, DeviceProps: props,
+			HostKey: sec.OfferPriv,
 		})
 		if gerr != nil {
 			return ProviderDecision{}, gerr
@@ -357,6 +358,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		conn := WSToNetConn(sigCtx, ws)
 		bootRes, err = RunOfferBootstrap(waitCtx, conn, sec, ProviderBootstrapOptions{
 			Now: wc.now, HandshakeTimeout: wc.HandshakeTimeout, AcceptTimeout: wc.AcceptTimeout,
+			OpenRelay: wc.relayOpener(), HTTPClient: wc.HTTPClient,
 		}, picker)
 		if err == nil {
 			break
@@ -402,7 +404,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 	}
 	defer func() {
 		if bootRes.Signaling != nil {
-			_ = bootRes.Signaling.Close()
+			_ = bootRes.Close()
 		} else {
 			closeBoot()
 		}
