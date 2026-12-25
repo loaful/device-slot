@@ -4,6 +4,7 @@
 // Nothing in it is a UIKit animation: WebDriverAgent would wait for one to end
 // before it taps.
 import UIKit
+import notify
 
 final class Band: UIView {
   private var lit = false
@@ -23,6 +24,9 @@ final class Scene: UIViewController {
   private let band = Band()
   private var period: CGFloat = 1
   private var began = CACurrentMediaTime()
+  private var link: CADisplayLink?
+  private var landscape = false
+  override var supportedInterfaceOrientations: UIInterfaceOrientationMask { landscape ? .landscapeRight : .portrait }
 
   override func viewDidLoad() {
     super.viewDidLoad()
@@ -49,6 +53,26 @@ final class Scene: UIViewController {
     feed.contentSize = CGSize(width: view.bounds.width, height: CGFloat(count) * height)
     let link = CADisplayLink(target: self, selector: #selector(tick))
     link.add(to: .main, forMode: .common)
+    self.link = link
+    // `simctl spawn <udid> notifyutil -p com.loaful.device-slot.scene.<what>`
+    on("still") { $0.link?.isPaused = true }
+    on("move") { $0.link?.isPaused = false }
+    on("rotate") { scene in
+      scene.landscape.toggle()
+      scene.setNeedsUpdateOfSupportedInterfaceOrientations()
+      scene.view.window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: scene.supportedInterfaceOrientations))
+    }
+  }
+
+  private func on(_ what: String, _ act: @escaping (Scene) -> Void) {
+    var token: Int32 = 0
+    notify_register_dispatch("com.loaful.device-slot.scene." + what, &token, .main) { [weak self] _ in self.map(act) }
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    feed.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: view.bounds.height - 160)
+    band.frame = CGRect(x: 0, y: feed.frame.maxY, width: view.bounds.width, height: 160)
   }
 
   @objc private func tick(_ link: CADisplayLink) {

@@ -31,17 +31,22 @@ import (
 // pictureJob is what scripts/record-ios-picture.sh asks of one run of
 // TestIOSPicture.
 type pictureJob struct {
-	DeviceSet string   `json:"device_set"` // a throwaway set under /tmp
-	UDID      string   `json:"udid"`       // booted, with the scene in front
-	StateDir  string   `json:"state_dir"`  // where WebDriverAgent is built, once
-	Probe     string   `json:"probe"`      // picture-probe.mjs
-	Out       string   `json:"out"`        // one JSON object a line is added
-	Label     string   `json:"label"`      // "before" or "after"
-	Paths     []string `json:"paths"`      // of picturePaths, one run of each
-	WatchMS   int      `json:"watch_ms"`
-	Taps      int      `json:"taps"`
-	// Device measures WebDriverAgent alone instead, at these settings.
-	Device []wda.MJPEGSettings `json:"device"`
+	DeviceSet string `json:"device_set"` // a throwaway set under /tmp
+	UDID      string `json:"udid"`       // booted, with the scene installed
+	// StateDir is the Owner's: what `lend setup --ios` put there decides what
+	// makes the picture. Without Runs the job is that setup.
+	StateDir string       `json:"state_dir"`
+	Probe    string       `json:"probe"` // picture-probe.mjs
+	Out      string       `json:"out"`   // one JSON object a line is added
+	Runs     []pictureAsk `json:"runs"`
+	WatchMS  int          `json:"watch_ms"`
+	Taps     int          `json:"taps"`
+}
+
+type pictureAsk struct {
+	Picture string `json:"picture"` // what has to make it: a key of the record
+	Path    string `json:"path"`    // of picturePaths
+	Checks  bool   `json:"checks"`  // also turn it, hold it still, and use the commands
 }
 
 // picturePath is a network that a borrowed iPhone is watched over.
@@ -52,96 +57,79 @@ type picturePath struct {
 	mbps      float64       // of a direct way
 	rate      int64         // bytes a second that each side can send to the broker
 	want      string        // the path that must serve
+	args      []string      // of `borrow`
 }
 
 var picturePaths = map[string]picturePath{
-	"lan":   {transport: lend.TransportAuto, host: "10.90.0.2/24", rtt: 4 * time.Millisecond, mbps: 200, want: "direct_lan"},
-	"p2p":   {transport: lend.TransportAuto, host: "10.91.0.2/24", rtt: 40 * time.Millisecond, mbps: 20, want: "direct_p2p"},
-	"relay": {transport: lend.TransportRelay, rtt: 400 * time.Millisecond, rate: 1_000_000, want: "relay"},
-	"slow":  {transport: lend.TransportRelay, rtt: 400 * time.Millisecond, rate: 400_000, want: "relay"},
+	"lan": {transport: lend.TransportAuto, host: "10.90.0.2/24", rtt: 4 * time.Millisecond, mbps: 200, want: "direct_lan"},
+	"relay_400ms": {transport: lend.TransportRelay, rtt: 400 * time.Millisecond, rate: 1_000_000, want: "relay",
+		args: []string{"--relay-max-fps", "60", "--relay-bit-rate", "2000000"}},
 }
 
-// pictureRun is one line of the output.
+// pictureRun is one line of the output: what the page saw (picture-probe.mjs),
+// and what was counted around it.
 type pictureRun struct {
-	Label      string  `json:"label"`
-	Path       string  `json:"path"`
-	RTTMS      int64   `json:"rtt_ms"`
-	BytesPerS  int64   `json:"link_bytes_per_s"`
-	WDAFPS     float64 `json:"wda_fps"`     // pictures WebDriverAgent delivered to the Host
-	ArrivedFPS float64 `json:"arrived_fps"` // of them, at the page
-	DrawnFPS   float64 `json:"drawn_fps"`
-	WDAKiB     float64 `json:"wda_kib"`   // a picture, as WebDriverAgent made it
-	PagePic    string  `json:"page_size"` // width x height
-	GapP95     int     `json:"gap_p95_ms"`
-	GapMax     int     `json:"gap_max_ms"`
-	LinkKBs    float64 `json:"link_kb_per_s"` // what the Host sent to the broker
-	Messages   float64 `json:"messages_per_s"`
-	Echo       int     `json:"echo_ms"`
-	Taps       []int   `json:"tap_ms"` // from the press on the page until the page shows it
-	TapMisses  int     `json:"tap_misses"`
-	ActionMS   []int64 `json:"action_ms"` // of them, within WebDriverAgent
-	Load       string  `json:"load"`
+	pictureAsk
+	Checks    *pictureChecks `json:"checks,omitempty"`
+	RTTMS     int64          `json:"rtt_ms"`
+	BytesPerS int64          `json:"link_bytes_per_s"`
+	pageView
+	LinkMbit float64 `json:"link_mbit_per_s"` // all that the Host sent to the broker
+	Messages float64 `json:"messages_per_s"`  // of the broker, on every lane and both ways
+	// Of the encoder's processes while the page watched, 0 of MJPEG.
+	Encoders     int    `json:"encoders"`
+	TCPListeners int    `json:"tcp_listeners"` // and any other socket of the network
+	LeakedProcs  int    `json:"leaked_procs"`  // encoders and WebDriverAgent after the lease
+	Load         string `json:"load"`
 }
 
-// countingSource is WebDriverAgent as the Host's screen sees it, counted.
-type countingSource struct {
-	*wda.Client
-	mu      sync.Mutex
-	frames  int
-	bytes   int64
-	actions []int64
+// pageView is the result of picture-probe.mjs.
+type pageView struct {
+	Codec        string   `json:"codec"`
+	Fallback     string   `json:"fallback,omitempty"`
+	ArrivedFPS   float64  `json:"arrived_fps"`
+	DrawnFPS     float64  `json:"drawn_fps"`
+	Mbit         float64  `json:"mbit_per_s"` // of the screen's records at the page
+	Size         string   `json:"page_size"`
+	GapP95       int      `json:"gap_p95_ms"`
+	GapMax       int      `json:"gap_max_ms"`
+	Echo         int      `json:"echo_ms"`
+	Taps         []int    `json:"tap_ms"` // from the press on the page until the page shows it
+	TapMisses    int      `json:"tap_misses"`
+	DecodeErrors []string `json:"decode_errors"`
+	Turned       string   `json:"turned_size,omitempty"` // the picture after the turn
+	StillFrames  int      `json:"still_frames"`          // that arrived in 5 s of a still screen
+	Red          bool     `json:"-"`
 }
 
-func (s *countingSource) StreamMJPEG(ctx context.Context, onFrame func(wda.JPEGFrame) bool) error {
-	return s.Client.StreamMJPEG(ctx, func(f wda.JPEGFrame) bool {
-		s.mu.Lock()
-		s.frames++
-		s.bytes += int64(len(f.Data))
-		s.mu.Unlock()
-		return onFrame(f)
-	})
-}
-
-func (s *countingSource) PerformActions(ctx context.Context, sid string, steps []wda.PointerStep, win wda.WindowSize) error {
-	from := time.Now()
-	err := s.Client.PerformActions(ctx, sid, steps, win)
-	s.mu.Lock()
-	s.actions = append(s.actions, time.Since(from).Milliseconds())
-	s.mu.Unlock()
-	return err
-}
-
-func (s *countingSource) count() (int, int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.frames, s.bytes
+type pictureChecks struct {
+	TurnedSize    string  `json:"turned_size"`
+	Rotation      bool    `json:"rotation_ok"`
+	StillFrames   int     `json:"still_frames"`
+	StillMessages float64 `json:"still_messages_per_s"`
+	Still         bool    `json:"still_screen_ok"`
+	FreshShot     bool    `json:"fresh_shot_ok"`
+	FreshShotMS   int64   `json:"fresh_shot_ms"`
+	ShotPNG       bool    `json:"shot_png_ok"`
+	ShotH264      bool    `json:"shot_h264_ok"`
+	WatchWire     bool    `json:"watch_wire_ok"`
+	WatchH264     bool    `json:"watch_h264_ok"`
 }
 
 // messageCounter counts what the broker forwards, on every lane and both ways.
-type messageCounter struct {
-	mu sync.Mutex
-	n  int
-}
+type messageCounter struct{ n atomic.Int64 }
 
 func (m *messageCounter) OnDataFrame(kind, _, _ string, _ []byte) ([]byte, bool) {
 	if kind == "room" {
-		m.mu.Lock()
-		m.n++
-		m.mu.Unlock()
+		m.n.Add(1)
 	}
 	return nil, false
 }
 
-func (m *messageCounter) count() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.n
-}
-
-// TestIOSPicture measures how many pictures a second a borrowed iPhone shows:
-// a real simulator and WebDriverAgent, whole leases as `borrow` and `lend
-// accept` make them over a network of a given speed, and `screen ui` in
-// Chromium. scripts/record-ios-picture.sh runs it; it checks nothing itself.
+// TestIOSPicture measures the picture of a borrowed iPhone: a real simulator,
+// the encoders and WebDriverAgent that `lend setup --ios` brings, whole leases as
+// `borrow` and `lend accept` make them over a network of a given speed, and
+// `screen ui` in Chromium. scripts/record-ios-picture.sh runs it and judges.
 func TestIOSPicture(t *testing.T) {
 	raw := os.Getenv("DEVICE_SLOT_IOS_PICTURE")
 	if raw == "" {
@@ -151,6 +139,16 @@ func TestIOSPicture(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &job); err != nil {
 		t.Fatal(err)
 	}
+	if len(job.Runs) == 0 {
+		// Without MacTools the setup leaves the Mac's own applications alone.
+		p := envProcess("device-slot", []string{"--json", "lend", "setup", "--ios"}, job.StateDir, pictureEnv(job.StateDir),
+			envelope.Streams{In: strings.NewReader(""), Out: os.Stderr, Err: os.Stderr})
+		p.SimVideoFetch = &upgrade.PinnedFetchConfig{}
+		if code := Execute(BuildFor("device-slot"), p); code != 0 {
+			t.Fatalf("lend setup --ios: exit %d", code)
+		}
+		return
+	}
 	if !strings.HasPrefix(job.DeviceSet, "/tmp/") {
 		t.Fatalf("device set %q is not a throwaway one", job.DeviceSet)
 	}
@@ -159,8 +157,8 @@ func TestIOSPicture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer out.Close()
-	line := func(v any) {
-		b, err := json.Marshal(v)
+	for _, ask := range job.Runs {
+		b, err := json.Marshal(runPicture(t, job, ask))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -169,113 +167,10 @@ func TestIOSPicture(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	client, sid, win := startPictureWDA(t, job)
-	for _, s := range job.Device {
-		line(measureDevice(t, client, sid, s))
-	}
-	for _, name := range job.Paths {
-		line(runPicture(t, job, name, client, sid, win))
-	}
 }
 
-// startPictureWDA starts WebDriverAgent on the simulator, for all runs.
-func startPictureWDA(t *testing.T, job pictureJob) (*wda.Client, string, wda.WindowSize) {
-	runner := ios.Runner{}
-	xcrun, err := runner.FindXcrun(os.Getenv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	ver := upgrade.PinnedWDAVersion
-	// A generation of a fixed name: the next run takes the same build again.
-	gen := ios.WDALookupConfig{Generation: "gen-ios-picture"}
-	arts := ios.FindWDABuildArtifactsForConfig(job.StateDir, ver, gen)
-	if !arts.SimBuilt {
-		src, err := upgrade.FetchAndExtractWDAArchive(ctx, upgrade.PinnedFetchConfig{
-			URL: upgrade.PinnedWDAURL, ExpectedSHA256: upgrade.PinnedWDASHA256, DestDir: ios.WDASourceDir(job.StateDir, ver),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		simBuildDir := filepath.Join(ios.WDAGenerationDir(job.StateDir, ver, gen.Generation), "build-sim")
-		if err := runner.BuildWDASimulator(ctx, os.Getenv, ios.WDABuildOptions{ProjectDir: src, DerivedDataDir: simBuildDir}); err != nil {
-			t.Fatal(err)
-		}
-		writeWDAGeneration(t, job.StateDir, ios.WDAGenerationManifest{Generation: gen.Generation, WDAVersion: ver, SimBuilt: true})
-		if arts = ios.FindWDABuildArtifactsForConfig(job.StateDir, ver, gen); !arts.SimBuilt {
-			t.Fatalf("no simulator runner under %s", simBuildDir)
-		}
-	}
-	gate := session.NewGate(nil)
-	client, err := wda.NewClient(wda.Endpoint{IsSimulator: true, LoopbackHost: "127.0.0.1", WDAPort: wda.DefaultSimWDAPort, MJPEGPort: wda.DefaultSimMJPEGPort, Gate: gate})
-	if err != nil {
-		t.Fatal(err)
-	}
-	run, err := runner.StartWDARunner(ctx, ios.WDARunnerConfig{
-		Target:   ios.Target{IsSimulator: true, UDID: job.UDID, DeviceSet: job.DeviceSet},
-		StateDir: job.StateDir, StagingDir: t.TempDir(), LeaseID: "sl-ios-picture", Fence: 1,
-		RunnerAppPath: arts.SimRunnerApp, ProductsDir: arts.SimProductsDir, BundleID: ios.DefaultWDARunnerBundleID,
-		WDAPort: wda.DefaultSimWDAPort, MJPEGPort: wda.DefaultSimMJPEGPort,
-		XcrunPath: xcrun, LsofPath: ios.DefaultLsofPath, StartupTimeout: 2 * time.Minute, Gate: gate,
-	}, func(ctx context.Context, token string) (bool, error) {
-		st, err := client.Status(ctx)
-		return err == nil && st.Ready && st.UpgradedAt == token, err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = gate.Revoke(envelope.CodeLeaseExpired)
-		_ = run.WaitCleanup()
-	})
-	sid, err := client.CreateSession(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	win, err := client.WindowSize(ctx, sid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The runner's start put its own app in front.
-	if b, err := exec.Command(xcrun, "simctl", "--set", job.DeviceSet, "launch", job.UDID, "com.loaful.device-slot.scene").CombinedOutput(); err != nil {
-		t.Fatalf("launch the scene: %v: %s", err, b)
-	}
-	time.Sleep(2 * time.Second)
-	return client, sid, win
-}
-
-// deviceRun is what WebDriverAgent alone delivers at one setting.
-type deviceRun struct {
-	Label string `json:"label"`
-	wda.MJPEGSettings
-	FPS  float64 `json:"fps"`
-	KiB  float64 `json:"kib"`
-	Load string  `json:"load"`
-}
-
-func measureDevice(t *testing.T, client *wda.Client, sid string, s wda.MJPEGSettings) deviceRun {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	if err := client.ApplyMJPEGSettings(ctx, sid, s); err != nil {
-		t.Fatal(err)
-	}
-	var first, last time.Time
-	seen, n, size := 0, 0, 0
-	err := client.StreamMJPEG(ctx, func(f wda.JPEGFrame) bool {
-		last = time.Now()
-		if seen++; seen <= 5 { // of the setting before
-			first = last
-			return true
-		}
-		n++
-		size += len(f.Data)
-		return last.Sub(first) < 6*time.Second
-	})
-	if n == 0 {
-		t.Fatalf("%d pictures at %+v: %v", seen, s, err)
-	}
-	return deviceRun{Label: "device", MJPEGSettings: s, FPS: float64(n) / last.Sub(first).Seconds(), KiB: float64(size) / float64(n) / 1024, Load: loadAverage()}
+func pictureEnv(state string) map[string]string {
+	return map[string]string{"DEVICE_SLOT_STATE_DIR": state, "HOME": state, "PATH": os.Getenv("PATH")}
 }
 
 func loadAverage() string {
@@ -283,22 +178,59 @@ func loadAverage() string {
 	return strings.Trim(strings.TrimSpace(string(b)), "{} ")
 }
 
-func runPicture(t *testing.T, job pictureJob, name string, client *wda.Client, sid string, win wda.WindowSize) pictureRun {
-	p, ok := picturePaths[name]
-	if !ok {
-		t.Fatalf("no path %q", name)
+// pidsOf lists the processes whose command holds the text.
+func pidsOf(t *testing.T, text string) (pids []string) {
+	b, err := exec.Command("/bin/ps", "-axo", "pid=,command=").Output()
+	if err != nil {
+		t.Fatal(err)
 	}
-	src := &countingSource{Client: client}
-	msgs := &messageCounter{}
-	hold, l := borrowPicture(t, job, p, msgs, src, sid, win)
-	defer l.end()
-	if hold.Path != p.want {
-		t.Fatalf("%s serves instead of %s", hold.Path, p.want)
+	for l := range strings.Lines(string(b)) {
+		if pid, command, _ := strings.Cut(strings.TrimSpace(l), " "); strings.Contains(command, text) {
+			pids = append(pids, pid)
+		}
 	}
-	url := l.screenUI(hold.DeviceSlotScreenSocket)
+	return pids
+}
 
+// encoders are the processes that make the H.264: setup put their programs under
+// <state>/ios.
+func (job pictureJob) encoders(t *testing.T) []string { return pidsOf(t, job.StateDir+"/ios/") }
+
+func (job pictureJob) simctl(t *testing.T, args ...string) {
+	args = append([]string{"simctl", "--set", job.DeviceSet}, args...)
+	if b, err := exec.Command("/usr/bin/xcrun", args...).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %v: %s", args, err, b)
+	}
+}
+
+// scene tells the app in front what to do: move, still or rotate.
+func (job pictureJob) scene(t *testing.T, what string) {
+	job.simctl(t, "spawn", job.UDID, "notifyutil", "-p", "com.loaful.device-slot.scene."+what)
+}
+
+func runPicture(t *testing.T, job pictureJob, ask pictureAsk) pictureRun {
+	p, ok := picturePaths[ask.Path]
+	if !ok {
+		t.Fatalf("no path %q", ask.Path)
+	}
+	msgs := &messageCounter{}
+	hold, l := borrowPicture(t, job, p, msgs)
+	r := pictureRun{pictureAsk: ask, RTTMS: p.rtt.Milliseconds(), BytesPerS: p.rate}
+	func() {
+		defer l.end()
+		if hold.Path != p.want {
+			t.Fatalf("%s serves instead of %s", hold.Path, p.want)
+		}
+		watchPicture(t, job, l, hold.DeviceSlotScreenSocket, msgs, &r)
+	}()
+	r.LeakedProcs = len(job.encoders(t)) + len(pidsOf(t, "WebDriverAgentRunner-Runner.app/"))
+	r.Load = loadAverage()
+	return r
+}
+
+func watchPicture(t *testing.T, job pictureJob, l *pictureLease, socket string, msgs *messageCounter, r *pictureRun) {
 	cmd := exec.Command("node", job.Probe)
-	cmd.Env = append(os.Environ(), "URL="+url, fmt.Sprintf("WATCH_MS=%d", job.WatchMS), fmt.Sprintf("TAPS=%d", job.Taps))
+	cmd.Env = append(os.Environ(), "URL="+l.screenUI(socket), fmt.Sprintf("WATCH_MS=%d", job.WatchMS), fmt.Sprintf("TAPS=%d", job.Taps), fmt.Sprintf("CHECKS=%v", r.pictureAsk.Checks))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -312,66 +244,164 @@ func runPicture(t *testing.T, job pictureJob, name string, client *wda.Client, s
 	defer stop.Stop()
 
 	type counts struct {
-		at     time.Time
-		frames int
-		bytes  int64
-		msgs   int
-		sent   int64
+		at         time.Time
+		msgs, sent int64
 	}
-	look := func() counts {
-		c := counts{at: time.Now(), msgs: msgs.count(), sent: l.relay.Host.Sent.Load()}
-		c.frames, c.bytes = src.count()
-		return c
+	look := func() counts { return counts{time.Now(), msgs.n.Load(), l.relay.Host.Sent.Load()} }
+	since := func(a counts) (messages, mbit float64) {
+		b := look()
+		s := b.at.Sub(a.at).Seconds()
+		return float64(b.msgs-a.msgs) / s, float64(b.sent-a.sent) * 8 / 1e6 / s
 	}
-	r := pictureRun{Label: job.Label, Path: name, RTTMS: p.rtt.Milliseconds(), BytesPerS: p.rate}
-	if p.rate == 0 {
-		r.BytesPerS = int64(p.mbps * 1e6 / 8)
-	}
-	var a, b counts
+	var from counts
+	var stillMessages float64
+	done := false
 	for sc := bufio.NewScanner(stdout); sc.Scan(); {
 		var ev struct {
-			Event          string
-			Seconds        float64
-			Arrived, Drawn int
-			Width, Height  int
-			GapP95         int   `json:"gap_p95_ms"`
-			GapMax         int   `json:"gap_max_ms"`
-			Echo           int   `json:"echo_ms"`
-			Taps           []int `json:"tap_ms"`
-			TapMisses      int   `json:"tap_misses"`
-			Errors         []string
+			Event string `json:"event"`
+			Red   bool   `json:"red"`
+			pageView
 		}
 		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
 			t.Fatalf("probe said %q", sc.Text())
 		}
 		switch ev.Event {
-		case "watch":
-			a = look()
+		case "picture": // the start of WebDriverAgent put its own app in front
+			job.simctl(t, "launch", "--terminate-running-process", job.UDID, "com.loaful.device-slot.scene")
+		case "watch", "still_from":
+			from = look()
 		case "watched":
-			b = look()
+			r.Messages, r.LinkMbit = since(from)
+			pids := job.encoders(t)
+			r.Encoders = len(pids)
+			if len(pids) > 0 {
+				// lsof fails when it finds nothing.
+				b, _ := exec.Command("/usr/sbin/lsof", "-nP", "-a", "-p", strings.Join(pids, ","), "-i").Output()
+				r.TCPListeners = strings.Count(string(b), "\n")
+			}
+		case "still_to":
+			stillMessages, _ = since(from)
+		case "rotate", "still":
+			job.scene(t, ev.Event)
 		case "done":
-			r.ArrivedFPS, r.DrawnFPS = float64(ev.Arrived)/ev.Seconds, float64(ev.Drawn)/ev.Seconds
-			r.PagePic, r.GapP95, r.GapMax, r.Echo = fmt.Sprintf("%dx%d", ev.Width, ev.Height), ev.GapP95, ev.GapMax, ev.Echo
-			r.Taps, r.TapMisses = ev.Taps, ev.TapMisses
-			if len(ev.Errors) > 0 {
-				t.Errorf("the page reports %q", ev.Errors)
+			r.pageView, done = ev.pageView, true
+			r.Red = ev.Red
+		}
+	}
+	if err := cmd.Wait(); err != nil || !done {
+		t.Fatalf("probe: %v\n%s", err, stderr.String())
+	}
+	if !r.pictureAsk.Checks {
+		return
+	}
+	c := &pictureChecks{
+		TurnedSize: r.Turned, Rotation: r.Turned != "",
+		StillFrames: r.StillFrames, StillMessages: stillMessages, Still: r.StillFrames <= 2,
+	}
+	r.Checks = c
+	checkCommands(t, job, l, socket, r.Codec, r.Red, c)
+}
+
+// checkCommands uses the lease's screen from the command line, while it is still
+// and then while it moves. red is the band's colour as the page saw it last.
+func checkCommands(t *testing.T, job pictureJob, l *pictureLease, socket, codec string, red bool, c *pictureChecks) {
+	dir := t.TempDir()
+	run := func(args ...string) map[string]any {
+		var out bytes.Buffer
+		var doc struct {
+			OK   bool
+			Data map[string]any
+		}
+		code := Execute(BuildFor("device-slot"), l.process(&out, io.Discard, append([]string{"screen"}, append(args, "--socket", socket)...)...))
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || code != 0 || !doc.OK {
+			t.Errorf("screen %v: exit %d: %s", args, code, out.Bytes())
+			return nil
+		}
+		return doc.Data
+	}
+	// decoded is the picture of a file and the colour of its band.
+	decoded := func(file string) (size image.Point, isRed bool) {
+		if !strings.HasSuffix(file, ".png") {
+			if b, err := exec.Command("ffmpeg", "-v", "error", "-y", "-i", file, "-frames:v", "1", file+".png").CombinedOutput(); err != nil || len(b) > 0 {
+				t.Errorf("%s does not decode: %v: %s", filepath.Base(file), err, b)
+				return
+			}
+			file += ".png"
+		}
+		f, err := os.Open(file)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer f.Close()
+		img, err := png.Decode(f)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		size = img.Bounds().Size()
+		r, _, b, _ := img.At(size.X/2, size.Y*92/100).RGBA()
+		return size, r > b
+	}
+	shot := func(name string, args ...string) (size image.Point, isRed bool) {
+		file := filepath.Join(dir, name)
+		if run(append([]string{"shot", "--out", file}, args...)...) == nil {
+			return
+		}
+		return decoded(file)
+	}
+
+	size, was := shot("a.png")
+	c.ShotPNG = size.X > 0 && was == red
+	// What the shot after a tap shows is the screen after the tap.
+	run("tap", strconv.Itoa(size.X/2), strconv.Itoa(size.Y*92/100))
+	from := time.Now()
+	turned, now := shot("b.png", "--fresh")
+	c.FreshShotMS = time.Since(from).Milliseconds()
+	c.FreshShot = turned == size && now != was
+	raw := "h264"
+	if codec == "mjpeg" {
+		raw = "jpeg"
+	}
+	again, same := shot("c."+raw, "--format", raw)
+	c.ShotH264 = codec == "h264" && again == size && same == now
+
+	job.scene(t, "move")
+	const frames = 60
+	file := filepath.Join(dir, "w.dsscreen")
+	c.WatchWire = run("watch", "--out", file, "--frames", strconv.Itoa(frames)) != nil && countVideo(t, file) >= frames
+	if codec == "h264" {
+		file = filepath.Join(dir, "w.h264")
+		if run("watch", "--out", file, "--format", "h264", "--frames", strconv.Itoa(frames)) != nil {
+			b, err := exec.Command("ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", file).CombinedOutput()
+			n, nerr := strconv.Atoi(strings.TrimSpace(string(b)))
+			if c.WatchH264 = err == nil && nerr == nil && n >= frames; !c.WatchH264 {
+				t.Errorf("screen watch --format h264: %v: %s", err, b)
 			}
 		}
 	}
-	if err := cmd.Wait(); err != nil || len(r.Taps)+r.TapMisses == 0 {
-		t.Fatalf("probe: %v\n%s", err, stderr.String())
+}
+
+// countVideo counts the pictures of a `screen watch` file.
+func countVideo(t *testing.T, file string) (n int) {
+	f, err := os.Open(file)
+	if err != nil {
+		t.Error(err)
+		return 0
 	}
-	s := b.at.Sub(a.at).Seconds()
-	r.WDAFPS = float64(b.frames-a.frames) / s
-	if n := b.frames - a.frames; n > 0 {
-		r.WDAKiB = float64(b.bytes-a.bytes) / float64(n) / 1024
+	defer f.Close()
+	for r := bufio.NewReader(f); ; {
+		rec, err := screen.ReadRecord(r)
+		if err != nil {
+			if err != io.EOF {
+				t.Errorf("record %d: %v", n, err)
+			}
+			return n
+		}
+		if rec.Type == screen.RecordVideo {
+			n++
+		}
 	}
-	r.Messages, r.LinkKBs = float64(b.msgs-a.msgs)/s, float64(b.sent-a.sent)/s/1000
-	src.mu.Lock()
-	r.ActionMS = slices.Clone(src.actions)
-	src.mu.Unlock()
-	r.Load = loadAverage()
-	return r
 }
 
 // pictureLease is a lease of the simulator, made by the borrower's command and
@@ -384,7 +414,7 @@ type pictureLease struct {
 	page  chan struct{} // so has the page's command
 }
 
-func borrowPicture(t *testing.T, job pictureJob, p picturePath, msgs *messageCounter, src *countingSource, sid string, win wda.WindowSize) (borrowHoldInfo, *pictureLease) {
+func borrowPicture(t *testing.T, job pictureJob, p picturePath, msgs *messageCounter) (borrowHoldInfo, *pictureLease) {
 	mbps := p.mbps
 	if mbps == 0 {
 		mbps = 50
@@ -424,8 +454,8 @@ func borrowPicture(t *testing.T, job pictureJob, p picturePath, msgs *messageCou
 	both.Go(func() {
 		defer outW.Close()
 		defer errW.Close()
-		pr := pl.process(outW, errW, "borrow", "--broker", brokerURL, "--platform", "ios", "--kind", "simulator",
-			"--rights", "interact", "--transport", string(p.transport), "--hold")
+		pr := pl.process(outW, errW, append([]string{"borrow", "--broker", brokerURL, "--platform", "ios", "--kind", "simulator",
+			"--rights", "interact", "--transport", string(p.transport), "--hold"}, p.args...)...)
 		pr.DirectProvider = l.direct(labCaller)
 		Execute(BuildFor("device-slot"), pr)
 	})
@@ -442,6 +472,11 @@ func borrowPicture(t *testing.T, job pictureJob, p picturePath, msgs *messageCou
 	if err != nil {
 		t.Fatal(err)
 	}
+	host := pictureEnv(job.StateDir)
+	cfg, err := lend.LoadConfig(job.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	dev := lend.DeviceOption{
 		Platform: tunnel.PlatformIOS, DeviceKind: tunnel.DeviceKindSimulator, Serial: job.UDID,
 		State: "booted", Model: "iPhone", DeviceSet: job.DeviceSet, WDAEligibility: hostcap.WDAEligible,
@@ -451,10 +486,8 @@ func borrowPicture(t *testing.T, job pictureJob, p picturePath, msgs *messageCou
 			OpenLease: openLease, StateDir: dir(), ConfiguredBrokers: []string{brokerURL},
 			Transport: p.transport, Direct: l.direct(labHost), StartControl: startControlAdapter,
 			HostDriver: ioshost.Driver{
-				Ops: ios.Runner{}, Getenv: os.Getenv,
-				StartWDA: func(context.Context, ioshost.WDAStartRequest) (ioshost.WDAHandle, error) {
-					return ioshost.WDAHandle{Source: src, SessionID: sid, Window: win}, nil
-				},
+				Ops: ios.Runner{}, Getenv: func(k string) string { return host[k] }, PIDAlive: pidAlive,
+				WDA: iosWDAConfigFromLend(job.StateDir, cfg),
 			},
 			DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 				return []lend.DeviceOption{dev}, nil
