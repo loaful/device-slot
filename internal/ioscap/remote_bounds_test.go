@@ -81,6 +81,7 @@ func (p *pipeLink) CloseDataLane() error                            { return p.C
 func (p *pipeLink) OnTerminal(func(tunnel.TerminalNotice))          {}
 func (p *pipeLink) SetTerminalSyncHook(func(tunnel.TerminalNotice)) {}
 func (p *pipeLink) SetScreenStats(func() tunnel.ScreenStats)        {}
+func (p *pipeLink) Prepare(route.Class)                             {}
 
 type countingDiscard struct {
 	n atomic.Int64
@@ -348,6 +349,33 @@ func (f *fakeBoundsBackend) Pull(_ context.Context, _, _ string, out io.Writer) 
 }
 func (f *fakeBoundsBackend) Push(context.Context, string, string, io.Reader, int64) (int64, error) {
 	return 0, nil
+}
+
+// The Host's screen is asked for exactly what the Caller asked, the relay's
+// picture too.
+func TestOpenScreenCarriesWhatIsAsked(t *testing.T) {
+	clientLink, hostLink := newPipeLinkPair()
+	defer clientLink.Close()
+	defer hostLink.Close()
+	got := make(chan tunnel.ScreenOpenRequest, 1)
+	hs := ServeHostSession(&fakeBoundsBackend{done: make(chan struct{}), stagingDirPath: t.TempDir()}, hostLink, HostSessionOptions{
+		Granted: func(tunnel.CapID) bool { return true }, AllowScreen: true, ScreenRights: "view",
+		ScreenHandler: func(_ context.Context, lane *tunnel.ScreenLane) error { got <- lane.Asked; return nil },
+	})
+	defer hs.Close()
+	rs := NewRemoteSession(nil, clientLink, RemoteSessionOptions{})
+	defer rs.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	want := tunnel.ScreenOpenRequest{MaxSize: 1, MaxFPS: 2, VideoBitRate: 3, RelayMaxFPS: 4, RelayVideoBitRate: 5}
+	lane, err := rs.OpenScreen(ctx, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lane.Close()
+	if asked := <-got; asked != want {
+		t.Errorf("the Host was asked for %+v, want %+v", asked, want)
+	}
 }
 
 func TestHostSessionEnforcesScreenshotAndPullCaps(t *testing.T) {

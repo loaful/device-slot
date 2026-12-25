@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Records a release beside this code on a real phone: `field` of
-docs/evidence/perf-five.json.
+docs/evidence/ios-h264.json.
 
 Both sides of every lease run on this machine, which the phone is plugged into,
 with one build, and meet over the deployed broker (`--transport relay`). before
@@ -48,6 +48,7 @@ def script(name):
 start, field, swipe = script("record-relay-start"), script("record-field"), script("record-relay-picture-phone")
 PIPE, DEVNULL = asyncio.subprocess.PIPE, asyncio.subprocess.DEVNULL
 RELEASED = "v2.4.0"
+FILE = ROOT + "/docs/evidence/ios-h264.json"
 ASKED = {"relay_max_fps": 60, "relay_bit_rate": 2000000}
 LATER_S = 2
 AWAKE = "input keyevent KEYCODE_WAKEUP 2>&1"
@@ -354,11 +355,16 @@ def record(a):
         rows, stopped = asyncio.run(session(a, {v: work + "/" + v for v in ("before", "after")}, {"owner": dict(os.environ), "caller": dict(os.environ)}, phones[0]))
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    with open(start.FILE) as f:
-        whole = json.load(f)
     commits = {v: start.git("rev-parse", r + "^{commit}").decode().strip() for v, r in (("before", RELEASED), ("after", "HEAD"))}
-    start.write(whole | {"field": {"recorder": "python3 -I scripts/record-phone.py record", "baseline": RELEASED, "commits": commits, "recorded_at": start.now(),
-                                   "definitions": " ".join(__doc__.split("\n\n", 1)[1].split("\n\n`record`")[0].split())} | evidence(rows, stopped) | {"leases": rows}})
+    whole = {}
+    if os.path.exists(FILE):
+        with open(FILE) as f:
+            whole = json.load(f)
+    whole |= {"field": {"recorder": "python3 -I scripts/record-phone.py record", "baseline": RELEASED, "commits": commits, "recorded_at": start.now(),
+                                   "definitions": " ".join(__doc__.split("\n\n", 1)[1].split("\n\n`record`")[0].split())} | evidence(rows, stopped) | {"leases": rows}}
+    with open(FILE + ".new", "w") as f:
+        f.write(json.dumps(whole, indent=1) + "\n")
+    os.replace(FILE + ".new", FILE)
 
 
 async def rehearse(a):

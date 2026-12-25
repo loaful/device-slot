@@ -31,14 +31,6 @@ type simVideo struct {
 
 var _ screen.VideoSource = (*simVideo)(nil)
 
-// ScreenCodec is what the picture of a device will be, and why it is not H.264.
-func ScreenCodec(stateDir string, getenv func(string) string, simulator bool) (codec, fallback string) {
-	if simulator && ios.FindSimVideo(stateDir, getenv) != "" {
-		return screen.CodecH264, ""
-	}
-	return screen.CodecMJPEG, screen.FallbackVideoMissing
-}
-
 // Pairs: two of them share a display without slowing each other down.
 func (s *simVideo) Pairs() bool { return true }
 

@@ -90,14 +90,14 @@ func TestLendSetupBringsSimVideo(t *testing.T) {
 	if _, err := setup(idbSum, "--broker", "https://relay.example.com/slot"); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := setup(idbSum, "--ios", "--dry-run"); err != nil || !r.WouldFetchSimVideo || r.SimVideo != "" {
+	if r, err := setup(idbSum, "--ios", "--dry-run"); err != nil || !r.SimVideo.WouldFetch || r.SimVideo.Path != "" {
 		t.Fatalf("--dry-run: %+v, %v", r, err)
 	}
 	local := filepath.Join(t.TempDir(), "wda.tar.gz")
 	if err := os.WriteFile(local, wda, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := setup(idbSum, "--ios", "--wda-project", local); err != nil || r.SimVideo != "" || !r.SimBuilt {
+	if r, err := setup(idbSum, "--ios", "--wda-project", local); err != nil || r.SimVideo.Path != "" || !r.SimBuilt {
 		t.Fatalf("--wda-project: %+v, %v", r, err)
 	}
 	if n := hits.Load(); n != 0 {
@@ -114,14 +114,14 @@ func TestLendSetupBringsSimVideo(t *testing.T) {
 		t.Fatalf("another digest left %v %v, built: %v", left, hidden, err == nil)
 	}
 
-	if r, err := setup(idbSum, "--ios"); err != nil || !r.SimVideoFetched || r.SimVideo != installed {
+	if r, err := setup(idbSum, "--ios"); err != nil || !r.SimVideo.Fetched || r.SimVideo.Path != installed {
 		t.Fatalf("--ios: %+v, %v", r, err)
 	}
 	if b, err := os.ReadFile(installed); err != nil || string(b) != "the encoder" {
 		t.Fatalf("installed %q, %v", b, err)
 	}
 	n := hits.Load()
-	if r, err := setup(idbSum, "--ios"); err != nil || r.SimVideoFetched || r.SimVideo != installed || hits.Load() != n {
+	if r, err := setup(idbSum, "--ios"); err != nil || r.SimVideo.Fetched || r.SimVideo.Path != installed || hits.Load() != n {
 		t.Fatalf("the second --ios: %+v, %v, %d downloads", r, err, hits.Load()-n)
 	}
 }

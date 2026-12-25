@@ -137,7 +137,7 @@ Common borrow flags:
   - `interact`: screen preview plus touch, key, and text input.
   - `debug`: `interact` plus scoped ADB on Android or `device-slot ios` commands on iOS.
 - `--ttl` sets the requested lend duration (`10s` to `2h`, default `15m`; remote lends are never renewed).
-- `--relay-max-fps` (default `20`, at most `60`) and `--relay-bit-rate` (default `1000000`, at most `2000000`) set the Android picture while the lease runs over the relay or TURN; a direct path keeps its own 60 fps. `--relay-max-fps 60 --relay-bit-rate 2000000` makes swiping smooth and costs the broker about 155 messages a second instead of 90 while something moves: on Cloudflare's free plan 3.6 instead of 6.2 hours a day. A link that does not carry it goes back to the default. `borrow claim` takes both flags too.
+- `--relay-max-fps` (default `20`, at most `60`) and `--relay-bit-rate` (default `1000000`, at most `2000000`) set the H.264 picture while the lease runs over the relay or TURN; a direct path keeps its own 60 fps. `--relay-max-fps 60 --relay-bit-rate 2000000` makes swiping smooth and costs the broker about 155 messages a second instead of 90 while something moves: on Cloudflare's free plan 3.6 instead of 6.2 hours a day. A link that does not carry it goes back to the default. `borrow claim` takes both flags too.
 - `--no-open` with `--ui` prints the loopback preview URL instead of opening a browser.
 
 `borrow` prints one JSON `lend_link` event on stderr with `web_url` (`https://<broker>/slot/open#v=2&...`, where invitation secrets stay in the URL fragment), `direct_url` (`device-slot://lend?v=2&...`), `caller_fingerprint`, and `offer_expires_at`. Send `web_url` and `caller_fingerprint` 1:1 to the device Owner, never in a shared channel.
@@ -246,7 +246,7 @@ Native `--export-env` unsets inactive managed lease variables before exporting s
 
 `device-slot screen` streams Android H.264 video (backed by an embedded, SHA-256-pinned `scrcpy-server` v5.0.1 binary) or iOS video, and accepts typed touch, key, and text input over a per-lease `0600` AF_UNIX `screen.sock`.
 
-The picture of an iOS simulator is H.264 made by `sim-video` of [facebook/idb](https://github.com/facebook/idb) (MIT), which `lend setup --ios` downloads on Apple silicon (pinned by its SHA-256; one on `PATH` is used otherwise). Without an encoder the picture is WebDriverAgent's MJPEG, and the session says why in `fallback`. Touch and keys always go through WebDriverAgent.
+The picture of an iOS simulator is H.264 made by `sim-video` of [facebook/idb](https://github.com/facebook/idb) (MIT), which `lend setup --ios` downloads on Apple silicon (pinned by its SHA-256; one on `PATH` is used otherwise). That of an iPhone, and of a simulator without `sim-video`, is encoded on the Mac from WebDriverAgent's pictures by a small helper that the same setup compiles with `swiftc`. Without an encoder the picture is WebDriverAgent's MJPEG, and the session says why in `fallback`. Touch and keys always go through WebDriverAgent.
 
 ```sh
 # Terminal 1: start a local Android screen session

@@ -75,6 +75,7 @@ type fakeXcodeOpts struct {
 	failPhysical bool
 	sleepSec     string
 	omitSign     bool
+	failSwift    bool
 }
 
 func writeFakeXcodebuild(t *testing.T, binDir, logPath string) {
@@ -90,6 +91,10 @@ func writeFakeXcodebuildWithOpts(t *testing.T, binDir, logPath string, opts fake
 	omitSign := "0"
 	if opts.omitSign {
 		omitSign = "1"
+	}
+	failSwift := "0"
+	if opts.failSwift {
+		failSwift = "1"
 	}
 	sleepLine := ""
 	if opts.sleepSec != "" {
@@ -159,6 +164,20 @@ EOF
 exit 0
 `
 	if err := os.WriteFile(filepath.Join(binDir, "xcodebuild"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// xcrun compiles the video helper: the helper made here is a copy of its source.
+	xcrun := `#!/bin/sh
+echo "xcrun $@" >> "` + logPath + `"
+[ "$3" = swiftc ] || exit 1
+if [ "` + failSwift + `" = "1" ]; then
+  echo "simulated swiftc failure" >&2
+  exit 1
+fi
+while [ $# -gt 1 ]; do [ "$1" = -o ] && out="$2"; shift; done
+cp "$1" "$out"
+`
+	if err := os.WriteFile(filepath.Join(binDir, "xcrun"), []byte(xcrun), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	csScript := `#!/bin/sh
@@ -306,6 +325,9 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		if !doc.Data.IOSWDA.WouldFetch || !doc.Data.IOSWDA.WouldBuildSim || !doc.Data.IOSWDA.WouldBuildPhysical {
 			t.Fatalf("unexpected dry-run preview: %+v", doc.Data.IOSWDA)
 		}
+		if h := doc.Data.IOSWDA.VideoHelper; !h.WouldBuild || h.Built || h.Path != "" {
+			t.Fatalf("unexpected dry-run preview of the video helper: %+v", h)
+		}
 		if doc.Data.IOSWDA.SimBuildDir != "" || doc.Data.IOSWDA.PhysicalBuildDir != "" {
 			t.Fatalf("--dry-run named build directories although no build is committed: %+v", doc.Data.IOSWDA)
 		}
@@ -320,6 +342,33 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 		if _, err := os.Stat(lend.ConfigPath(stateDir)); !os.IsNotExist(err) {
 			t.Fatalf("--dry-run wrote lend/config.json!")
+		}
+	})
+
+	// Without swiftc an iPhone's screen is MJPEG, and everything else is set up.
+	t.Run("video_helper_is_built_reported_and_optional", func(t *testing.T) {
+		for _, fails := range []bool{false, true} {
+			stateDir, binDir := t.TempDir(), t.TempDir()
+			writeFakeXcodebuildWithOpts(t, binDir, filepath.Join(t.TempDir(), "xb.log"), fakeXcodeOpts{failSwift: fails})
+			fetchCfg := &upgrade.PinnedFetchConfig{URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client()}
+			code, doc := runCLI(t, stateDir, binDir, fetchCfg, "--ios")
+			if code != 0 || !doc.OK || doc.Data.IOSWDA == nil || !doc.Data.IOSWDA.SimBuilt {
+				t.Fatalf("swiftc fails %v: code=%d doc=%+v", fails, code, doc)
+			}
+			h := doc.Data.IOSWDA.VideoHelper
+			if h.Built == fails || h.Path != ios.FindVideoHelper(stateDir) || strings.Contains(h.Error, "simulated swiftc failure") != fails {
+				t.Fatalf("swiftc fails %v: %+v", fails, h)
+			}
+			if w := h.warnings(); (len(w) == 1) != fails {
+				t.Fatalf("swiftc fails %v: warnings %q", fails, w)
+			}
+			if text := textLendSetup(doc.Data); !strings.Contains(text, fmt.Sprintf("video_helper_built=%v", !fails)) {
+				t.Fatalf("swiftc fails %v: %s", fails, text)
+			}
+			// A setup of something else tells what is there.
+			if _, doc = runCLI(t, stateDir, binDir, fetchCfg, "--keep-awake", "off"); doc.Data.IOSWDA == nil || doc.Data.IOSWDA.VideoHelper.Built == fails {
+				t.Fatalf("swiftc fails %v, without --ios: %+v", fails, doc.Data.IOSWDA)
+			}
 		}
 	})
 

@@ -28,20 +28,15 @@ const (
 )
 
 type rpcRequest struct {
-	Op           string `json:"op"`
-	LeaseID      string `json:"lease_id,omitempty"`
-	Fence        uint64 `json:"fence"`
-	Service      string `json:"service,omitempty"`
-	DevicePort   uint16 `json:"device_port,omitempty"`
-	PID          int    `json:"pid,omitempty"`
-	Cause        string `json:"cause,omitempty"`
-	Reason       string `json:"reason,omitempty"`
-	MaxSize      int    `json:"max_size,omitempty"`
-	MaxFPS       int    `json:"max_fps,omitempty"`
-	VideoBitRate int    `json:"video_bit_rate,omitempty"`
-
-	RelayMaxFPS       int `json:"relay_max_fps,omitempty"`
-	RelayVideoBitRate int `json:"relay_video_bit_rate,omitempty"`
+	Op         string `json:"op"`
+	LeaseID    string `json:"lease_id,omitempty"`
+	Fence      uint64 `json:"fence"`
+	Service    string `json:"service,omitempty"`
+	DevicePort uint16 `json:"device_port,omitempty"`
+	PID        int    `json:"pid,omitempty"`
+	Cause      string `json:"cause,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	tunnel.ScreenOpenRequest
 }
 
 type rpcResponse struct {
@@ -544,10 +539,7 @@ func handleHostOpenScreen(h *HostSession, ctx context.Context, st tunnel.Stream,
 	}
 	_ = h.screen.Serve(ctx, &tunnel.ScreenLane{
 		Control: st, Link: h.transport, Rights: h.screenRights,
-		Asked: tunnel.ScreenOpenRequest{
-			MaxSize: req.MaxSize, MaxFPS: req.MaxFPS, VideoBitRate: req.VideoBitRate,
-			RelayMaxFPS: req.RelayMaxFPS, RelayVideoBitRate: req.RelayVideoBitRate,
-		},
+		Asked: req.ScreenOpenRequest,
 	}, h.screenHandler)
 }
 
@@ -963,10 +955,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 		return nil, envelope.New(envelope.CodeInternal, "nil remote session")
 	}
 	r.transport.Prepare(route.Picture) // beside the call: the picture comes right behind the answer
-	st, resp, err := startRemoteRPC(r, ctx, "", rpcRequest{
-		Op: "open_screen", MaxSize: req.MaxSize, MaxFPS: req.MaxFPS, VideoBitRate: req.VideoBitRate,
-		RelayMaxFPS: req.RelayMaxFPS, RelayVideoBitRate: req.RelayVideoBitRate,
-	})
+	st, resp, err := startRemoteRPC(r, ctx, "", rpcRequest{Op: "open_screen", ScreenOpenRequest: req})
 	if err != nil {
 		return nil, err
 	}

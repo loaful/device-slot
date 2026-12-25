@@ -84,16 +84,16 @@ func requiredScreenFailureMessage(err error) string {
 	return "wda_unavailable(runner_failed)"
 }
 
-// The picture of a borrowed Android device on the relay and TURN: by default
+// The H.264 picture of a borrowed device on the relay and TURN: by default
 // screen.DefaultsForPath, up to the ceilings on request.
 var (
 	relayMaxFPSFlag = registry.Flag{
 		Name: "relay-max-fps", Kind: registry.FlagInt, Min: 1, Max: screen.RelayMaxFPS,
-		Help: "Android H.264 max video FPS while the lease runs over the relay or TURN (<= 60, default 20); more is smoother and costs the broker more messages; a direct path keeps its own 60",
+		Help: "H.264 max video FPS while the lease runs over the relay or TURN (<= 60, default 20); more is smoother and costs the broker more messages; a direct path keeps its own 60",
 	}
 	relayBitRateFlag = registry.Flag{
 		Name: "relay-bit-rate", Kind: registry.FlagInt, Min: 100000, Max: screen.RelayMaxVideoBitRate,
-		Help: "Android H.264 video bit rate bps while the lease runs over the relay or TURN (<= 2000000, default 1000000); a direct path keeps its own 8000000",
+		Help: "H.264 video bit rate bps while the lease runs over the relay or TURN (<= 2000000, default 1000000); a direct path keeps its own 8000000",
 	}
 )
 
@@ -1374,16 +1374,14 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		requiredReadyTimeout = borrowSvc.requiredScreenReadyTimeout
 	}
 
+	// What the Caller asks of its screen is the same on every platform.
+	pcfg := screen.RemoteProxyConfig{OpenRequest: r.screenAsk, Now: env.Now}
 	if tk.Platform == tunnel.PlatformIOS {
 		var beforeLock func(string) error
 		if tk.Capabilities.AllowScreen {
 			beforeLock = func(leaseDir string) error {
-				pcfg := screen.RemoteProxyConfig{
-					Session:             iosRemoteSess,
-					ExplicitSocketPath:  filepath.Join(leaseDir, "screen.sock"),
-					Now:                 env.Now,
-					InitialHelloTimeout: iosHelloTimeout,
-				}
+				pcfg.Session, pcfg.ExplicitSocketPath = iosRemoteSess, filepath.Join(leaseDir, "screen.sock")
+				pcfg.InitialHelloTimeout = iosHelloTimeout
 				if requireScreen {
 					// Spec §7: post-Commit WDA verification failure ends the screen
 					// with capability_unsupported (wda_unavailable); under
@@ -1414,12 +1412,8 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		if tk.Capabilities.AllowScreen {
 			beforeLock = func(leaseDir string) error {
 				var serr error
-				screenProxy, serr = screen.StartRemoteProxy(screen.RemoteProxyConfig{
-					Session:            adbRemoteSess,
-					OpenRequest:        r.screenAsk,
-					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
-					Now:                env.Now,
-				})
+				pcfg.Session, pcfg.ExplicitSocketPath = adbRemoteSess, filepath.Join(leaseDir, "screen.sock")
+				screenProxy, serr = screen.StartRemoteProxy(pcfg)
 				return serr
 			}
 		}
@@ -1430,13 +1424,8 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 			BeforeLockDir: beforeLock,
 		})
 	} else if tk.Capabilities.AllowScreen {
-		screenProxy, err = screen.StartRemoteProxy(screen.RemoteProxyConfig{
-			Session:     adbRemoteSess,
-			OpenRequest: r.screenAsk,
-			StateDir:    sockRoot,
-			LeaseID:     tk.LeaseID,
-			Now:         env.Now,
-		})
+		pcfg.Session, pcfg.StateDir, pcfg.LeaseID = adbRemoteSess, sockRoot, tk.LeaseID
+		screenProxy, err = screen.StartRemoteProxy(pcfg)
 	}
 	if err != nil {
 		closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)

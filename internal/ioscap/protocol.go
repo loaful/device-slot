@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 // Closed set of cap/ios RPC operations (v1.0.0 spec §4.2).
@@ -56,9 +57,7 @@ type Request struct {
 	ArchiveFormat     string            `json:"archive_format,omitempty"`
 	DurationMS        int64             `json:"duration_ms,omitempty"`
 	MaxBytes          int64             `json:"max_bytes,omitempty"`
-	MaxSize           int               `json:"max_size,omitempty"`
-	MaxFPS            int               `json:"max_fps,omitempty"`
-	VideoBitRate      int               `json:"video_bit_rate,omitempty"`
+	tunnel.ScreenOpenRequest
 }
 
 // Response is the framed JSON header returned for one cap/ios, cap/info, or cap/screen RPC.

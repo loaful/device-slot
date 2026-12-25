@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"image/png"
 	"math"
@@ -35,6 +36,7 @@ import (
 	"github.com/loaful/device-slot/internal/slot"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
+	"github.com/loaful/device-slot/internal/wda"
 )
 
 func screenGroup() registry.Group {
@@ -78,9 +80,9 @@ func screenVerbs(program string) []*registry.Verb {
 				{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "lease TTL (1s..4h)"},
 				{Name: "wait", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxWait, Help: "bounded wait for a free slot"},
 				{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: string(screen.RightsInteract), Help: "rights: view, interact, or debug"},
-				{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "Android H.264 max video dimension (<= 1920)"},
-				{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "Android H.264 max video FPS (<= 60)"},
-				{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "Android H.264 video bit rate bps (<= 8000000)"},
+				{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "H.264 max video dimension (<= 1920)"},
+				{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "H.264 max video FPS (<= 60)"},
+				{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "H.264 video bit rate bps (<= 8000000)"},
 				{Name: "ui", Kind: registry.FlagBool, Help: "also serve the loopback screen WebUI for this lease and open it in the default browser"},
 				{Name: "no-open", Kind: registry.FlagBool, Help: "with --ui: put the single-use screen_ui_url in the output instead of opening a browser"},
 				{Name: "detach", Kind: registry.FlagBool, Help: "exit 0 once a detached worker holds the lease and serves screen.sock (and the WebUI with --ui)"},
@@ -416,7 +418,7 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 
 	isIOS := leaseRes.Platform == string(slot.PlatformIOS)
 	if isIOS {
-		return startLocalIOSScreenSession(ctx, env, mgr, rt, leaseRes, owner, rights, dryRun)
+		return startLocalIOSScreenSession(ctx, env, mgr, rt, leaseRes, owner, rights, ask, dryRun)
 	}
 	if leaseRes.Platform != "" && leaseRes.Platform != string(slot.PlatformAndroid) {
 		if !dryRun {
@@ -578,6 +580,7 @@ func startLocalIOSScreenSession(
 	leaseRes slot.LeaseResult,
 	owner string,
 	rights screen.Rights,
+	ask tunnel.ScreenOpenRequest,
 	dryRun bool,
 ) (*localScreenSession, screenServeInfo, []string, error) {
 	releaseLease := func(preserve bool) {
@@ -673,6 +676,7 @@ func startLocalIOSScreenSession(
 		LeaseID:    leaseRes.LeaseID,
 		Fence:      leaseRes.Fence,
 		Rights:     rights,
+		Asked:      ask,
 		DeviceName: devName,
 		ExpiresAt:  expiresAt,
 		WDA:        wdaCfg,
@@ -1402,10 +1406,43 @@ func decodeJPEGToPNG(jpegBytes []byte) ([]byte, error) {
 		return nil, envelope.New(envelope.CodeInternal, "decode MJPEG frame: %v", err)
 	}
 	var out bytes.Buffer
-	if err := png.Encode(&out, img); err != nil {
+	if err := png.Encode(&out, turnedUpright(img, wda.JPEGOrientation(jpegBytes))); err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "encode PNG snapshot: %v", err)
 	}
 	return out.Bytes(), nil
+}
+
+// turnedUpright shows a picture as its EXIF orientation says, 1 to 8. PNG readers
+// do not look for one.
+func turnedUpright(img image.Image, orientation int) image.Image {
+	if orientation == 1 {
+		return img
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if orientation > 4 {
+		w, h = h, w
+	}
+	out := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			// Where the picture has what is shown at x, y.
+			sx, sy := x, y
+			if orientation > 4 {
+				sx, sy = y, x
+			}
+			switch orientation {
+			case 2, 3, 7, 8:
+				sx = b.Dx() - 1 - sx
+			}
+			switch orientation {
+			case 3, 4, 6, 7:
+				sy = b.Dy() - 1 - sy
+			}
+			out.Set(x, y, img.At(b.Min.X+sx, b.Min.Y+sy))
+		}
+	}
+	return out
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

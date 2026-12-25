@@ -1,0 +1,1887 @@
+{
+ "field": {
+  "recorder": "python3 -I scripts/record-phone.py record",
+  "baseline": "v2.4.0",
+  "commits": {
+   "before": "794c3d3802169503e0b01cf29ead65c2dcb9a31f",
+   "after": "425f9fbe9118246b61a676664b7e789f434caa21"
+  },
+  "recorded_at": "2026-12-25T22:05:57Z",
+  "definitions": "Both sides of every lease run on this machine, which the phone is plugged into, with one build, and meet over the deployed broker (`--transport relay`). before is v2.4.0 and after this commit; within each part their leases come in random order. The first lease only sees whether the phone can take part, and is in no row. relay_start: start_ms runs from the start of `borrow claim` to the output of the one read-only adb command it is given, and the steps are those of the close report. Just before each start two requests on connections of their own, a small and a large one, say what the line does then. first_picture: first_picture_ms runs from asking for the screen to the first picture, asked as soon as the lease is there, as `borrow --ui` does, and in first_picture.later 2 s after that. The leases ask for a relay picture of 60 fps and 2 Mbit/s. smooth_relay: in the leases that asked at once, the list of the system settings is dragged up and down for 16 s, half a second each time. swipe_fps is the pictures a second between the first picture that a drag can show and the last, a round trip after the finger. Medians are of the leases that did not fail, and p95 is of all, a failed one being over every time. The leases have a state of their own, and nothing here starts, stops or restarts an adb server. The record holds figures only: no serial, address, broker or lease. No lease begins after --minutes, and none lasts over that and 2; what is missing then is not recorded.",
+  "broker": "deployed",
+  "stopped_because": null,
+  "relay_start": {
+   "command": "adb shell getprop ro.build.version.sdk",
+   "before": {
+    "runs": 22,
+    "failed": 0,
+    "start_ms_median": 3382.1,
+    "start_ms_p95": 11780.8,
+    "start_ms_max": 11787.3,
+    "steps_ms_median": {
+     "negotiate_ms": 1465.5,
+     "quic_ms": 300.0,
+     "commit_ms": 296.5,
+     "ws_setup_ms": 818.0
+    }
+   },
+   "after": {
+    "runs": 22,
+    "failed": 0,
+    "start_ms_median": 2392.0,
+    "start_ms_p95": 6001.8,
+    "start_ms_max": 7338.6,
+    "steps_ms_median": {
+     "negotiate_ms": 471.5,
+     "quic_ms": 79,
+     "commit_ms": 471.5,
+     "ws_setup_ms": 402.5
+    }
+   }
+  },
+  "first_picture": {
+   "asked": {
+    "relay_max_fps": 60,
+    "relay_bit_rate": 2000000
+   },
+   "later": {
+    "after_s": 2,
+    "before": {
+     "runs": 5,
+     "failed": 0,
+     "first_picture_ms_median": 1129.8,
+     "first_picture_ms_p95": 1264.2,
+     "first_picture_ms_max": 1264.2
+    },
+    "after": {
+     "runs": 5,
+     "failed": 0,
+     "first_picture_ms_median": 1078.5,
+     "first_picture_ms_p95": 1093.8,
+     "first_picture_ms_max": 1093.8
+    }
+   },
+   "before": {
+    "runs": 6,
+    "failed": 0,
+    "first_picture_ms_median": 1134.8,
+    "first_picture_ms_p95": 1674.4,
+    "first_picture_ms_max": 1674.4
+   },
+   "after": {
+    "runs": 6,
+    "failed": 0,
+    "first_picture_ms_median": 1179.0,
+    "first_picture_ms_p95": 3586.3,
+    "first_picture_ms_max": 3586.3
+   }
+  },
+  "smooth_relay": {
+   "asked": {
+    "relay_max_fps": 60,
+    "relay_bit_rate": 2000000
+   },
+   "before": {
+    "runs": 6,
+    "failed": 0,
+    "swipe_fps": [
+     53.9,
+     54.3,
+     56.5,
+     53.6,
+     56.5,
+     54.7
+    ],
+    "swipe_fps_median": 54.5,
+    "round_trip_ms_median": 289.0,
+    "encoder_restarts": 0,
+    "size": [
+     "460x1024"
+    ],
+    "errors": []
+   },
+   "after": {
+    "runs": 6,
+    "failed": 0,
+    "swipe_fps": [
+     55.3,
+     56.6,
+     57.8,
+     57.2,
+     54.7,
+     58.3
+    ],
+    "swipe_fps_median": 56.9,
+    "round_trip_ms_median": 288.5,
+    "encoder_restarts": 0,
+    "size": [
+     "460x1024"
+    ],
+    "errors": []
+   }
+  },
+  "line": {
+   "what": "one round trip on a fresh connection just before each start, with a request of 1000 and one of 2000 bytes; null is none within 10 s",
+   "small_ms_median": 169.9,
+   "large_ms_median": 172.1,
+   "large_1_s_later": 10
+  },
+  "leases": [
+   {
+    "version": "after",
+    "what": "later",
+    "at_s": 8.4,
+    "load": 3.2,
+    "first_picture_ms": 1077.8
+   },
+   {
+    "version": "before",
+    "what": "later",
+    "at_s": 16.0,
+    "load": 3.4,
+    "first_picture_ms": 1129.8
+   },
+   {
+    "version": "after",
+    "what": "later",
+    "at_s": 24.6,
+    "load": 3.3,
+    "first_picture_ms": 1080.6
+   },
+   {
+    "version": "after",
+    "what": "later",
+    "at_s": 32.1,
+    "load": 3.6,
+    "first_picture_ms": 1061.5
+   },
+   {
+    "version": "before",
+    "what": "later",
+    "at_s": 39.7,
+    "load": 3.4,
+    "first_picture_ms": 1169.9
+   },
+   {
+    "version": "after",
+    "what": "at_once",
+    "at_s": 48.1,
+    "load": 3.5,
+    "first_picture_ms": 1211.7,
+    "smooth": {
+     "swipe_fps": 55.3,
+     "not_shifted": 34.5,
+     "round_trip_ms": 297,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "before",
+    "what": "at_once",
+    "at_s": 73.0,
+    "load": 3.4,
+    "first_picture_ms": 1674.4,
+    "smooth": {
+     "swipe_fps": 53.9,
+     "not_shifted": 36.9,
+     "round_trip_ms": 295,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "before",
+    "what": "at_once",
+    "at_s": 98.0,
+    "load": 3.0,
+    "first_picture_ms": 1124.5,
+    "smooth": {
+     "swipe_fps": 54.3,
+     "not_shifted": 37.7,
+     "round_trip_ms": 297,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "before",
+    "what": "later",
+    "at_s": 122.2,
+    "load": 3.1,
+    "first_picture_ms": 1113.8
+   },
+   {
+    "version": "before",
+    "what": "later",
+    "at_s": 130.5,
+    "load": 2.9,
+    "first_picture_ms": 1102.3
+   },
+   {
+    "version": "after",
+    "what": "at_once",
+    "at_s": 138.7,
+    "load": 2.6,
+    "first_picture_ms": 1156.3,
+    "smooth": {
+     "swipe_fps": 56.6,
+     "not_shifted": 39.7,
+     "round_trip_ms": 302,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "after",
+    "what": "at_once",
+    "at_s": 162.5,
+    "load": 3.0,
+    "first_picture_ms": 1124.1,
+    "smooth": {
+     "swipe_fps": 57.8,
+     "not_shifted": 42.4,
+     "round_trip_ms": 276,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "before",
+    "what": "at_once",
+    "at_s": 186.0,
+    "load": 3.3,
+    "first_picture_ms": 1140.6,
+    "smooth": {
+     "swipe_fps": 56.5,
+     "not_shifted": 41.2,
+     "round_trip_ms": 283,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "before",
+    "what": "at_once",
+    "at_s": 210.3,
+    "load": 3.0,
+    "first_picture_ms": 1114.2,
+    "smooth": {
+     "swipe_fps": 53.6,
+     "not_shifted": 40.6,
+     "round_trip_ms": 275,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "after",
+    "what": "later",
+    "at_s": 234.7,
+    "load": 2.9,
+    "first_picture_ms": 1093.8
+   },
+   {
+    "version": "after",
+    "what": "later",
+    "at_s": 242.3,
+    "load": 2.7,
+    "first_picture_ms": 1078.5
+   },
+   {
+    "version": "before",
+    "what": "at_once",
+    "at_s": 249.9,
+    "load": 2.8,
+    "first_picture_ms": 1128.9,
+    "smooth": {
+     "swipe_fps": 56.5,
+     "not_shifted": 41.4,
+     "round_trip_ms": 278,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "before",
+    "what": "at_once",
+    "at_s": 274.1,
+    "load": 2.2,
+    "first_picture_ms": 1152.0,
+    "smooth": {
+     "swipe_fps": 54.7,
+     "not_shifted": 37.2,
+     "round_trip_ms": 300,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "after",
+    "what": "at_once",
+    "at_s": 298.4,
+    "load": 1.8,
+    "first_picture_ms": 1192.2,
+    "smooth": {
+     "swipe_fps": 57.2,
+     "not_shifted": 40.7,
+     "round_trip_ms": 301,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "after",
+    "what": "at_once",
+    "at_s": 322.1,
+    "load": 1.9,
+    "first_picture_ms": 1165.7,
+    "smooth": {
+     "swipe_fps": 54.7,
+     "not_shifted": 41.0,
+     "round_trip_ms": 280,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "after",
+    "what": "at_once",
+    "at_s": 345.7,
+    "load": 2.7,
+    "first_picture_ms": 3586.3,
+    "smooth": {
+     "swipe_fps": 58.3,
+     "not_shifted": 41.0,
+     "round_trip_ms": 280,
+     "encoder_restarts": 0,
+     "size": "460x1024"
+    }
+   },
+   {
+    "version": "before",
+    "what": "later",
+    "at_s": 373.5,
+    "load": 3.4,
+    "first_picture_ms": 1264.2
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 388.9,
+    "load": 4.2,
+    "line": {
+     "small_ms": 158.4,
+     "large_ms": 1679.8
+    },
+    "steps": {
+     "negotiate_ms": 4309,
+     "quic_ms": 1916,
+     "commit_ms": 1650,
+     "ws_setup_ms": 741
+    },
+    "start_ms": 7578.9
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 400.2,
+    "load": 4.2,
+    "line": {
+     "small_ms": 184.3,
+     "large_ms": 1576.3
+    },
+    "steps": {
+     "negotiate_ms": 8519,
+     "quic_ms": 6351,
+     "commit_ms": 1368,
+     "ws_setup_ms": 799
+    },
+    "start_ms": 11780.8
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 417.1,
+    "load": 4.2,
+    "line": {
+     "small_ms": 174.1,
+     "large_ms": 1674.4
+    },
+    "steps": {
+     "negotiate_ms": 2023,
+     "quic_ms": 93,
+     "commit_ms": 2023,
+     "ws_setup_ms": 464
+    },
+    "start_ms": 7338.6
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 428.9,
+    "load": 3.8,
+    "line": {
+     "small_ms": 173.6,
+     "large_ms": 1555.6
+    },
+    "steps": {
+     "negotiate_ms": 1647,
+     "commit_ms": 1647,
+     "ws_setup_ms": 418
+    },
+    "start_ms": 3508.5
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 438.1,
+    "load": 4.1,
+    "line": {
+     "small_ms": 157.3,
+     "large_ms": 310.4
+    },
+    "steps": {
+     "negotiate_ms": 2092,
+     "quic_ms": 37,
+     "commit_ms": 2092,
+     "ws_setup_ms": 411
+    },
+    "start_ms": 6001.8
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 447.5,
+    "load": 3.7,
+    "line": {
+     "small_ms": 164.6,
+     "large_ms": 1725.3
+    },
+    "steps": {
+     "negotiate_ms": 3538,
+     "quic_ms": 2193,
+     "commit_ms": 500,
+     "ws_setup_ms": 844
+    },
+    "start_ms": 6882.8
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 459.5,
+    "load": 3.4,
+    "line": {
+     "small_ms": 167.2,
+     "large_ms": 1578.7
+    },
+    "steps": {
+     "negotiate_ms": 3368,
+     "quic_ms": 2148,
+     "commit_ms": 477,
+     "ws_setup_ms": 742
+    },
+    "start_ms": 6578.5
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 469.7,
+    "load": 2.9,
+    "line": {
+     "small_ms": 181.1,
+     "large_ms": 1708.7
+    },
+    "steps": {
+     "negotiate_ms": 7108,
+     "quic_ms": 5993,
+     "commit_ms": 278,
+     "ws_setup_ms": 836
+    },
+    "start_ms": 11787.3
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 485.1,
+    "load": 2.9,
+    "line": {
+     "small_ms": 170.3,
+     "large_ms": 310.3
+    },
+    "steps": {
+     "negotiate_ms": 2210,
+     "commit_ms": 2210,
+     "ws_setup_ms": 383
+    },
+    "start_ms": 4142.7
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 494.0,
+    "load": 3.6,
+    "line": {
+     "small_ms": 173.5,
+     "large_ms": 1726.8
+    },
+    "steps": {
+     "negotiate_ms": 6004,
+     "quic_ms": 4505,
+     "commit_ms": 748,
+     "ws_setup_ms": 750
+    },
+    "start_ms": 10749.2
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 508.5,
+    "load": 3.4,
+    "line": {
+     "small_ms": 173.2,
+     "large_ms": 1571.2
+    },
+    "steps": {
+     "negotiate_ms": 1721,
+     "commit_ms": 1721,
+     "ws_setup_ms": 435
+    },
+    "start_ms": 5611.9
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 518.4,
+    "load": 3.5,
+    "line": {
+     "small_ms": 169.2,
+     "large_ms": 1727.8
+    },
+    "steps": {
+     "negotiate_ms": 2096,
+     "quic_ms": 79,
+     "commit_ms": 2096,
+     "ws_setup_ms": 366
+    },
+    "start_ms": 5448.2
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 529.7,
+    "load": 3.4,
+    "line": {
+     "small_ms": 159.4,
+     "large_ms": 172.0
+    },
+    "steps": {
+     "negotiate_ms": 1404,
+     "quic_ms": 298,
+     "commit_ms": 298,
+     "ws_setup_ms": 807
+    },
+    "start_ms": 3265.8
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 535.6,
+    "load": 3.5,
+    "line": {
+     "small_ms": 177.0,
+     "large_ms": 171.8
+    },
+    "steps": {
+     "negotiate_ms": 1556,
+     "quic_ms": 299,
+     "commit_ms": 294,
+     "ws_setup_ms": 962
+    },
+    "start_ms": 3527.1
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 541.7,
+    "load": 2.9,
+    "line": {
+     "small_ms": 169.0,
+     "large_ms": 159.5
+    },
+    "steps": {
+     "negotiate_ms": 456,
+     "commit_ms": 456,
+     "ws_setup_ms": 429
+    },
+    "start_ms": 2320.3
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 547.2,
+    "load": 2.7,
+    "line": {
+     "small_ms": 161.6,
+     "large_ms": 160.1
+    },
+    "steps": {
+     "negotiate_ms": 1364,
+     "quic_ms": 284,
+     "commit_ms": 272,
+     "ws_setup_ms": 808
+    },
+    "start_ms": 3247.0
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 552.9,
+    "load": 2.8,
+    "line": {
+     "small_ms": 178.5,
+     "large_ms": 180.4
+    },
+    "steps": {
+     "negotiate_ms": 446,
+     "commit_ms": 446,
+     "ws_setup_ms": 419
+    },
+    "start_ms": 2308.0
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 558.4,
+    "load": 3.1,
+    "line": {
+     "small_ms": 181.0,
+     "large_ms": 162.3
+    },
+    "steps": {
+     "negotiate_ms": 459,
+     "commit_ms": 459,
+     "ws_setup_ms": 420
+    },
+    "start_ms": 2336.7
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 564.0,
+    "load": 3.4,
+    "line": {
+     "small_ms": 178.1,
+     "large_ms": 172.2
+    },
+    "steps": {
+     "negotiate_ms": 1535,
+     "quic_ms": 301,
+     "commit_ms": 297,
+     "ws_setup_ms": 936
+    },
+    "start_ms": 3453.0
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 570.1,
+    "load": 3.5,
+    "line": {
+     "small_ms": 171.1,
+     "large_ms": 177.3
+    },
+    "steps": {
+     "negotiate_ms": 1309,
+     "quic_ms": 285,
+     "commit_ms": 276,
+     "ws_setup_ms": 747
+    },
+    "start_ms": 3140.7
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 575.8,
+    "load": 3.5,
+    "line": {
+     "small_ms": 157.0,
+     "large_ms": 165.9
+    },
+    "steps": {
+     "negotiate_ms": 448,
+     "commit_ms": 448,
+     "ws_setup_ms": 394
+    },
+    "start_ms": 2292.4
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 581.2,
+    "load": 3.6,
+    "line": {
+     "small_ms": 169.5,
+     "large_ms": 157.9
+    },
+    "steps": {
+     "negotiate_ms": 464,
+     "commit_ms": 464,
+     "ws_setup_ms": 308
+    },
+    "start_ms": 2335.4
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 586.8,
+    "load": 4.2,
+    "line": {
+     "small_ms": 183.6,
+     "large_ms": 170.7
+    },
+    "steps": {
+     "negotiate_ms": 1365,
+     "quic_ms": 293,
+     "commit_ms": 294,
+     "ws_setup_ms": 777
+    },
+    "start_ms": 3291.1
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 592.7,
+    "load": 4.2,
+    "line": {
+     "small_ms": 167.7,
+     "large_ms": 292.1
+    },
+    "steps": {
+     "negotiate_ms": 460,
+     "commit_ms": 460,
+     "ws_setup_ms": 388
+    },
+    "start_ms": 2360.3
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 598.3,
+    "load": 4.0,
+    "line": {
+     "small_ms": 160.8,
+     "large_ms": 169.8
+    },
+    "steps": {
+     "negotiate_ms": 1542,
+     "quic_ms": 297,
+     "commit_ms": 297,
+     "ws_setup_ms": 947
+    },
+    "start_ms": 3477.4
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 604.3,
+    "load": 3.7,
+    "line": {
+     "small_ms": 166.1,
+     "large_ms": 304.0
+    },
+    "steps": {
+     "negotiate_ms": 475,
+     "commit_ms": 475,
+     "ws_setup_ms": 439
+    },
+    "start_ms": 2354.2
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 609.9,
+    "load": 3.8,
+    "line": {
+     "small_ms": 168.2,
+     "large_ms": 177.3
+    },
+    "steps": {
+     "negotiate_ms": 473,
+     "commit_ms": 473,
+     "ws_setup_ms": 342
+    },
+    "start_ms": 2444.1
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 615.5,
+    "load": 3.5,
+    "line": {
+     "small_ms": 174.0,
+     "large_ms": 167.6
+    },
+    "steps": {
+     "negotiate_ms": 463,
+     "commit_ms": 463,
+     "ws_setup_ms": 442
+    },
+    "start_ms": 2327.8
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 621.1,
+    "load": 4.0,
+    "line": {
+     "small_ms": 153.6,
+     "large_ms": 159.8
+    },
+    "steps": {
+     "negotiate_ms": 461,
+     "commit_ms": 461,
+     "ws_setup_ms": 420
+    },
+    "start_ms": 2396.7
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 626.6,
+    "load": 4.4,
+    "line": {
+     "small_ms": 182.0,
+     "large_ms": 167.9
+    },
+    "steps": {
+     "negotiate_ms": 1463,
+     "quic_ms": 301,
+     "commit_ms": 300,
+     "ws_setup_ms": 861
+    },
+    "start_ms": 3413.4
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 632.7,
+    "load": 4.4,
+    "line": {
+     "small_ms": 170.4,
+     "large_ms": 179.5
+    },
+    "steps": {
+     "negotiate_ms": 456,
+     "commit_ms": 456,
+     "ws_setup_ms": 349
+    },
+    "start_ms": 2331.9
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 638.2,
+    "load": 4.5,
+    "line": {
+     "small_ms": 160.1,
+     "large_ms": 159.6
+    },
+    "steps": {
+     "negotiate_ms": 470,
+     "commit_ms": 470,
+     "ws_setup_ms": 391
+    },
+    "start_ms": 2369.2
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 643.8,
+    "load": 4.4,
+    "line": {
+     "small_ms": 165.9,
+     "large_ms": 162.8
+    },
+    "steps": {
+     "negotiate_ms": 482,
+     "commit_ms": 482,
+     "ws_setup_ms": 412
+    },
+    "start_ms": 2409.5
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 649.5,
+    "load": 4.4,
+    "line": {
+     "small_ms": 173.1,
+     "large_ms": 167.6
+    },
+    "steps": {
+     "negotiate_ms": 1399,
+     "quic_ms": 282,
+     "commit_ms": 300,
+     "ws_setup_ms": 816
+    },
+    "start_ms": 3250.9
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 655.4,
+    "load": 4.7,
+    "line": {
+     "small_ms": 155.1,
+     "large_ms": 156.2
+    },
+    "steps": {
+     "negotiate_ms": 1439,
+     "quic_ms": 306,
+     "commit_ms": 291,
+     "ws_setup_ms": 841
+    },
+    "start_ms": 3370.6
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 661.5,
+    "load": 4.4,
+    "line": {
+     "small_ms": 163.4,
+     "large_ms": 167.2
+    },
+    "steps": {
+     "negotiate_ms": 1468,
+     "quic_ms": 315,
+     "commit_ms": 296,
+     "ws_setup_ms": 856
+    },
+    "start_ms": 3393.5
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 667.5,
+    "load": 4.5,
+    "line": {
+     "small_ms": 181.2,
+     "large_ms": 156.8
+    },
+    "steps": {
+     "negotiate_ms": 1389,
+     "quic_ms": 284,
+     "commit_ms": 284,
+     "ws_setup_ms": 820
+    },
+    "start_ms": 3282.5
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 673.4,
+    "load": 4.3,
+    "line": {
+     "small_ms": 189.8,
+     "large_ms": 171.1
+    },
+    "steps": {
+     "negotiate_ms": 1354,
+     "quic_ms": 282,
+     "commit_ms": 280,
+     "ws_setup_ms": 791
+    },
+    "start_ms": 3247.8
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 679.2,
+    "load": 4.5,
+    "line": {
+     "small_ms": 157.0,
+     "large_ms": 157.2
+    },
+    "steps": {
+     "negotiate_ms": 1352,
+     "quic_ms": 287,
+     "commit_ms": 283,
+     "ws_setup_ms": 782
+    },
+    "start_ms": 3182.5
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 685.0,
+    "load": 4.2,
+    "line": {
+     "small_ms": 174.6,
+     "large_ms": 300.5
+    },
+    "steps": {
+     "negotiate_ms": 473,
+     "commit_ms": 473,
+     "ws_setup_ms": 335
+    },
+    "start_ms": 2411.9
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 691.9,
+    "load": 4.7,
+    "line": {
+     "small_ms": 168.6,
+     "large_ms": 173.5
+    },
+    "steps": {
+     "negotiate_ms": 1472,
+     "quic_ms": 332,
+     "commit_ms": 311,
+     "ws_setup_ms": 828
+    },
+    "start_ms": 3326.4
+   },
+   {
+    "version": "before",
+    "what": "start",
+    "at_s": 697.8,
+    "load": 5.4,
+    "line": {
+     "small_ms": 162.5,
+     "large_ms": 168.2
+    },
+    "steps": {
+     "negotiate_ms": 1420,
+     "quic_ms": 283,
+     "commit_ms": 273,
+     "ws_setup_ms": 863
+    },
+    "start_ms": 3269.0
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 703.6,
+    "load": 5.0,
+    "line": {
+     "small_ms": 181.6,
+     "large_ms": 172.7
+    },
+    "steps": {
+     "negotiate_ms": 467,
+     "commit_ms": 467,
+     "ws_setup_ms": 340
+    },
+    "start_ms": 2387.3
+   },
+   {
+    "version": "after",
+    "what": "start",
+    "at_s": 709.3,
+    "load": 4.7,
+    "line": {
+     "small_ms": 180.5,
+     "large_ms": 164.0
+    },
+    "steps": {
+     "negotiate_ms": 487,
+     "commit_ms": 487,
+     "ws_setup_ms": 354
+    },
+    "start_ms": 2401.3
+   }
+  ]
+ },
+ "recorder": "scripts/record-ios-picture.sh",
+ "recorded_at": "2026-12-25T22:22:29Z",
+ "commit": "425f9fbe9118246b61a676664b7e789f434caa21",
+ "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-27-0",
+ "device_type": "iPhone 17 simulator",
+ "definitions": "drawn_fps: animation frames of the page that showed a new picture. mbit_per_s: the records of the screen that reached the page, headers included; link_mbit_per_s: all that the Host sent to the broker, in WebSocket, QUIC and record framing. messages_per_s: what the broker forwarded, both ways. tap_ms: from the press on the page until the page shows its effect. fresh_shot_ok: screen shot after a tap on a still screen shows the screen after the tap. tcp_listeners: any network socket of the encoder. leaked_procs: encoders and WebDriverAgent after the lease. relay_400ms asks for 60 fps and 2 Mbit/s.",
+ "sim_video": {
+  "lan": {
+   "runs": 5,
+   "codec": "h264",
+   "page_size": "884x1920",
+   "rtt_ms": 4,
+   "link_bytes_per_s": 0,
+   "arrived_fps_median": 56,
+   "drawn_fps_median": 53.3,
+   "drawn_fps_min": 36.1,
+   "gap_p95_ms_median": 17,
+   "gap_ms_max": 33,
+   "mbit_per_s_median": 7.76,
+   "link_mbit_per_s_median": 0,
+   "messages_per_s": 0,
+   "messages_per_s_max": 0,
+   "decode_errors": 0,
+   "taps": 25,
+   "tap_misses": 0,
+   "tap_ms_median": 87
+  },
+  "relay_400ms": {
+   "runs": 5,
+   "codec": "h264",
+   "page_size": "470x1024",
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "arrived_fps_median": 54.1,
+   "drawn_fps_median": 51.3,
+   "drawn_fps_min": 39,
+   "gap_p95_ms_median": 33,
+   "gap_ms_max": 67,
+   "mbit_per_s_median": 1.9,
+   "link_mbit_per_s_median": 2.05,
+   "messages_per_s": 88.8,
+   "messages_per_s_max": 89.6,
+   "decode_errors": 0,
+   "taps": 25,
+   "tap_misses": 0,
+   "tap_ms_median": 482
+  },
+  "checks": {
+   "runs": 2,
+   "turned_sizes": [
+    "1024x470",
+    "1920x884"
+   ],
+   "rotation_ok": true,
+   "still_screen_ok": true,
+   "still_frames_in_5_s_max": 0,
+   "still_messages_per_s_on_relay": 7.8,
+   "fresh_shot_ok": true,
+   "fresh_shot_ms": 296,
+   "encoders_watched": 1,
+   "leaked_procs": 0,
+   "tcp_listeners": 0
+  }
+ },
+ "host_videotoolbox": {
+  "fed_by": "WebDriverAgent on a simulator; no iPhone took part",
+  "live_latency": {
+   "runs": 5,
+   "frames": 1393,
+   "fps_median": 55.7,
+   "encode_ms_p50": 3.9,
+   "encode_ms_p95": 4.6,
+   "keyframe_ms_median": 3.8,
+   "keyframe_ms_max": 6.5,
+   "first_ms_median": 318.5
+  },
+  "relay_400ms": {
+   "runs": 5,
+   "codec": "h264",
+   "page_size": "398x866",
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "arrived_fps_median": 48.3,
+   "drawn_fps_median": 46,
+   "drawn_fps_min": 44.7,
+   "gap_p95_ms_median": 33,
+   "gap_ms_max": 67,
+   "mbit_per_s_median": 1.75,
+   "link_mbit_per_s_median": 1.88,
+   "messages_per_s": 86,
+   "messages_per_s_max": 88,
+   "decode_errors": 0,
+   "taps": 25,
+   "tap_misses": 0,
+   "tap_ms_median": 498
+  },
+  "checks": {
+   "runs": 1,
+   "turned_sizes": [
+    "866x398"
+   ],
+   "rotation_ok": true,
+   "still_screen_ok": true,
+   "still_frames_in_5_s_max": 1,
+   "still_messages_per_s_on_relay": 11.8,
+   "fresh_shot_ok": true,
+   "fresh_shot_ms": 459,
+   "encoders_watched": 1,
+   "leaked_procs": 0,
+   "tcp_listeners": 0,
+   "mjpeg_fallback_ok": true
+  }
+ },
+ "mjpeg_relay_400ms": {
+  "runs": 1,
+  "codec": "mjpeg",
+  "page_size": "398x866",
+  "rtt_ms": 400,
+  "link_bytes_per_s": 1000000,
+  "arrived_fps_median": 15.5,
+  "drawn_fps_median": 15.5,
+  "drawn_fps_min": 15.5,
+  "gap_p95_ms_median": 67,
+  "gap_ms_max": 517,
+  "mbit_per_s_median": 2.48,
+  "link_mbit_per_s_median": 2.72,
+  "messages_per_s": 72.3,
+  "messages_per_s_max": 72.3,
+  "decode_errors": 0,
+  "taps": 9,
+  "tap_misses": 0,
+  "tap_ms_median": 507,
+  "checks": {
+   "runs": 1,
+   "turned_sizes": [
+    "866x398"
+   ],
+   "rotation_ok": true,
+   "still_screen_ok": false,
+   "still_frames_in_5_s_max": 4,
+   "still_messages_per_s_on_relay": 25.2,
+   "fresh_shot_ok": true,
+   "fresh_shot_ms": 550,
+   "encoders_watched": 0,
+   "leaked_procs": 0,
+   "tcp_listeners": 0
+  }
+ },
+ "input_and_cli": {
+  "taps": 75,
+  "tap_misses": 0,
+  "shot_png_ok": true,
+  "shot_h264_ok": true,
+  "watch_wire_ok": true,
+  "watch_h264_ok": true
+ },
+ "picture_runs": [
+  {
+   "picture": "videotoolbox",
+   "path": "live_latency",
+   "first_ms": 2741.5,
+   "fps": 54.85189804322988,
+   "keyframe_ms": [
+    4.3,
+    4.1,
+    4,
+    3.3,
+    6.5
+   ]
+  },
+  {
+   "picture": "videotoolbox",
+   "path": "live_latency",
+   "first_ms": 318.5,
+   "fps": 55.66189402408224,
+   "keyframe_ms": [
+    3.9,
+    4,
+    4,
+    3.5,
+    3.6
+   ]
+  },
+  {
+   "picture": "videotoolbox",
+   "path": "live_latency",
+   "first_ms": 296.2,
+   "fps": 55.598171687004715,
+   "keyframe_ms": [
+    3.7,
+    3.5,
+    3.7,
+    3.9,
+    3.8
+   ]
+  },
+  {
+   "picture": "videotoolbox",
+   "path": "live_latency",
+   "first_ms": 326.1,
+   "fps": 56.08415257444223,
+   "keyframe_ms": [
+    3.4,
+    3.8,
+    3.6,
+    3.3,
+    4
+   ]
+  },
+  {
+   "picture": "videotoolbox",
+   "path": "live_latency",
+   "first_ms": 280.3,
+   "fps": 55.654760554119946,
+   "keyframe_ms": [
+    4,
+    3.5,
+    3.6,
+    3.9,
+    3.4
+   ]
+  },
+  {
+   "picture": "sim_video",
+   "path": "lan",
+   "checks": {
+    "turned_size": "1920x884",
+    "rotation_ok": true,
+    "still_frames": 0,
+    "still_messages_per_s": 0,
+    "still_screen_ok": true,
+    "fresh_shot_ok": true,
+    "fresh_shot_ms": 110,
+    "shot_png_ok": true,
+    "shot_h264_ok": true,
+    "watch_wire_ok": true,
+    "watch_h264_ok": true
+   },
+   "rtt_ms": 4,
+   "link_bytes_per_s": 0,
+   "codec": "h264",
+   "arrived_fps": 53.660406286572915,
+   "drawn_fps": 53.32711183758799,
+   "mbit_per_s": 7.500338293955116,
+   "page_size": "884x1920",
+   "gap_p95_ms": 17,
+   "gap_max_ms": 33,
+   "echo_ms": 10,
+   "tap_ms": [
+    212,
+    76,
+    88,
+    70,
+    81,
+    342,
+    80,
+    358,
+    96
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "turned_size": "1920x884",
+   "still_frames": 0,
+   "link_mbit_per_s": 0,
+   "messages_per_s": 0,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "27.46 55.68 32.12"
+  },
+  {
+   "picture": "sim_video",
+   "path": "relay_400ms",
+   "checks": {
+    "turned_size": "1024x470",
+    "rotation_ok": true,
+    "still_frames": 0,
+    "still_messages_per_s": 7.795846178260069,
+    "still_screen_ok": true,
+    "fresh_shot_ok": true,
+    "fresh_shot_ms": 482,
+    "shot_png_ok": true,
+    "shot_h264_ok": true,
+    "watch_wire_ok": true,
+    "watch_h264_ok": true
+   },
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "h264",
+   "arrived_fps": 54.48093167369772,
+   "drawn_fps": 51.315372952596014,
+   "mbit_per_s": 1.9031045800560848,
+   "page_size": "470x1024",
+   "gap_p95_ms": 33,
+   "gap_max_ms": 33,
+   "echo_ms": 406,
+   "tap_ms": [
+    564,
+    508,
+    485,
+    464,
+    496,
+    448,
+    492,
+    481,
+    494
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "turned_size": "1024x470",
+   "still_frames": 0,
+   "link_mbit_per_s": 2.0483468628058334,
+   "messages_per_s": 88.30994591598991,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "18.94 48.93 30.96"
+  },
+  {
+   "picture": "videotoolbox",
+   "path": "relay_400ms",
+   "checks": {
+    "turned_size": "866x398",
+    "rotation_ok": true,
+    "still_frames": 1,
+    "still_messages_per_s": 11.791021332985885,
+    "still_screen_ok": true,
+    "fresh_shot_ok": true,
+    "fresh_shot_ms": 459,
+    "shot_png_ok": true,
+    "shot_h264_ok": true,
+    "watch_wire_ok": true,
+    "watch_h264_ok": true
+   },
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "h264",
+   "arrived_fps": 46.82084777374095,
+   "drawn_fps": 44.654758730827666,
+   "mbit_per_s": 1.6809584110836981,
+   "page_size": "398x866",
+   "gap_p95_ms": 33,
+   "gap_max_ms": 33,
+   "echo_ms": 404,
+   "tap_ms": [
+    592,
+    507,
+    506,
+    498,
+    487,
+    501,
+    493,
+    480,
+    494
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "turned_size": "866x398",
+   "still_frames": 1,
+   "link_mbit_per_s": 1.8177502346673025,
+   "messages_per_s": 83.15017926108861,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "15.41 43.33 29.91"
+  },
+  {
+   "picture": "mjpeg",
+   "path": "relay_400ms",
+   "checks": {
+    "turned_size": "866x398",
+    "rotation_ok": true,
+    "still_frames": 4,
+    "still_messages_per_s": 25.18877944660976,
+    "still_screen_ok": false,
+    "fresh_shot_ok": true,
+    "fresh_shot_ms": 550,
+    "shot_png_ok": true,
+    "shot_h264_ok": false,
+    "watch_wire_ok": true,
+    "watch_h264_ok": false
+   },
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "mjpeg",
+   "fallback": "video_encoder_missing",
+   "arrived_fps": 15.4888996217531,
+   "drawn_fps": 15.4888996217531,
+   "mbit_per_s": 2.475608480559421,
+   "page_size": "398x866",
+   "gap_p95_ms": 67,
+   "gap_max_ms": 517,
+   "echo_ms": 404,
+   "tap_ms": [
+    590,
+    492,
+    516,
+    507,
+    507,
+    496,
+    529,
+    599,
+    503
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "turned_size": "866x398",
+   "still_frames": 4,
+   "link_mbit_per_s": 2.7166849504576267,
+   "messages_per_s": 72.28709519408866,
+   "encoders": 0,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "9.48 37.49 28.52"
+  },
+  {
+   "picture": "sim_video",
+   "path": "lan",
+   "rtt_ms": 4,
+   "link_bytes_per_s": 0,
+   "codec": "h264",
+   "arrived_fps": 53.64967760230579,
+   "drawn_fps": 38.15458438176405,
+   "mbit_per_s": 7.44872790286036,
+   "page_size": "884x1920",
+   "gap_p95_ms": 33,
+   "gap_max_ms": 33,
+   "echo_ms": 16,
+   "tap_ms": [
+    164,
+    87,
+    91,
+    79
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 0,
+   "messages_per_s": 0,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "6.00 26.30 25.29"
+  },
+  {
+   "picture": "sim_video",
+   "path": "relay_400ms",
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "h264",
+   "arrived_fps": 54.14500866341645,
+   "drawn_fps": 38.98440623765985,
+   "mbit_per_s": 1.9002612288493446,
+   "page_size": "470x1024",
+   "gap_p95_ms": 33,
+   "gap_max_ms": 67,
+   "echo_ms": 404,
+   "tap_ms": [
+    572,
+    524,
+    470,
+    480
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 2.0492770512771923,
+   "messages_per_s": 89.63189695997094,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "5.18 24.15 24.55"
+  },
+  {
+   "picture": "videotoolbox",
+   "path": "relay_400ms",
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "h264",
+   "arrived_fps": 48.97632810827562,
+   "drawn_fps": 46.310949707825245,
+   "mbit_per_s": 1.7750927051995404,
+   "page_size": "398x866",
+   "gap_p95_ms": 33,
+   "gap_max_ms": 50,
+   "echo_ms": 403,
+   "tap_ms": [
+    560,
+    475,
+    488,
+    499
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 1.9203081247746903,
+   "messages_per_s": 86.29732757126521,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "5.09 22.61 23.98"
+  },
+  {
+   "picture": "sim_video",
+   "path": "lan",
+   "rtt_ms": 4,
+   "link_bytes_per_s": 0,
+   "codec": "h264",
+   "arrived_fps": 56.147015211119665,
+   "drawn_fps": 55.313973442408695,
+   "mbit_per_s": 7.77078955695752,
+   "page_size": "884x1920",
+   "gap_p95_ms": 17,
+   "gap_max_ms": 33,
+   "echo_ms": 12,
+   "tap_ms": [
+    149,
+    88,
+    72,
+    77
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 0,
+   "messages_per_s": 0,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "4.90 20.13 23.00"
+  },
+  {
+   "picture": "sim_video",
+   "path": "relay_400ms",
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "h264",
+   "arrived_fps": 52.64210035358669,
+   "drawn_fps": 45.47877657129483,
+   "mbit_per_s": 1.8487799027267537,
+   "page_size": "470x1024",
+   "gap_p95_ms": 33,
+   "gap_max_ms": 34,
+   "echo_ms": 403,
+   "tap_ms": [
+    543,
+    474,
+    473,
+    480
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 1.991864678893713,
+   "messages_per_s": 87.63032806380494,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "7.17 19.47 22.68"
+  },
+  {
+   "picture": "videotoolbox",
+   "path": "relay_400ms",
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "h264",
+   "arrived_fps": 48.31561760649364,
+   "drawn_fps": 44.81690046947168,
+   "mbit_per_s": 1.7462397120916884,
+   "page_size": "398x866",
+   "gap_p95_ms": 33,
+   "gap_max_ms": 67,
+   "echo_ms": 403,
+   "tap_ms": [
+    594,
+    484,
+    490,
+    498
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 1.883920317503342,
+   "messages_per_s": 87.97087674275268,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "7.13 18.46 22.22"
+  },
+  {
+   "picture": "sim_video",
+   "path": "lan",
+   "rtt_ms": 4,
+   "link_bytes_per_s": 0,
+   "codec": "h264",
+   "arrived_fps": 55.973878855866666,
+   "drawn_fps": 36.14979676108056,
+   "mbit_per_s": 7.7577677083103085,
+   "page_size": "884x1920",
+   "gap_p95_ms": 33,
+   "gap_max_ms": 33,
+   "echo_ms": 11,
+   "tap_ms": [
+    148,
+    72,
+    87,
+    83
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 0,
+   "messages_per_s": 0,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "10.32 16.37 21.03"
+  },
+  {
+   "picture": "sim_video",
+   "path": "relay_400ms",
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "h264",
+   "arrived_fps": 54.31613322469468,
+   "drawn_fps": 53.48306369670857,
+   "mbit_per_s": 1.904694180183844,
+   "page_size": "470x1024",
+   "gap_p95_ms": 17,
+   "gap_max_ms": 33,
+   "echo_ms": 403,
+   "tap_ms": [
+    544,
+    473,
+    471,
+    482
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 2.0528287198197597,
+   "messages_per_s": 88.81380909763338,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "9.38 15.53 20.57"
+  },
+  {
+   "picture": "videotoolbox",
+   "path": "relay_400ms",
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "h264",
+   "arrived_fps": 48.14500141660313,
+   "drawn_fps": 46.31249271216495,
+   "mbit_per_s": 1.7441018208680674,
+   "page_size": "398x866",
+   "gap_p95_ms": 33,
+   "gap_max_ms": 33,
+   "echo_ms": 404,
+   "tap_ms": [
+    559,
+    490,
+    488,
+    504
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 1.8844903883468498,
+   "messages_per_s": 83.13753735201695,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "8.60 14.83 20.17"
+  },
+  {
+   "picture": "sim_video",
+   "path": "lan",
+   "rtt_ms": 4,
+   "link_bytes_per_s": 0,
+   "codec": "h264",
+   "arrived_fps": 56.29861585422769,
+   "drawn_fps": 53.966720522987494,
+   "mbit_per_s": 7.808057031590265,
+   "page_size": "884x1920",
+   "gap_p95_ms": 17,
+   "gap_max_ms": 33,
+   "echo_ms": 12,
+   "tap_ms": [
+    159,
+    72,
+    70,
+    83
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 0,
+   "messages_per_s": 0,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "6.69 13.66 19.53"
+  },
+  {
+   "picture": "sim_video",
+   "path": "relay_400ms",
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "h264",
+   "arrived_fps": 53.46168579227375,
+   "drawn_fps": 53.12859117674556,
+   "mbit_per_s": 1.879301167511552,
+   "page_size": "470x1024",
+   "gap_p95_ms": 17,
+   "gap_max_ms": 33,
+   "echo_ms": 408,
+   "tap_ms": [
+    533,
+    474,
+    503,
+    471
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 2.0282811532196523,
+   "messages_per_s": 89.4389045228242,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "5.58 12.85 19.06"
+  },
+  {
+   "picture": "videotoolbox",
+   "path": "relay_400ms",
+   "rtt_ms": 400,
+   "link_bytes_per_s": 1000000,
+   "codec": "h264",
+   "arrived_fps": 48.30595995621676,
+   "drawn_fps": 45.97394809626147,
+   "mbit_per_s": 1.754480461079027,
+   "page_size": "398x866",
+   "gap_p95_ms": 33,
+   "gap_max_ms": 33,
+   "echo_ms": 404,
+   "tap_ms": [
+    559,
+    492,
+    517,
+    501
+   ],
+   "tap_misses": 0,
+   "decode_errors": [],
+   "still_frames": 0,
+   "link_mbit_per_s": 1.8984476012070142,
+   "messages_per_s": 85.9559123816323,
+   "encoders": 1,
+   "tcp_listeners": 0,
+   "leaked_procs": 0,
+   "load": "7.22 12.67 18.82"
+  }
+ ],
+ "gate": {
+  "command": "make gate",
+  "exit": 0,
+  "commit": "425f9fbe9118246b61a676664b7e789f434caa21",
+  "started_at": "2026-12-25T21:15:52Z",
+  "ended_at": "2026-12-25T21:54:00Z",
+  "cli_contract_checks": 424,
+  "earlier_attempts": [
+   {
+    "commit": "425f9fbe9118246b61a676664b7e789f434caa21",
+    "started_at": "2026-12-25T20:53:13Z",
+    "exit": 2,
+    "failed": "TestAFirstFlightNeedsNoRoom (internal/leaseconn, which this work does not change)",
+    "why": "The test wants the whole first flight in one FirstFlight, which hands over what is there once 2 ms passed without a packet. A pause of 5 ms before the second packet, put into the code of the base, fails it every time (3 of 3); undisturbed it failed in none of 720 runs of the base and none of 720 of this commit. The test is unchanged."
+   }
+  ]
+ },
+ "browser_tests": {
+  "command": "npm test (tests/screen-browser)",
+  "exit": 0,
+  "commit": "425f9fbe9118246b61a676664b7e789f434caa21",
+  "tests": 30,
+  "passed": 30
+ }
+}

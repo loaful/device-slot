@@ -425,7 +425,7 @@ func (h *HostSession) handleOpenScreen(ctx context.Context, st tunnel.Stream, re
 	}
 	_ = h.screen.Serve(ctx, &tunnel.ScreenLane{
 		Control: st, Link: h.session, Rights: h.screenRights,
-		Asked: tunnel.ScreenOpenRequest{MaxSize: req.MaxSize, MaxFPS: req.MaxFPS, VideoBitRate: req.VideoBitRate},
+		Asked: req.ScreenOpenRequest,
 	}, h.screenHandler)
 }
 

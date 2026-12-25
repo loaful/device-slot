@@ -73,6 +73,7 @@ func lendVerbs(program string) []*registry.Verb {
 				"writes only <stateDir>/lend/config.json (0600, atomic, strict, versioned), ~/Applications/device-slot Approver.app on macOS, and <stateDir>/ios/ when --ios is passed",
 				"without --ios, lend setup performs zero download or build; --ios --dry-run previews without fetching or building",
 				"opt-in --ios fetch verifies the compiled-in SHA-256 of pinned appium/WebDriverAgent and facebook/idb (sim-video alone is kept) over https and extracts root-confined; pass --wda-project for zero-network builds",
+				"--ios compiles the embedded source of the video helper (H.264 of WebDriverAgent's pictures, for an iPhone and for a simulator without sim-video) with swiftc; a failure is a warning, and those screens stay MJPEG",
 				"persists only non-secret ios_wda identifiers (team id, bundle id, version, ports) in lend/config.json v1; never stores certificates, keys, thumbprints, or readiness booleans",
 				"validates broker URLs strictly (https/wss, no userinfo/query/fragment; loopback http/ws for tests)",
 				"on macOS checks adb as a GUI-launched process sees it and records a working non-standard adb_path automatically; --dry-run reports adb health and never fails only because adb is missing",
@@ -195,7 +196,9 @@ type lendSetupIOSWDA struct {
 	PhysicalBuilt      bool   `json:"physical_built"`
 	WouldBuildSim      bool   `json:"would_build_sim,omitempty"`
 	WouldBuildPhysical bool   `json:"would_build_physical,omitempty"`
-	lendSetupSimVideo
+
+	SimVideo    lendSetupSimVideo    `json:"sim_video"`
+	VideoHelper lendSetupVideoHelper `json:"video_helper"`
 }
 
 type lendSetupOutput struct {
@@ -618,7 +621,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		if dry {
 			simVideo, _ := setupSimVideo(context.Background(), env, stateDir, srcMode == "pinned_fetch", true)
 			iosWDAReport = &lendSetupIOSWDA{
-				lendSetupSimVideo:  simVideo,
+				SimVideo:           simVideo,
 				Enabled:            true,
 				DryRun:             true,
 				Version:            normWDA.WDAVersion,
@@ -631,7 +634,9 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				PhysicalBuilt:      artsBefore.PhysicalBuilt,
 				WouldBuildSim:      true,
 				WouldBuildPhysical: normWDA.AppleTeamID != "",
+				VideoHelper:        videoHelperState(stateDir),
 			}
+			iosWDAReport.VideoHelper.WouldBuild = true
 			iosWDAChange = true
 		} else {
 			if svc.mac == nil && svc.ios == nil && svc.wdaFetch == nil {
@@ -744,16 +749,17 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				reportSrcDir = wdaProjectPath
 			}
 			iosWDAReport = &lendSetupIOSWDA{
-				lendSetupSimVideo: simVideo,
-				Enabled:           true,
-				Version:           normWDA.WDAVersion,
-				SourceMode:        srcMode,
-				SourceDir:         reportSrcDir,
-				SimBuildDir:       simBuildDir,
-				PhysicalBuildDir:  physBuildDir,
-				Fetched:           fetched,
-				SimBuilt:          artsAfter.SimBuilt,
-				PhysicalBuilt:     artsAfter.PhysicalBuilt,
+				Enabled:          true,
+				Version:          normWDA.WDAVersion,
+				SourceMode:       srcMode,
+				SourceDir:        reportSrcDir,
+				SimBuildDir:      simBuildDir,
+				PhysicalBuildDir: physBuildDir,
+				Fetched:          fetched,
+				SimBuilt:         artsAfter.SimBuilt,
+				PhysicalBuilt:    artsAfter.PhysicalBuilt,
+				SimVideo:         simVideo,
+				VideoHelper:      buildVideoHelper(env, stateDir),
 			}
 			iosWDAChange = true
 		}
@@ -767,13 +773,14 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		})
 		simVideo, _ := setupSimVideo(context.Background(), env, stateDir, false, true)
 		iosWDAReport = &lendSetupIOSWDA{
-			lendSetupSimVideo: simVideo,
-			Enabled:           false,
-			Version:           ver,
-			SimBuildDir:       arts.SimBuildDir,
-			PhysicalBuildDir:  arts.PhysicalBuildDir,
-			SimBuilt:          arts.SimBuilt,
-			PhysicalBuilt:     arts.PhysicalBuilt,
+			Enabled:          false,
+			Version:          ver,
+			SimBuildDir:      arts.SimBuildDir,
+			PhysicalBuildDir: arts.PhysicalBuildDir,
+			SimBuilt:         arts.SimBuilt,
+			PhysicalBuilt:    arts.PhysicalBuilt,
+			SimVideo:         simVideo,
+			VideoHelper:      videoHelperState(stateDir),
 		}
 	}
 
@@ -1059,6 +1066,9 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		} else if adbHealth.Error == "" {
 			warnings = append(warnings, "adb is not available to GUI-launched processes; pass --adb-path <path> or install platform-tools")
 		}
+	}
+	if iosWDAReport != nil {
+		warnings = append(warnings, iosWDAReport.VideoHelper.warnings()...)
 	}
 	res := registry.Result{
 		Data: lendSetupOutput{
@@ -1356,14 +1366,14 @@ func textLendSetup(d any) string {
 		w := o.IOSWDA
 		switch {
 		case w.DryRun:
-			fmt.Fprintf(&b, "  ios_wda: dry-run (version=%s, source=%s, would_fetch=%v, would_build_sim=%v, would_build_physical=%v, sim_video=%s)\n",
-				w.Version, w.SourceMode, w.WouldFetch, w.WouldBuildSim, w.WouldBuildPhysical, w.lendSetupSimVideo.text())
+			fmt.Fprintf(&b, "  ios_wda: dry-run (version=%s, source=%s, would_fetch=%v, would_build_sim=%v, would_build_physical=%v, sim_video=%s, %s)\n",
+				w.Version, w.SourceMode, w.WouldFetch, w.WouldBuildSim, w.WouldBuildPhysical, w.SimVideo.text(), w.VideoHelper.text())
 		case w.Enabled:
-			fmt.Fprintf(&b, "  ios_wda: prepared (version=%s, source=%s, sim_built=%v, physical_built=%v, sim_video=%s)\n",
-				w.Version, w.SourceMode, w.SimBuilt, w.PhysicalBuilt, w.lendSetupSimVideo.text())
+			fmt.Fprintf(&b, "  ios_wda: prepared (version=%s, source=%s, sim_built=%v, physical_built=%v, sim_video=%s, %s)\n",
+				w.Version, w.SourceMode, w.SimBuilt, w.PhysicalBuilt, w.SimVideo.text(), w.VideoHelper.text())
 		default:
-			fmt.Fprintf(&b, "  ios_wda: configured (version=%s, sim_built=%v, physical_built=%v, sim_video=%s)\n",
-				w.Version, w.SimBuilt, w.PhysicalBuilt, w.lendSetupSimVideo.text())
+			fmt.Fprintf(&b, "  ios_wda: configured (version=%s, sim_built=%v, physical_built=%v, sim_video=%s, %s)\n",
+				w.Version, w.SimBuilt, w.PhysicalBuilt, w.SimVideo.text(), w.VideoHelper.text())
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")

@@ -1,30 +1,33 @@
 #!/usr/bin/env bash
-# Measures how many pictures a second a borrowed iPhone shows and writes
-# docs/evidence/ios-picture.json: a real simulator with WebDriverAgent in a
-# throwaway device set, whole leases over a simulated network, and the screen
-# page in Chromium (internal/cli TestIOSPicture).
+# Measures the picture of a borrowed iPhone and writes `sim_video`,
+# `host_videotoolbox` and `input_and_cli` of docs/evidence/ios-h264.json: a real
+# simulator in a throwaway device set, what `lend setup --ios` brings, whole
+# leases over a simulated network, and the screen page in Chromium (internal/cli
+# TestIOSPicture, internal/ioshost TestVideoHelperLatency).
 #
-#   scripts/record-ios-picture.sh [<before commit>]
+#   scripts/record-ios-picture.sh
 #
-# With a commit it measures that one and the working tree in turns, so that both
-# meet the same Mac; the commit must have TestIOSPicture. Without one it records
-# what the working tree does today. ROUNDS (default 5) is how often each path is
-# measured. A loaded Mac cannot take screenshots in time: it waits until the CPU
-# is MIN_IDLE percent idle (default 60). The load average does not say that, for
-# a simulator's own 200 processes raise it. Needs Xcode with an iOS runtime, `npm ci` and
-# Chromium in tests/screen-browser, and ports 8100 and 9100.
+# sim_video is the picture of idb's sim-video. host_videotoolbox is that of the
+# video helper, which works on WebDriverAgent's screenshots: on a simulator, by
+# taking sim-video away, because no iPhone takes part. mjpeg is the one without
+# either. ROUNDS (default 5) is how often each is measured, in turns, so that all
+# meet the same Mac. A loaded Mac encodes late: it waits until the CPU is MIN_IDLE
+# percent idle (default 75). The load average does not say that, for a simulator's
+# own 200 processes raise it. Needs Xcode with an iOS runtime, `npm ci` and
+# Chromium in tests/screen-browser, ffmpeg, and ports 8100 and 9100; setup
+# downloads the two pinned archives. About 15 minutes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
-before=${1:-}
 rounds=${ROUNDS:-5}
-minidle=${MIN_IDLE:-60}
+minidle=${MIN_IDLE:-75}
 
-[ -z "$(git status --porcelain -- . ':!docs/evidence')" ] ||
+[ -z "$(git status --porcelain -- . ':!docs')" ] ||
 	{ echo "commit the code first: the record names its commit" >&2; exit 2; }
-after=$(git rev-parse HEAD)
+command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null || { echo "needs ffmpeg" >&2; exit 2; }
+if command -v sim-video >/dev/null; then echo "a sim-video on PATH would stand in for the one taken away" >&2; exit 2; fi
 
-dir=$(mktemp -d /tmp/ds-picture-XXXXXX)
+dir=$(mktemp -d /tmp/ds-sim-XXXXXX)
 set_dir=$dir/set
 udid=
 cleanup() {
@@ -32,26 +35,35 @@ cleanup() {
 		xcrun simctl --set "$set_dir" shutdown "$udid" >/dev/null 2>&1 || true
 		xcrun simctl --set "$set_dir" delete "$udid" >/dev/null 2>&1 || true
 	fi
-	if [ -d "$dir/before" ]; then git worktree remove --force "$dir/before" || true; fi
 	rm -rf "$dir"
 }
 trap cleanup EXIT
 
-go test -c -o "$dir/after.test" ./internal/cli
-labels=(after)
-if [ -n "$before" ]; then
-	before=$(git rev-parse --verify "$before^{commit}")
-	git worktree add --quiet --detach "$dir/before" "$before"
-	(cd "$dir/before" && go test -c -o "$dir/before.test" ./internal/cli)
-	labels=(before after)
-fi
-
+go test -c -o "$dir/cli.test" ./internal/cli
+go test -c -o "$dir/ioshost.test" ./internal/ioshost
 app=$dir/Scene.app
-mkdir -p "$app" "$set_dir" "$dir/state"
+mkdir -p "$app" "$set_dir" "$dir/sim_video"
 xcrun --sdk iphonesimulator swiftc -O -parse-as-library -target arm64-apple-ios17.0-simulator \
 	-sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" tests/ios-picture/Scene.swift -o "$app/Scene"
 cp tests/ios-picture/Info.plist "$app/"
 codesign -s - "$app"
+
+run() { # binary test variable job
+	(cd "$root/internal/${1%.test}" && env "$3=$4" "$dir/$1" -test.run "^$2\$" -test.v -test.timeout 30m) >"$dir/log" 2>&1 ||
+		{ cat "$dir/log" >&2; exit 1; }
+}
+measure() { # state runs
+	run cli.test TestIOSPicture DEVICE_SLOT_IOS_PICTURE "$(jq -nc --arg set "$set_dir" --arg udid "$udid" --arg state "$dir/$1" --arg out "$dir/runs" \
+		--arg probe "$root/tests/screen-browser/scripts/picture-probe.mjs" --argjson runs "$2" \
+		'{device_set: $set, udid: $udid, state_dir: $state, probe: $probe, out: $out, runs: $runs, watch_ms: 6000, taps: 4}')"
+}
+# The Owner's state as setup leaves it, and without one encoder and without both.
+measure sim_video '[]'
+cp -cR "$dir/sim_video" "$dir/videotoolbox"
+rm -r "$dir/videotoolbox/ios/sim-video"
+cp -cR "$dir/videotoolbox" "$dir/mjpeg"
+rm "$dir"/mjpeg/ios/video-helper-*
+
 quiet() {
 	until [ "$(top -l 2 -s 3 -n 0 | awk '/CPU usage/ {idle = int($7)} END {print idle + 0}')" -ge "$minidle" ]; do sleep 5; done
 }
@@ -61,30 +73,21 @@ udid=$(xcrun simctl --set "$set_dir" create scene "iPhone 17" "$runtime")
 xcrun simctl --set "$set_dir" bootstatus "$udid" -b >/dev/null
 xcrun simctl --set "$set_dir" install "$udid" "$app"
 
-measure() { # label paths settings
-	quiet
-	job=$(jq -nc --arg set "$set_dir" --arg udid "$udid" --arg state "$dir/state" --arg out "$dir/runs" \
-		--arg probe "$root/tests/screen-browser/scripts/picture-probe.mjs" --arg label "$1" --argjson paths "$2" --argjson device "$3" \
-		'{device_set: $set, udid: $udid, state_dir: $state, probe: $probe, out: $out, label: $label, paths: $paths, watch_ms: 8000, taps: 6, device: $device}')
-	(cd "$root/internal/cli" && DEVICE_SLOT_IOS_PICTURE=$job "$dir/$1.test" -test.run '^TestIOSPicture$' -test.timeout 30m) >"$dir/log" 2>&1 ||
-		{ cat "$dir/log" >&2; exit 1; }
-}
-# WebDriverAgent alone, at the sizes of the relay and of a direct way, each as
-# capped before and as fast as it goes.
-measure after '[]' '[
-	{"mjpegServerFramerate": 8, "mjpegServerScreenshotQuality": 30, "mjpegScalingFactor": 33},
-	{"mjpegServerFramerate": 60, "mjpegServerScreenshotQuality": 30, "mjpegScalingFactor": 33},
-	{"mjpegServerFramerate": 30, "mjpegServerScreenshotQuality": 60, "mjpegScalingFactor": 50},
-	{"mjpegServerFramerate": 60, "mjpegServerScreenshotQuality": 60, "mjpegScalingFactor": 50}]'
+quiet
+run ioshost.test TestVideoHelperLatency DEVICE_SLOT_IOS_LATENCY "$(jq -nc --arg set "$set_dir" --arg udid "$udid" --arg state "$dir/videotoolbox" --arg out "$dir/runs" \
+	--arg gen "$(jq -r '.ios_wda.generation // ""' "$dir/videotoolbox/lend/config.json")" '{device_set: $set, udid: $udid, state_dir: $state, generation: $gen, out: $out}')"
 for ((i = 0; i < rounds; i++)); do
-	for label in "${labels[@]}"; do
-		echo "round $((i + 1)) of $rounds: $label" >&2
-		measure "$label" '["lan", "p2p", "relay", "slow"]' '[]'
-	done
+	echo "round $((i + 1)) of $rounds" >&2
+	checks=$([ $i = 0 ] && echo true || echo false)
+	quiet
+	measure sim_video '[{"picture": "sim_video", "path": "lan", "checks": '"$checks"'}, {"picture": "sim_video", "path": "relay_400ms", "checks": '"$checks"'}]'
+	measure videotoolbox '[{"picture": "videotoolbox", "path": "relay_400ms", "checks": '"$checks"'}]'
+	if [ $i = 0 ]; then measure mjpeg '[{"picture": "mjpeg", "path": "relay_400ms", "checks": true}]'; fi
 done
 
-out=docs/evidence/ios-picture.json
-jq -s --arg before "$before" --arg after "$after" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+out=docs/evidence/ios-h264.json
+[ -f "$out" ] || echo '{}' >"$out"
+jq -s --slurpfile whole "$out" --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 	--arg runtime "$runtime" -f scripts/ios-picture.jq "$dir/runs" >"$dir/out.json"
 mv "$dir/out.json" "$out"
 echo "wrote $out"
