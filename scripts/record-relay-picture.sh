@@ -112,7 +112,7 @@ mv "$dir/out.json" "$out"
 echo "wrote $out"
 
 # Two counts of the same still picture differ by up to 0.1 messages a second.
-jq -e '.relay_picture as $r | {
+missed=$(jq -r '.relay_picture as $r | {
 	"the cause is shown": $r.cause_verified,
 	"30 pictures a second at the median": ($r.jitter_400ms.after.fps_median >= 30),
 	"no encoder restart and no fall": ($r.jitter_400ms.after | .encoder_restarts == 0 and .tier_falls == 0),
@@ -121,4 +121,6 @@ jq -e '.relay_picture as $r | {
 	"a still picture costs no more": ($r.messages | .still_per_s <= .before_still_per_s + 0.1),
 	"a slow link restarts the encoder once at most": ($r.slow_link.after.encoder_restarts <= 1),
 	"a slow link answers a tap as fast": ($r.slow_link | .after.tap_ack_ms_median <= 1.05 * .before.tap_ack_ms_median)
-} | to_entries | map(select(.value | not) | "missed: " + .key) | if length == 0 then "every check holds" else .[], false end' -r "$out"
+} | to_entries | .[] | select(.value | not) | "missed: " + .key' "$out")
+[ -z "$missed" ] || { echo "$missed" >&2; exit 1; }
+echo "every check holds"
