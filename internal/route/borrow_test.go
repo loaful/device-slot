@@ -69,7 +69,7 @@ func TestABorrowedSocketServesItsOwnClassFirst(t *testing.T) {
 		t.Fatalf("dials %v, want the interactive one alone", dials)
 	}
 	next := func() []byte { s.mu.Lock(); defer s.mu.Unlock(); return s.message(Interactive, now) }
-	next() // the ping of a new socket
+	next()           // the ping of a new socket
 	fill := func() { // the test has one goroutine, and a full queue blocks
 		for s.lanes[Bulk].bytes+1200 < queueLimit {
 			if err := s.Send(Bulk, make([]byte, 1200)); err != nil {

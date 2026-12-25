@@ -694,6 +694,11 @@ type Lease interface {
 	// Begin starts to make the connections, before Handshake asks for them.
 	// Nothing is committed by it, and nothing served.
 	Begin()
+	// FirstFlight is what this side's first connection has sent first, and
+	// TakeFlight gives a side the peer's: a channel that is open already may
+	// carry both before the lease has a route. FirstFlight may return nothing.
+	FirstFlight() [][]byte
+	TakeFlight(pkts [][]byte)
 	// Grant gives the terms to a lease that was opened without. A ticket that
 	// pins another peer than PeerKey is refused.
 	Grant(LeaseTerms) error

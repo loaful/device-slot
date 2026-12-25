@@ -49,6 +49,7 @@ const (
 	MaxClaimWindow = MaxOfferTTL
 
 	msgTypeClaimRequest = "claim_request"
+	msgTypeClaimFlight  = "claim_flight"
 
 	defaultClaimDecisionTimeout = 20 * time.Second
 	claimReadyTimeout           = 10 * time.Second
@@ -750,6 +751,36 @@ type ClaimBootstrapError struct {
 func (e *ClaimBootstrapError) Error() string { return e.Err.Error() }
 func (e *ClaimBootstrapError) Unwrap() error { return e.Err }
 
+// claimFlight carries the first packets of the lease's first connection, which
+// the claim's channel brings a room socket's opening earlier than the room. The
+// Caller sends one behind a ClaimRequest for the relay alone, and the Host its
+// answer before the Grant if it has one. They are as opaque here as they are to
+// the broker: the connection proves itself.
+type claimFlight struct {
+	Type    string   `json:"type"`
+	Version int      `json:"version"`
+	RID     string   `json:"rid"`
+	Packets [][]byte `json:"packets"`
+}
+
+// maxFlight is more packets than either side's first flight has.
+const maxFlight = 16
+
+func decodeClaimFlight(raw []byte, rid string) (claimFlight, error) {
+	var f claimFlight
+	if err := decodeStrictJSON(raw, &f); err != nil {
+		return f, err
+	}
+	if f.Type != msgTypeClaimFlight || f.Version != ProtocolVersion || f.RID != rid || len(f.Packets) > maxFlight {
+		return f, envelope.New(envelope.CodeApprovalBindingFailed, "invalid claim flight")
+	}
+	return f, nil
+}
+
+func writeClaimFlight(w io.Writer, rid string, pkts [][]byte) error {
+	return writeBootstrapFrame(w, claimFlight{msgTypeClaimFlight, ProtocolVersion, rid, pkts[:min(len(pkts), maxFlight)]})
+}
+
 // beginOnRelay opens the transport of a lease that is claimed for the relay
 // alone, on the claim's own TLS session, and lets it connect. It serves nothing
 // before Negotiate has given it the Grant's terms and both sides have confirmed
@@ -781,7 +812,7 @@ func beginOnRelay(conn *tls.Conn, open LeaseOpener, cfg LeaseConfig) (Lease, err
 //     failure after the seal consumes the offer.
 //
 // The transport of a claim for the relay alone begins to connect between 2 and
-// 3, with opts.OpenRelay.
+// 3, with opts.OpenRelay, and the two sides swap its first flights there.
 //
 // A *ClaimBootstrapError with Fresh=true reports an outcome that left the
 // offer claimable.
@@ -886,6 +917,11 @@ func RunOfferBootstrap(
 			}
 		}()
 	}
+	if cr.Transport == TransportRelay {
+		if err := swapFlight(ctx, tlsConn, o.RID, begun, opts); err != nil {
+			return nil, fresh(err)
+		}
+	}
 
 	decision, err := picker(ctx, cr)
 	if err != nil {
@@ -908,6 +944,30 @@ func RunOfferBootstrap(
 	keepOpen = true
 	res.begun = begun
 	return res, nil
+}
+
+// swapFlight reads the Caller's first flight and answers with the Host's, if a
+// transport has begun.
+func swapFlight(ctx context.Context, conn *tls.Conn, rid string, begun Lease, opts ProviderBootstrapOptions) error {
+	deadline := clampDeadline(ctx, time.Now().Add(opts.handshakeTimeout()))
+	_ = conn.SetReadDeadline(deadline)
+	raw, err := readBootstrapRaw(conn)
+	if err != nil {
+		return wrapBootstrapErr("read claim flight", err)
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	f, err := decodeClaimFlight(raw, rid)
+	if err != nil || begun == nil || len(f.Packets) == 0 {
+		return err
+	}
+	begun.TakeFlight(f.Packets)
+	if pkts := begun.FirstFlight(); len(pkts) > 0 {
+		_ = conn.SetWriteDeadline(deadline)
+		if err := writeClaimFlight(conn, rid, pkts); err != nil {
+			return wrapBootstrapErr("write claim flight", err)
+		}
+	}
+	return nil
 }
 
 // awaitClaimer blocks until the paired claimer's first byte arrives or ctx
@@ -1039,15 +1099,35 @@ func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr Clai
 	if err := writeBootstrapFrame(tlsConn, cr); err != nil {
 		return nil, wrapBootstrapErr("write claim request", err)
 	}
-	_ = tlsConn.SetReadDeadline(clampDeadline(ctx, time.Now().Add(decTimeout)))
-	raw, err := readBootstrapRaw(tlsConn)
-	if err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return nil, cerr
+	if cr.Transport == TransportRelay {
+		var pkts [][]byte
+		if begun != nil {
+			pkts = begun.FirstFlight()
 		}
-		return nil, wrapBootstrapErr("claim ended without grant or deny", err)
+		if err := writeClaimFlight(tlsConn, o.RID, pkts); err != nil {
+			return nil, wrapBootstrapErr("write claim flight", err)
+		}
 	}
-	msgType, err := peekBootstrapMessageType(raw)
+	_ = tlsConn.SetReadDeadline(clampDeadline(ctx, time.Now().Add(decTimeout)))
+	next := func() (raw []byte, msgType string, err error) {
+		if raw, err = readBootstrapRaw(tlsConn); err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, "", cerr
+			}
+			return nil, "", wrapBootstrapErr("claim ended without grant or deny", err)
+		}
+		msgType, err = peekBootstrapMessageType(raw)
+		return raw, msgType, err
+	}
+	raw, msgType, err := next()
+	if err == nil && msgType == msgTypeClaimFlight && begun != nil { // once
+		f, ferr := decodeClaimFlight(raw, o.RID)
+		if ferr != nil {
+			return nil, ferr
+		}
+		begun.TakeFlight(f.Packets)
+		raw, msgType, err = next()
+	}
 	if err != nil {
 		return nil, err
 	}

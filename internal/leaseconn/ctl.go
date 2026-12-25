@@ -188,6 +188,10 @@ func (c *Conn) commit(ctx context.Context) error {
 		return c.checkHello(b, role)
 	}
 	if c.cfg.Caller {
+		// Beside a Grant the connection may be made before there is a route.
+		if _, err := c.await(ctx, onRoute); err != nil {
+			return publicError(err)
+		}
 		path := c.Path()
 		if err := send(helloCaller, path); err != nil {
 			return err

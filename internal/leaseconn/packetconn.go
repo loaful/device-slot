@@ -50,7 +50,7 @@ type packetConn struct {
 	given uint64   // bytes handed to QUIC; the reader's alone, as is waits
 	waits []uint64 // given after each packet that QUIC has not looked at
 
-	flight atomic.Pointer[flight] // records what is sent first, while set
+	flight atomic.Pointer[flight] // of the interactive connection, until it is made
 
 	mu       sync.Mutex
 	deadline *time.Timer

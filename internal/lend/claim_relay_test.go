@@ -28,6 +28,7 @@ type relayClaimed struct {
 	begun              []lend.Lease
 	dropped            bool // the Host let go of what it had made ready
 	droppedFirst       bool // before its side decided
+	flights            int  // that either side was given beside the Grant
 }
 
 func (c relayClaim) run(t *testing.T, ctx context.Context, sec *lend.OfferSecret) relayClaimed {
@@ -41,12 +42,13 @@ func (c relayClaim) run(t *testing.T, ctx context.Context, sec *lend.OfferSecret
 		t.Fatal(err)
 	}
 	opened := make(chan lend.Lease, 2)
+	var flights atomic.Int32
 	open := func(cfg lend.LeaseConfig) (lend.Lease, error) {
 		l, err := leasetest.Open(cfg)
 		if err == nil {
 			opened <- l
 		}
-		return l, err
+		return flown{l, &flights}, err
 	}
 	var dropped atomic.Bool
 	host := lend.ProviderBootstrapOptions{
@@ -70,7 +72,7 @@ func (c relayClaim) run(t *testing.T, ctx context.Context, sec *lend.OfferSecret
 		_ = b.Close()
 	}
 	<-done
-	res.dropped = dropped.Load()
+	res.dropped, res.flights = dropped.Load(), int(flights.Load())
 	close(opened)
 	for l := range opened {
 		res.begun = append(res.begun, l)
@@ -81,6 +83,19 @@ func (c relayClaim) run(t *testing.T, ctx context.Context, sec *lend.OfferSecret
 		}
 	}
 	return res
+}
+
+// flown counts the flights that a lease is given.
+type flown struct {
+	lend.Lease
+	n *atomic.Int32
+}
+
+func (l flown) TakeFlight(pkts [][]byte) {
+	if len(pkts) > 0 {
+		l.n.Add(1)
+	}
+	l.Lease.TakeFlight(pkts)
 }
 
 // Both sides of a claim for the relay alone are in the lease's room before the
@@ -121,6 +136,9 @@ func TestClaimForTheRelayBeginsBesideTheGrant(t *testing.T) {
 			}
 			if int(early) != tc.early {
 				t.Fatalf("%d room sockets before the Grant, want %d", early, tc.early)
+			}
+			if want := tc.early; res.flights != want {
+				t.Errorf("%d first flights beside the Grant, want %d", res.flights, want)
 			}
 			if ready := tc.early > 0; res.dropped == ready || res.droppedFirst == ready {
 				t.Errorf("the Host let go of its connections to the broker: %v, before it decided: %v, want %v", res.dropped, res.droppedFirst, !ready)

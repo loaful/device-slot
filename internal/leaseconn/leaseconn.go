@@ -39,9 +39,10 @@ const (
 	// may stay silent, and end with the interactive one.
 	otherIdle = 3 * time.Hour
 	// handshakeLimit is how long the interactive connection's handshake goes on
-	// without a word of the peer, and laneLimit that of the others, which are
-	// tried again: by then QUIC asks only every few seconds.
-	handshakeLimit = 20 * time.Second
+	// without a word of the peer, also while a socket is still being opened, and
+	// laneLimit that of the others, which are tried again: by then QUIC asks only
+	// every few seconds.
+	handshakeLimit = 40 * time.Second
 	laneLimit      = 5 * time.Second
 	// openWait is how long an open waits for the peer's stream credit, and
 	// how long what was opened waits for an answer while no route works.
@@ -108,6 +109,7 @@ type Conn struct {
 	open          atomic.Int64
 	streamsOpened atomic.Uint64
 	heard         [route.Classes]atomic.Int64 // when a packet last arrived, in Unix nanoseconds
+	first         *flight
 	bytes         counters
 	pictureFell   atomic.Pointer[func()] // of a picture too big for the room
 	pace          pace
@@ -202,6 +204,8 @@ func New(cfg Config) (*Conn, error) {
 		pc := newPacketConn(route.Class(i), func(k route.Class, b []byte) error { return c.sel.Send(k, b) })
 		c.lanes[i] = &lane{pc: pc, tr: &quic.Transport{Conn: pc}, ready: make(chan struct{})}
 	}
+	c.first = c.newFlight()
+	c.lanes[route.Interactive].pc.flight.Store(c.first)
 	c.sel = route.New(rc)
 	c.wg.Add(2)
 	go c.clock()
@@ -294,7 +298,7 @@ func (c *Conn) notify() {
 			}
 			same := next == c.status
 			if !same {
-				if c.timing.Began.IsZero() && (next.Met || next.Blind) {
+				if c.timing.Began.IsZero() && onRoute(next) {
 					c.timing.Began = time.Now()
 				}
 				c.status = next
@@ -645,11 +649,15 @@ func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
 		}
 		stop := func() {}
 		if k == route.Interactive {
-			st, err := c.await(ctx, func(st status) bool { return st.Met || st.Blind })
+			// Over the relay for certain, the flight is made at once: it may
+			// travel beside the Grant.
+			st, err := c.await(ctx, func(st status) bool { return onRoute(st) || c.cfg.Transport == lend.TransportRelay })
 			if err != nil {
 				return err
 			}
-			if !st.Met {
+			if st.Met {
+				l.pc.flight.Store(nil)
+			} else {
 				stop = c.repeatFlight()
 			}
 		}
@@ -672,6 +680,7 @@ func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
 		if q, err = ln.Accept(ctx); err != nil {
 			return publicError(err)
 		}
+		l.pc.flight.Store(nil)
 	}
 	if k != route.Interactive {
 		c.sel.Made(k)

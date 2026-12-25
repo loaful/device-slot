@@ -267,6 +267,43 @@ func TestBeginMakesNoLeaseBeforeTheTerms(t *testing.T) {
 	}
 }
 
+// The channel that a claim has open carries the first flight of each side. The
+// Caller has its connection before the room has a socket, and the lease is there
+// a round trip after it has one.
+func TestAFirstFlightNeedsNoRoom(t *testing.T) {
+	t.Parallel()
+	until := make(chan struct{})
+	p := newPair(t, lend.TransportRelay, func(cfg *Config) {
+		cfg.Room = &lateRoom{cfg.Room, route.Interactive, until, func([]byte) {}}
+	})
+	p.caller.Begin()
+	p.host.Begin()
+	first := p.caller.FirstFlight()
+	if len(first) == 0 {
+		t.Fatal("the Caller has no first flight")
+	}
+	p.host.TakeFlight(first)
+	answer := p.host.FirstFlight()
+	if len(answer) == 0 {
+		t.Fatal("the Host has no answer to it")
+	}
+	p.caller.TakeFlight([][]byte{[]byte("not a packet of QUIC")}) // costs nothing
+	p.caller.TakeFlight(answer)
+	select {
+	case <-p.caller.connected:
+		if p.caller.connectErr != nil {
+			t.Fatal(p.caller.connectErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the Caller waits for the room")
+	}
+	if st := p.caller.LinkStatus(); st.Path != "" {
+		t.Fatalf("status = %+v before there was a socket", st)
+	}
+	close(until)
+	p.connect(t)
+}
+
 // Without its terms a lease can only end.
 func TestALeaseWithoutTermsEnds(t *testing.T) {
 	t.Parallel()
