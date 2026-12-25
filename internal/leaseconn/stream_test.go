@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -208,6 +209,56 @@ func TestAForeignLaterConnectionEndsTheLease(t *testing.T) {
 	}
 	if _, err := st.Read(make([]byte, 1)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A route that dies while a later connection is made ends neither it nor the
+// lease, whichever word of the handshake is lost with it.
+func TestALaterConnectionOutlivesItsRoute(t *testing.T) {
+	t.Parallel()
+	const delay = 100 * time.Millisecond
+	for name, tc := range map[string]struct {
+		at  time.Duration // after the Caller's first word
+		cut func(w *wire, on bool)
+	}{
+		"both ways":           {0, func(w *wire, on bool) { w.cut.Store(on) }},
+		"the Host's answer":   {delay / 2, func(w *wire, on bool) { w.ends[1].cut.Store(on) }},
+		"the Caller's answer": {delay * 3 / 2, func(w *wire, on bool) { w.ends[0].cut.Store(on) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newPair(t, lend.TransportDirect, nil)
+			w := newWire(tunnel.PathDirectLAN)
+			w.delay = delay
+			p.add(t, w)
+			p.connect(t)
+			go echo(p.host)
+			if tc.at == 0 {
+				tc.cut(w, true)
+			}
+			p.caller.Prepare(route.Bulk)
+			time.Sleep(tc.at)
+			tc.cut(w, true)
+			time.Sleep(laneLimit + 2*time.Second)
+			tc.cut(w, false)
+			st, err := p.caller.OpenStream(t.Context(), route.Bulk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if _, err := st.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			_ = st.SetDeadline(time.Now().Add(hang))
+			if _, err := io.ReadFull(st, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-p.caller.Done():
+				t.Error("the lease ended")
+			default:
+			}
+		})
 	}
 }
 

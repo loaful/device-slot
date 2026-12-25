@@ -186,11 +186,13 @@ func (g *guarded) Write(p []byte) (int, error) {
 	}
 }
 
-var errUnrouted = envelope.New(envelope.CodeSlotOffline, "no route to the lender for %d s; a request that was just being sent may have arrived", int(openWait/time.Second))
+func unrouted() error {
+	return envelope.New(envelope.CodeSlotOffline, "no route to the lender for %d s; a request that was just being sent may have arrived", int(openWait/time.Second))
+}
 
 func (g *guarded) why(err error) error {
 	if err != nil && g.unrouted.Load() {
-		return errUnrouted
+		return unrouted()
 	}
 	return err
 }
@@ -258,7 +260,7 @@ func (c *Conn) OpenStream(ctx context.Context, class route.Class) (tunnel.Stream
 	if err == nil {
 		st, err = q.OpenStreamSync(limited)
 	} else if ctx.Err() == nil && limited.Err() != nil {
-		err = errUnrouted
+		err = unrouted()
 	}
 	if err == nil {
 		var g *guarded

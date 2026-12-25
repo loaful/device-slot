@@ -40,8 +40,9 @@ const (
 	otherIdle = 3 * time.Hour
 	// handshakeLimit is how long the interactive connection's handshake goes on
 	// without a word of the peer, also while a socket is still being opened, and
-	// laneLimit that of the others, which are tried again: by then QUIC asks only
-	// every few seconds.
+	// laneLimit the Caller's of the others, which it tries again: by then QUIC
+	// asks only every few seconds. The Host gives none of these up while the
+	// lease lives: the Caller may have it already, its last word being lost.
 	handshakeLimit = 40 * time.Second
 	laneLimit      = 5 * time.Second
 	// openWait is how long an open waits for the peer's stream credit, and
@@ -448,8 +449,11 @@ func udpKind(path tunnel.PathKind) route.Kind {
 
 func (c *Conn) quicConfig(k route.Class) *quic.Config {
 	idle, limit := otherIdle, laneLimit
-	if k == route.Interactive {
+	switch {
+	case k == route.Interactive:
 		idle, limit = interactiveIdle, handshakeLimit
+	case !c.cfg.Caller:
+		limit = otherIdle
 	}
 	return &quic.Config{
 		HandshakeIdleTimeout: limit, MaxIdleTimeout: idle,
