@@ -102,7 +102,7 @@ func TestScreenServeDetachWithUI(t *testing.T) {
 	c := s.call(t, "--json", "screen", "serve", "--serial", "emulator-5554", "--ui", "--no-open", "--detach")
 	d := offerData(t, c)
 	if c.took > 2*time.Second {
-		t.Fatalf("screen serve --detach took %s", c.took)
+		timed(t, "screen serve --detach took %s, want at most 2 s", c.took)
 	}
 	for _, k := range []string{"socket", "lease_id", "fence", "owner", "expires_at", "screen_ui_url", "stop_argv"} {
 		if d[k] == nil {

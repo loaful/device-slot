@@ -776,9 +776,9 @@ exit 0
 	if dur := time.Since(t0); dur > 500*time.Millisecond {
 		t.Fatalf("physical Stop barrier took %s (> 500ms)", dur)
 	}
-	if pidAlive(xbPID) || pidAlive(gcPID) {
+	if xb, gc := running(xbPID), running(gcPID); xb || gc {
 		_ = syscall.Kill(-xbPID, syscall.SIGKILL)
-		t.Fatalf("process group survived Stop: xcodebuild=%v grandchild=%v", pidAlive(xbPID), pidAlive(gcPID))
+		t.Fatalf("process group survived Stop: xcodebuild=%v grandchild=%v", xb, gc)
 	}
 	if _, err := os.Stat(termLog); !os.IsNotExist(err) {
 		t.Fatal("post-barrier devicectl terminate ran inside barrier")
@@ -1429,8 +1429,8 @@ exit 0
 	if reaped != 1 {
 		t.Fatalf("reaped = %d, want 1", reaped)
 	}
-	if pidAlive(xbPID) || pidAlive(gcPID) {
-		t.Fatalf("pending physical reap left host process group alive: xb=%v gc=%v", pidAlive(xbPID), pidAlive(gcPID))
+	if xb, gc := running(xbPID), running(gcPID); xb || gc {
+		t.Fatalf("pending physical reap left host process group alive: xb=%v gc=%v", xb, gc)
 	}
 	if _, serr := os.Stat(jPath); !os.IsNotExist(serr) {
 		t.Fatal("expected reaped pending physical journal to be deleted")

@@ -650,8 +650,11 @@ func captureDetached(t *testing.T, shape string, env []string, argv ...string) s
 	start := time.Now()
 	out, err := cmd.Output()
 	took := time.Since(start)
-	if err != nil || took > 2*time.Second {
+	if err != nil {
 		t.Fatalf("capture %s %s = %v after %s: %s", shape, argv[1:], err, took, out)
+	}
+	if took > 2*time.Second {
+		timed(t, "capture %s %s took %s, want at most 2 s", shape, argv[1:], took)
 	}
 	t.Logf("capture %s %s: %s", shape, strings.Join(argv[1:], " "), took.Round(time.Millisecond))
 	return string(out)
