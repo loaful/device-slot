@@ -794,20 +794,10 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "query WDA window size"}
 	}
 
-	var video screen.VideoSource
 	videoProcs := ios.NewProcessTracker()
-	if path := ios.FindSimVideo(p.stateDir, p.getenv); path != "" && p.target.IsSimulator {
-		video = &simVideo{
-			path: path, target: p.target, tracker: videoProcs, alive: runner.Alive,
-			display: func(ctx context.Context) (w, h int, err error) {
-				return ios.Runner{Environ: p.environ}.SimulatorDisplay(ctx, videoProcs, p.xcrunPath, p.target)
-			},
-		}
-	}
-
 	return WDAHandle{
 		Source:    client,
-		Video:     video,
+		Video:     videoSource(p, client, sid, runner.Alive, videoProcs),
 		SessionID: sid,
 		Window:    win,
 		DeleteSession: func(dctx context.Context) error {

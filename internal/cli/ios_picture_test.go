@@ -6,13 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,10 +25,9 @@ import (
 	"github.com/loaful/device-slot/internal/ioshost"
 	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
 	"github.com/loaful/device-slot/internal/lend"
-	"github.com/loaful/device-slot/internal/session"
+	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/tunnel"
 	"github.com/loaful/device-slot/internal/upgrade"
-	"github.com/loaful/device-slot/internal/wda"
 )
 
 // pictureJob is what scripts/record-ios-picture.sh asks of one run of
@@ -391,7 +393,7 @@ func countVideo(t *testing.T, file string) (n int) {
 	}
 	defer f.Close()
 	for r := bufio.NewReader(f); ; {
-		rec, err := screen.ReadRecord(r)
+		rec, err := screen.ReadRawRecord(r)
 		if err != nil {
 			if err != io.EOF {
 				t.Errorf("record %d: %v", n, err)
@@ -473,7 +475,7 @@ func borrowPicture(t *testing.T, job pictureJob, p picturePath, msgs *messageCou
 		t.Fatal(err)
 	}
 	host := pictureEnv(job.StateDir)
-	cfg, err := lend.LoadConfig(job.StateDir)
+	cfg, _, err := lend.LoadConfig(job.StateDir)
 	if err != nil {
 		t.Fatal(err)
 	}

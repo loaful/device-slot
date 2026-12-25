@@ -246,7 +246,7 @@ Native `--export-env` unsets inactive managed lease variables before exporting s
 
 `device-slot screen` streams Android H.264 video (backed by an embedded, SHA-256-pinned `scrcpy-server` v5.0.1 binary) or iOS video, and accepts typed touch, key, and text input over a per-lease `0600` AF_UNIX `screen.sock`.
 
-The picture of an iOS simulator is H.264 made by `sim-video` of [facebook/idb](https://github.com/facebook/idb) (MIT), which `lend setup --ios` downloads on Apple silicon (pinned by its SHA-256; one on `PATH` is used otherwise). Without an encoder the picture is WebDriverAgent's MJPEG, and the session says why in `fallback`. Touch and keys always go through WebDriverAgent.
+The picture of an iOS simulator is H.264 made by `sim-video` of [facebook/idb](https://github.com/facebook/idb) (MIT), which `lend setup --ios` downloads on Apple silicon (pinned by its SHA-256; one on `PATH` is used otherwise). That of an iPhone, and of a simulator without `sim-video`, is encoded on the Mac from WebDriverAgent's pictures by a small helper that the same setup compiles with `swiftc`. Without an encoder the picture is WebDriverAgent's MJPEG, and the session says why in `fallback`. Touch and keys always go through WebDriverAgent.
 
 ```sh
 # Terminal 1: start a local Android screen session
