@@ -350,17 +350,26 @@ func (s *SignalingConn) RID() string {
 	return s.rid
 }
 
-// leaseSecretLabel names the export of the Grant exchange's TLS session that
-// is the lease secret.
-const leaseSecretLabel = "EXPORTER-device-slot-lease-secret"
+// These labels name the export of the Grant exchange's TLS session that is the
+// lease secret: of the ticket, or on a ClaimRelayALPN session, where it is
+// needed before the ticket, of the session alone. That grants one lease at
+// most, and the lease's Hello binds the ticket.
+const (
+	leaseSecretLabel      = "EXPORTER-device-slot-lease-secret"
+	claimRelaySecretLabel = "EXPORTER-device-slot-claim-relay-secret"
+)
 
 // leaseSecret derives the secret of the lease tk grants from the Grant
 // exchange itself, which only the two sides of that exchange can do. The keys
 // of the lease's route frames and its room at the broker come from it.
 func leaseSecret(conn *tls.Conn, tk *tunnel.Ticket) ([]byte, error) {
-	digest := tunnel.TicketDigest(tk)
 	cs := conn.ConnectionState()
-	secret, err := cs.ExportKeyingMaterial(leaseSecretLabel, digest[:], 32)
+	label, about := claimRelaySecretLabel, []byte(nil)
+	if cs.NegotiatedProtocol != ClaimRelayALPN {
+		digest := tunnel.TicketDigest(tk)
+		label, about = leaseSecretLabel, digest[:]
+	}
+	secret, err := cs.ExportKeyingMaterial(label, about, 32)
 	if err != nil {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "lend TLS session cannot export the lease secret")
 	}

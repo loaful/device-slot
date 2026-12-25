@@ -114,6 +114,7 @@ type Conn struct {
 	status     status
 	timing     lend.LeaseTiming
 	begun      bool
+	untold     bool          // of the route that serves: nobody was there to tell
 	changed    chan struct{} // closed at the next change of status
 
 	statusWake chan struct{}
@@ -215,16 +216,16 @@ func (c *Conn) Grant(t lend.LeaseTerms) error {
 		return bindingFailed("peer key")
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
 	if c.cfg.Ticket != nil {
-		c.mu.Unlock()
 		return envelope.New(envelope.CodeInternal, "the lease has its terms already")
 	}
 	c.cfg.LeaseTerms = t
-	served := c.status.path != ""
-	c.mu.Unlock()
-	if served && t.OnLink != nil { // notify had nobody to tell
-		t.OnLink(c.LinkStatus())
-	}
+	c.untold = c.status.path != ""
+	wake(c.statusWake)
 	return nil
 }
 
@@ -293,12 +294,13 @@ func (c *Conn) notify() {
 				close(c.changed)
 				c.changed = make(chan struct{})
 			}
-			onLink := c.cfg.OnLink
+			onLink, tell := c.cfg.OnLink, !same || c.untold
+			c.untold = false
 			c.mu.Unlock()
 			if !paced(next.Serving) {
 				c.pace.forgive()
 			}
-			if !same && onLink != nil {
+			if tell && onLink != nil {
 				onLink(c.LinkStatus())
 			}
 		}
@@ -476,6 +478,11 @@ func (c *Conn) Handshake(ctx context.Context) error {
 		c.mu.Unlock()
 		return err // Close may have joined everything already
 	}
+	if c.cfg.Ticket == nil {
+		c.mu.Unlock()
+		c.end(tunnel.CausePathNegotiationLost)
+		return envelope.New(envelope.CodeInternal, "the lease has no terms")
+	}
 	c.wg.Add(1)
 	c.mu.Unlock()
 	defer c.wg.Done()
@@ -523,9 +530,6 @@ func (c *Conn) Handshake(ctx context.Context) error {
 
 // permitted reports why this side may no longer make or confirm the lease.
 func (c *Conn) permitted() error {
-	if c.cfg.Ticket == nil {
-		return envelope.New(envelope.CodeInternal, "the lease has no terms")
-	}
 	if c.cfg.CheckFence != nil {
 		if err := c.cfg.CheckFence(c.cfg.Ticket.LeaseID, c.cfg.Ticket.Fence); err != nil {
 			return err

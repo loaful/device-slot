@@ -1,6 +1,7 @@
 package lend_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"testing"
@@ -94,7 +95,10 @@ func TestClaimForTheRelayBeginsBesideTheGrant(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			sec := newTestOffer(t, b.url, androidInteract)
-			var early int32
+			var (
+				early   int32
+				hostKey ed25519.PrivateKey
+			)
 			res := relayClaim{tc.oldHost, tc.oldCaller, func(ctx context.Context, cr lend.ClaimRequest) (lend.ProviderDecision, error) {
 				until := time.Now().Add(100 * time.Millisecond)
 				if tc.early > 0 {
@@ -105,16 +109,23 @@ func TestClaimForTheRelayBeginsBesideTheGrant(t *testing.T) {
 				}
 				early = b.rooms.Load()
 				spec := claimSpec(androidInteract)
-				spec.HostKey = sec.OfferPriv
-				return grantPicker(t, spec)(ctx, cr)
+				if !tc.oldHost { // which has a fresh key for each lease
+					spec.HostKey = sec.OfferPriv
+				}
+				g, priv, _, err := lend.BuildSignedClaimGrant(cr, spec)
+				hostKey = priv
+				return lend.ProviderDecision{Grant: g}, err
 			}}.run(t, ctx, sec)
 			if res.hostErr != nil || res.callerErr != nil {
 				t.Fatalf("host %v, caller %v", res.hostErr, res.callerErr)
 			}
+			if !bytes.Equal(res.host.Secret, res.caller.Secret) {
+				t.Error("the two sides hold different lease secrets")
+			}
 			if int(early) != tc.early {
 				t.Fatalf("%d room sockets before the Grant, want %d", early, tc.early)
 			}
-			hostCh := negotiate(t, ctx, lend.NegotiateParams{Boot: res.host, Key: sec.OfferPriv, Broker: b.url, Open: leasetest.Open})
+			hostCh := negotiate(t, ctx, lend.NegotiateParams{Boot: res.host, Key: hostKey, Broker: b.url, Open: leasetest.Open})
 			c := <-negotiate(t, ctx, lend.NegotiateParams{Boot: res.caller, Key: res.callerKey, Broker: b.url, Open: leasetest.Open})
 			h := <-hostCh
 			if c.err != nil || h.err != nil {

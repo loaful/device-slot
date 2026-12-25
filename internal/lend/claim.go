@@ -739,19 +739,13 @@ type ClaimBootstrapError struct {
 func (e *ClaimBootstrapError) Error() string { return e.Err.Error() }
 func (e *ClaimBootstrapError) Unwrap() error { return e.Err }
 
-// claimRelaySecretLabel names the export of a ClaimRelayALPN session that is
-// the secret of the lease. One session grants one lease at most, and the
-// lease's Hello binds the ticket.
-const claimRelaySecretLabel = "EXPORTER-device-slot-claim-relay-secret"
-
 // beginOnRelay opens the lease's transport on a session of ClaimRelayALPN and
 // lets it connect. It serves nothing before Negotiate has given it the Grant's
 // terms and both sides have confirmed them.
 func beginOnRelay(conn *tls.Conn, open LeaseOpener, cfg LeaseConfig) (Lease, error) {
-	cs := conn.ConnectionState()
-	secret, err := cs.ExportKeyingMaterial(claimRelaySecretLabel, nil, 32)
+	secret, err := leaseSecret(conn, nil)
 	if err != nil {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "claim TLS session cannot export the lease secret")
+		return nil, err
 	}
 	cfg.Transport, cfg.Secret = TransportRelay, secret
 	l, err := open(cfg)

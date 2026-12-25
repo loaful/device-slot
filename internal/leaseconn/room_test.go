@@ -11,6 +11,7 @@ import (
 
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/route"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 // lateRoom opens the socket of one class only after until is closed, and
@@ -249,8 +250,10 @@ func TestBeginMakesNoLeaseBeforeTheTerms(t *testing.T) {
 	if err := p.host.Grant(terms); err != nil {
 		t.Fatal(err)
 	}
-	if links.Load() == 0 {
-		t.Error("nobody told the Host's side of the route that serves")
+	for until := time.Now().Add(hang); links.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("nobody told the Host's side of the route that serves")
+		}
 	}
 	if err := p.host.Grant(terms); err == nil {
 		t.Error("the terms changed")
@@ -266,7 +269,9 @@ func TestBeginMakesNoLeaseBeforeTheTerms(t *testing.T) {
 // Without its terms a lease can only end.
 func TestALeaseWithoutTermsEnds(t *testing.T) {
 	t.Parallel()
+	var ticket *tunnel.Ticket
 	p := newPair(t, lend.TransportRelay, func(cfg *Config) {
+		ticket = cfg.Ticket
 		cfg.PeerKey, cfg.LeaseTerms = pinned(cfg.Ticket, cfg.Caller), lend.LeaseTerms{}
 	})
 	p.caller.Begin()
@@ -278,4 +283,7 @@ func TestALeaseWithoutTermsEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.host.Begin() // after the end: nothing
+	if err := p.host.Grant(lend.LeaseTerms{Ticket: ticket}); err == nil {
+		t.Fatal("an ended lease took terms")
+	}
 }
