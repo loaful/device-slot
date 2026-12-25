@@ -51,7 +51,7 @@ limitations under the License.
   - Tracks geometry epoch across session meta, resize, and config changes.
   - Caches current-epoch SPS/PPS and prepends cached config to every forwarded keyframe.
   - Maintains a contiguous bounded GOP cache (`<= 2 MiB`) for instant late joins and static-screen snapshots; overflow or discontinuity invalidates the cache and triggers rate-limited `RESET_VIDEO` (`<= 1/s`).
-  - Separates an evictable host queue (16 frames, 512 KiB, keyframe jump on backlog) from an RTT-sized cumulative credit window; clients credit the frames they consumed (piggybacked on input or standalone), and a remote lease's proxy issues one path-paced WAN credit (80 ms QUIC, 250 ms relay) from the slowest local consumer (`docs/screen-wire.md` §6).
+  - Separates an evictable host queue (16 frames, on the relay 800 ms of video, 512 KiB, keyframe jump on backlog) from an RTT-sized cumulative credit window; clients credit the frames they consumed (piggybacked on input or standalone), and a remote lease's proxy issues one path-paced WAN credit (80 ms QUIC, 250 ms relay) from the slowest local consumer (`docs/screen-wire.md` §6).
 - **Rights & strict input allowlist:**
   - Rights tiers: `view` (video only; refuses all input), `interact` (video + allowlisted input), and `debug` (video + allowlisted input on the managed session; `debug` also grants ADB shell outside the managed session, so the server pin protects only the managed session).
   - Allowlisted caller opcodes: `INJECT_KEYCODE`, `INJECT_TEXT`, `INJECT_TOUCH_EVENT`, `INJECT_SCROLL_EVENT`, `BACK_OR_SCREEN_ON`. Clipboard, UHID, `START_APP`, camera, display power, rotate, resize, scan-file, panel, and `RESET_VIDEO` opcodes are refused with `service_not_allowed`.
