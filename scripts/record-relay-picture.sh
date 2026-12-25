@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Records the picture over a relay that stands still at times, with a host queue
 # of 16 frames (before) and with one of 800 ms (after), on simulated leases, as key "relay_picture" of docs/evidence/perf-five.json, and
-# then checks it. It takes about seven minutes: one process of 33 s for each
+# then checks it. It takes about eight minutes: one process of 33 s for each
 # side, in turns, five times over, because the machine is rarely quiet for long.
 #
 # "before" is the base commit in a git worktree of its own, with the test of this
@@ -59,14 +59,14 @@ for run in $(seq "$runs"); do
 done
 echo "one limit at a time"
 limits=(host_queue_48_frames credit_window_60_frames quic_window_256_kib no_ack_linger)
-pids=()
-for limit in "${limits[@]}"; do
-	for run in 1 2 3; do
+for run in $(seq "$runs"); do
+	pids=()
+	for limit in "${limits[@]}"; do
 		measure "$limit" "$run" '^jitter$' &
 		pids+=($!)
 	done
+	for pid in "${pids[@]}"; do wait "$pid"; done
 done
-for pid in "${pids[@]}"; do wait "$pid"; done
 
 all() { jq -s . "$dir/$1".*/relay-picture.json; }
 for limit in "${limits[@]}"; do all "$limit" | jq --arg k "$limit" '{($k): .}'; done | jq -s add >"$dir/limits.json"
@@ -92,7 +92,8 @@ jq --arg base "$base" --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +
 		jitter_400ms: {runs: ($a | length), before: ($b | jitter), after: ($a | jitter)},
 		default_relay: ($a | map(.relay_default) | {max_size: .[0].max_size, max_fps: .[0].max_fps, video_bit_rate: .[0].video_bit_rate,
 			fps: map(.swipe_fps_median) | median, moving_per_s: map(.moving_per_s) | median}),
-		messages: {runs: ($a | length), moving_per_s: ($a | moving), before_moving_per_s: ($b | moving), still_per_s: ($a | still), before_still_per_s: ($b | still)},
+		messages: {runs: ($a | length), moving_per_s: ($a | moving), before_moving_per_s: ($b | moving), still_per_s: ($a | still), before_still_per_s: ($b | still),
+			still_per_s_each: ($a | map(.messages.still_per_s)), before_still_per_s_each: ($b | map(.messages.still_per_s))},
 		slow_link: {runs: ($a | length), relay_bytes_per_s: $a[0].slow_link.relay_bytes_per_s, before: ($b | slow), after: ($a | slow)},
 		commits: {before: $base, after: $commit},
 		recorded_at: $at,
@@ -102,23 +103,22 @@ jq --arg base "$base" --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +
 			fps: "pictures that reached the viewer per second; the medians are over the runs",
 			encoder_restarts: "over all runs of the row, like tier_falls and overflows",
 			tier_falls: "leases that ended at the slow tier",
-			overflows: "keyframes after the first: each time the picture before it was dropped",
+			overflows: "keyframes after the first, that of a restarted encoder included: each time the picture before it was dropped",
 			picture_age_ms_median: "from the phone to the viewer", tap_ack_ms_median: "from a tap to its answer",
 			stood_ms: "how long something else kept a run from running at all",
 			messages: "messages at the broker per second, of both sides together, with a finger that drags all the time and with a still screen",
-			cause_counters: "the jitter row of the base with this one limit raised, 3 runs each"}
+			cause_counters: "the jitter row of the base with this one limit raised, and the same stalls"}
 	}' "$out" >"$dir/out.json"
 mv "$dir/out.json" "$out"
 echo "wrote $out"
 
-# Two counts of the same still picture differ by up to 0.1 messages a second.
 missed=$(jq -r '.relay_picture as $r | {
 	"the cause is shown": $r.cause_verified,
 	"30 pictures a second at the median": ($r.jitter_400ms.after.fps_median >= 30),
 	"no encoder restart and no fall": ($r.jitter_400ms.after | .encoder_restarts == 0 and .tier_falls == 0),
 	"the default is 1024 px, 20 fps, 1 Mbit/s": ($r.default_relay | [.max_size, .max_fps, .video_bit_rate] == [1024, 20, 1000000]),
 	"200 messages a second at most": ($r.messages.moving_per_s <= 200),
-	"a still picture costs no more": ($r.messages | .still_per_s <= .before_still_per_s + 0.1),
+	"a still picture costs no more": ($r.messages | .still_per_s <= .before_still_per_s),
 	"a slow link restarts the encoder once at most": ($r.slow_link.after.encoder_restarts <= 1),
 	"a slow link answers a tap as fast": ($r.slow_link | .after.tap_ack_ms_median <= 1.05 * .before.tap_ack_ms_median)
 } | to_entries | .[] | select(.value | not) | "missed: " + .key' "$out")
