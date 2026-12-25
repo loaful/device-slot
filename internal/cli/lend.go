@@ -60,7 +60,7 @@ func lendVerbs(program string) []*registry.Verb {
 				{Name: "turn-secret-stdin", Kind: registry.FlagBool, Help: "read owner-scoped TURN REST shared secret on stdin (never argv) for local short-lived HMAC-SHA1 credential derivation"},
 				{Name: "clear-turn", Kind: registry.FlagBool, Help: "clear configured TURN URI and shared secret from lend/config.json"},
 				{Name: "keep-awake", Kind: registry.FlagString, Input: sanitize.Name, Help: "default keep-awake checkbox state on the macOS lend page: on (default) or off"},
-				{Name: "ios", Kind: registry.FlagBool, Help: "macOS: prepare iOS WebDriverAgent (fetch pinned archive or use --wda-project, build simulator runner, and build signed physical runner when --apple-team-id is set)"},
+				{Name: "ios", Kind: registry.FlagBool, Help: "macOS: prepare iOS screens and input: WebDriverAgent (fetch pinned archive or use --wda-project, build simulator runner, and build signed physical runner when --apple-team-id is set) and, on Apple silicon, sim-video for H.264 of simulators (fetch pinned archive; not with --wda-project)"},
 				{Name: "apple-team-id", Kind: registry.FlagString, Input: sanitize.ID, Help: "10-character [A-Z0-9] Apple Team ID for automatic signing of the physical iPhone WDA runner (requires --ios)"},
 				{Name: "wda-bundle-id", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "reverse-DNS bundle identifier for WDA (default: com.loaful.device-slot.wda.<lower-team>; requires --ios)"},
 				{Name: "wda-project", Kind: registry.FlagString, Input: sanitize.Path, Help: "local WebDriverAgent directory or .tar.gz archive override (zero network fetch; requires --ios)"},
@@ -70,9 +70,9 @@ func lendVerbs(program string) []*registry.Verb {
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate and preview config, applet install/uninstall, iOS WDA plan, and adb health without writing, fetching, or building"},
 			},
 			Guardrails: []string{
-				"writes only <stateDir>/lend/config.json (0600, atomic, strict, versioned), ~/Applications/device-slot Approver.app on macOS, and <stateDir>/ios/wda/<version>/ when --ios is passed",
-				"without --ios, lend setup performs zero WebDriverAgent download or build; --ios --dry-run previews without fetching or building",
-				"opt-in --ios fetch verifies the compiled-in SHA-256 of pinned appium/WebDriverAgent over https and extracts root-confined; pass --wda-project for zero-network builds",
+				"writes only <stateDir>/lend/config.json (0600, atomic, strict, versioned), ~/Applications/device-slot Approver.app on macOS, and <stateDir>/ios/ when --ios is passed",
+				"without --ios, lend setup performs zero download or build; --ios --dry-run previews without fetching or building",
+				"opt-in --ios fetch verifies the compiled-in SHA-256 of pinned appium/WebDriverAgent and facebook/idb (sim-video alone is kept) over https and extracts root-confined; pass --wda-project for zero-network builds",
 				"persists only non-secret ios_wda identifiers (team id, bundle id, version, ports) in lend/config.json v1; never stores certificates, keys, thumbprints, or readiness booleans",
 				"validates broker URLs strictly (https/wss, no userinfo/query/fragment; loopback http/ws for tests)",
 				"on macOS checks adb as a GUI-launched process sees it and records a working non-standard adb_path automatically; --dry-run reports adb health and never fails only because adb is missing",
@@ -195,6 +195,7 @@ type lendSetupIOSWDA struct {
 	PhysicalBuilt      bool   `json:"physical_built"`
 	WouldBuildSim      bool   `json:"would_build_sim,omitempty"`
 	WouldBuildPhysical bool   `json:"would_build_physical,omitempty"`
+	lendSetupSimVideo
 }
 
 type lendSetupOutput struct {
@@ -615,7 +616,9 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		}
 
 		if dry {
+			simVideo, _ := setupSimVideo(context.Background(), env, stateDir, srcMode == "pinned_fetch", true)
 			iosWDAReport = &lendSetupIOSWDA{
+				lendSetupSimVideo:  simVideo,
 				Enabled:            true,
 				DryRun:             true,
 				Version:            normWDA.WDAVersion,
@@ -665,7 +668,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				}
 			default:
 				if needFetch {
-					fetchCfg := upgrade.WDAFetchConfig{
+					fetchCfg := upgrade.PinnedFetchConfig{
 						URL:            upgrade.PinnedWDAURL,
 						ExpectedSHA256: upgrade.PinnedWDASHA256,
 						DestDir:        srcDir,
@@ -684,6 +687,11 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 					}
 					fetched = true
 				}
+			}
+
+			simVideo, verr := setupSimVideo(context.Background(), env, stateDir, srcMode == "pinned_fetch", false)
+			if verr != nil {
+				return registry.Result{}, verr
 			}
 
 			stagedGenID = ios.NewWDAGenerationID()
@@ -736,15 +744,16 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				reportSrcDir = wdaProjectPath
 			}
 			iosWDAReport = &lendSetupIOSWDA{
-				Enabled:          true,
-				Version:          normWDA.WDAVersion,
-				SourceMode:       srcMode,
-				SourceDir:        reportSrcDir,
-				SimBuildDir:      simBuildDir,
-				PhysicalBuildDir: physBuildDir,
-				Fetched:          fetched,
-				SimBuilt:         artsAfter.SimBuilt,
-				PhysicalBuilt:    artsAfter.PhysicalBuilt,
+				lendSetupSimVideo: simVideo,
+				Enabled:           true,
+				Version:           normWDA.WDAVersion,
+				SourceMode:        srcMode,
+				SourceDir:         reportSrcDir,
+				SimBuildDir:       simBuildDir,
+				PhysicalBuildDir:  physBuildDir,
+				Fetched:           fetched,
+				SimBuilt:          artsAfter.SimBuilt,
+				PhysicalBuilt:     artsAfter.PhysicalBuilt,
 			}
 			iosWDAChange = true
 		}
@@ -756,13 +765,15 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 			Generation:  preCfg.IOSWDA.EffectiveGeneration(),
 			Now:         env.Now(),
 		})
+		simVideo, _ := setupSimVideo(context.Background(), env, stateDir, false, true)
 		iosWDAReport = &lendSetupIOSWDA{
-			Enabled:          false,
-			Version:          ver,
-			SimBuildDir:      arts.SimBuildDir,
-			PhysicalBuildDir: arts.PhysicalBuildDir,
-			SimBuilt:         arts.SimBuilt,
-			PhysicalBuilt:    arts.PhysicalBuilt,
+			lendSetupSimVideo: simVideo,
+			Enabled:           false,
+			Version:           ver,
+			SimBuildDir:       arts.SimBuildDir,
+			PhysicalBuildDir:  arts.PhysicalBuildDir,
+			SimBuilt:          arts.SimBuilt,
+			PhysicalBuilt:     arts.PhysicalBuilt,
 		}
 	}
 
@@ -1345,14 +1356,14 @@ func textLendSetup(d any) string {
 		w := o.IOSWDA
 		switch {
 		case w.DryRun:
-			fmt.Fprintf(&b, "  ios_wda: dry-run (version=%s, source=%s, would_fetch=%v, would_build_sim=%v, would_build_physical=%v)\n",
-				w.Version, w.SourceMode, w.WouldFetch, w.WouldBuildSim, w.WouldBuildPhysical)
+			fmt.Fprintf(&b, "  ios_wda: dry-run (version=%s, source=%s, would_fetch=%v, would_build_sim=%v, would_build_physical=%v, sim_video=%s)\n",
+				w.Version, w.SourceMode, w.WouldFetch, w.WouldBuildSim, w.WouldBuildPhysical, w.lendSetupSimVideo.text())
 		case w.Enabled:
-			fmt.Fprintf(&b, "  ios_wda: prepared (version=%s, source=%s, sim_built=%v, physical_built=%v)\n",
-				w.Version, w.SourceMode, w.SimBuilt, w.PhysicalBuilt)
+			fmt.Fprintf(&b, "  ios_wda: prepared (version=%s, source=%s, sim_built=%v, physical_built=%v, sim_video=%s)\n",
+				w.Version, w.SourceMode, w.SimBuilt, w.PhysicalBuilt, w.lendSetupSimVideo.text())
 		default:
-			fmt.Fprintf(&b, "  ios_wda: configured (version=%s, sim_built=%v, physical_built=%v)\n",
-				w.Version, w.SimBuilt, w.PhysicalBuilt)
+			fmt.Fprintf(&b, "  ios_wda: configured (version=%s, sim_built=%v, physical_built=%v, sim_video=%s)\n",
+				w.Version, w.SimBuilt, w.PhysicalBuilt, w.lendSetupSimVideo.text())
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")

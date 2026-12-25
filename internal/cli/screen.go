@@ -40,7 +40,7 @@ import (
 func screenGroup() registry.Group {
 	return registry.Group{
 		Name:    "screen",
-		Summary: "stream Android (H.264) or iOS (MJPEG) screen video and inject typed input over a leased screen session",
+		Summary: "stream Android or iOS screen video (H.264, or MJPEG of an iOS device without an encoder) and inject typed input over a leased screen session",
 	}
 }
 
@@ -618,12 +618,17 @@ func startLocalIOSScreenSession(
 				warnings = append(warnings, "WebDriverAgent is not ready ("+string(elig)+"); run `device-slot lend setup --ios --apple-team-id <TEAM_ID>` before serving")
 			}
 		}
+		codec, fallback := ioshost.ScreenCodec(rt.StateDir, env.Getenv, leaseRes.Kind == string(slot.KindSimulator))
+		if ready && fallback != "" {
+			warnings = append(warnings, "the picture will be MJPEG ("+fallback+"); run `device-slot lend setup --ios` for H.264")
+		}
 		return nil, screenServeInfo{
 			Serial:         leaseRes.Serial,
 			Slot:           leaseRes.Serial,
 			Platform:       string(slot.PlatformIOS),
 			Rights:         rights,
-			Codec:          screen.CodecMJPEG,
+			Codec:          codec,
+			Fallback:       fallback,
 			DeviceName:     devName,
 			WDAEligibility: string(elig),
 			WDAReady:       &ready,
@@ -833,7 +838,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 func textScreenServe(d any) string {
 	info := d.(screenServeInfo)
 	if info.DryRun {
-		if info.Codec == screen.CodecMJPEG || info.Platform == string(slot.PlatformIOS) {
+		if info.Platform == string(slot.PlatformIOS) {
 			return fmt.Sprintf("dry-run screen serve serial=%s platform=ios codec=%s rights=%s wda=%s", info.Serial, info.Codec, info.Rights, info.WDAEligibility)
 		}
 		return fmt.Sprintf("dry-run screen serve serial=%s rights=%s max=%dx%dfps@%d", info.Serial, info.Rights, info.MaxSize, info.MaxFPS, info.VideoBitRate)

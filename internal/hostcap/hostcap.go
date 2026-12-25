@@ -163,6 +163,9 @@ type ServeSpec struct {
 	// ("ready" | "runner_failed" | "not_loopback" | "udid_mismatch" | "port_in_use").
 	// Never called with "ready" before post-Commit verification succeeds.
 	OnWDAStatus func(status string)
+	// OnScreenCodec observes the codec of an iOS screen once it is there, and
+	// again when it falls back.
+	OnScreenCodec func(codec string)
 }
 
 // Session is the capability service running on one committed Session. Its

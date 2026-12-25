@@ -22,7 +22,7 @@ type Piped struct {
 	Stdin  io.WriteCloser
 	Stdout *os.File // a deadline ends a read
 
-	tracker *ProcessTracker
+	cmd     *exec.Cmd
 	proc    *trackedProc
 	closing sync.Once
 
@@ -45,7 +45,7 @@ func StartPiped(t *ProcessTracker, path string, args, env []string) (*Piped, err
 		_ = stdin.Close()
 		return nil, err
 	}
-	p := &Piped{Stdin: stdin, Stdout: out, tracker: t, proc: &trackedProc{done: make(chan struct{})}}
+	p := &Piped{Stdin: stdin, Stdout: out, cmd: cmd, proc: &trackedProc{done: make(chan struct{})}}
 	cmd.Stdout, cmd.Stderr = outW, (*pipedTail)(p)
 	cmd.WaitDelay = 100 * time.Millisecond // a child may hold its stderr
 
@@ -76,6 +76,10 @@ func StartPiped(t *ProcessTracker, path string, args, env []string) (*Piped, err
 // Done is closed when the process has ended.
 func (p *Piped) Done() <-chan struct{} { return p.proc.done }
 
+// Signal sends sig to the process itself, and nothing once it is known to have
+// ended (os.Process.Signal, with the instant that go.dev/issue/13987 leaves).
+func (p *Piped) Signal(sig os.Signal) { _ = p.cmd.Process.Signal(sig) }
+
 // Close kills the process with its group and returns when it is gone. A read of
 // Stdout that waits ends. It may be called again.
 func (p *Piped) Close() {
@@ -92,7 +96,8 @@ func (p *Piped) Close() {
 	<-p.proc.done
 }
 
-// Stderr is the end of what the process said, for the Host's audit log.
+// Stderr is the end of what the process said, for the Host's audit log. It may
+// miss the last words before Done.
 func (p *Piped) Stderr() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()

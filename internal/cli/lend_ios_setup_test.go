@@ -216,7 +216,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 	}))
 	defer tlsSrv.Close()
 
-	runCLIWithOpts := func(t *testing.T, stateDir, binDir string, fetchCfg *upgrade.WDAFetchConfig, acquireLockFn func(context.Context, string, string, time.Duration) (*lock.Handle, error), args ...string) (int, struct {
+	runCLIWithOpts := func(t *testing.T, stateDir, binDir string, fetchCfg *upgrade.PinnedFetchConfig, acquireLockFn func(context.Context, string, string, time.Duration) (*lock.Handle, error), args ...string) (int, struct {
 		OK    bool            `json:"ok"`
 		Data  lendSetupOutput `json:"data"`
 		Error *envelope.Error `json:"error"`
@@ -252,7 +252,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 		return code, doc
 	}
-	runCLI := func(t *testing.T, stateDir, binDir string, fetchCfg *upgrade.WDAFetchConfig, args ...string) (int, struct {
+	runCLI := func(t *testing.T, stateDir, binDir string, fetchCfg *upgrade.PinnedFetchConfig, args ...string) (int, struct {
 		OK    bool            `json:"ok"`
 		Data  lendSetupOutput `json:"data"`
 		Error *envelope.Error `json:"error"`
@@ -268,7 +268,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		writeFakeXcodebuild(t, binDir, xbLog)
 		beforeHits := fetchHits.Load()
 
-		code, doc := runCLI(t, stateDir, binDir, &upgrade.WDAFetchConfig{
+		code, doc := runCLI(t, stateDir, binDir, &upgrade.PinnedFetchConfig{
 			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
 		}, "--apple-team-id", "ABCDE12345")
 		if code == 0 || doc.Error == nil || doc.Error.Code != envelope.CodeUsageError {
@@ -276,7 +276,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 
 		// Plain `lend setup --broker ...` without --ios performs ZERO fetch and ZERO build.
-		code, doc = runCLI(t, stateDir, binDir, &upgrade.WDAFetchConfig{
+		code, doc = runCLI(t, stateDir, binDir, &upgrade.PinnedFetchConfig{
 			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
 		}, "--broker", "https://relay.example.com/slot")
 		if code != 0 || !doc.OK {
@@ -297,7 +297,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		writeFakeXcodebuild(t, binDir, xbLog)
 		beforeHits := fetchHits.Load()
 
-		code, doc := runCLI(t, stateDir, binDir, &upgrade.WDAFetchConfig{
+		code, doc := runCLI(t, stateDir, binDir, &upgrade.PinnedFetchConfig{
 			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
 		}, "--ios", "--apple-team-id", "ABCDE12345", "--dry-run")
 		if code != 0 || !doc.OK || !doc.Data.DryRun || doc.Data.IOSWDA == nil {
@@ -334,7 +334,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			t.Fatal(err)
 		}
 		beforeHits := fetchHits.Load()
-		code, doc := runCLI(t, stateDir1, binDir1, &upgrade.WDAFetchConfig{
+		code, doc := runCLI(t, stateDir1, binDir1, &upgrade.PinnedFetchConfig{
 			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
 		}, "--ios", "--wda-project", tbPath)
 		if code != 0 || !doc.OK || doc.Data.IOSWDA == nil || !doc.Data.IOSWDA.SimBuilt || doc.Data.IOSWDA.PhysicalBuilt {
@@ -349,7 +349,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		binDir2 := t.TempDir()
 		xbLog2 := filepath.Join(t.TempDir(), "xb2.log")
 		writeFakeXcodebuild(t, binDir2, xbLog2)
-		code, doc = runCLI(t, stateDir2, binDir2, &upgrade.WDAFetchConfig{
+		code, doc = runCLI(t, stateDir2, binDir2, &upgrade.PinnedFetchConfig{
 			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
 		}, "--ios", "--apple-team-id", "TEAM123456", "--sim-wda-port", "8101", "--sim-mjpeg-port", "9101")
 		if code != 0 || !doc.OK || doc.Data.IOSWDA == nil || !doc.Data.IOSWDA.Fetched || !doc.Data.IOSWDA.SimBuilt || !doc.Data.IOSWDA.PhysicalBuilt {
@@ -480,7 +480,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		fetchCfg := &upgrade.WDAFetchConfig{
+		fetchCfg := &upgrade.PinnedFetchConfig{
 			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
 		}
 		hits0 := fetchHits.Load()
@@ -539,7 +539,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		stateDir := t.TempDir()
 		binOK := t.TempDir()
 		writeFakeXcodebuild(t, binOK, filepath.Join(t.TempDir(), "xb-ok.log"))
-		fetchCfg := &upgrade.WDAFetchConfig{
+		fetchCfg := &upgrade.PinnedFetchConfig{
 			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
 		}
 
@@ -675,7 +675,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 	t.Run("regression_S3_9_sim_rebuild_not_visible_before_config_commit", func(t *testing.T) {
 		binOK := t.TempDir()
 		writeFakeXcodebuild(t, binOK, filepath.Join(t.TempDir(), "xb-s39.log"))
-		fetchCfg := &upgrade.WDAFetchConfig{
+		fetchCfg := &upgrade.PinnedFetchConfig{
 			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
 		}
 		envOK := func(k string) string {
@@ -764,7 +764,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		stateDir := t.TempDir()
 		binOK := t.TempDir()
 		writeFakeXcodebuild(t, binOK, filepath.Join(t.TempDir(), "xb-ok.log"))
-		fetchCfg := &upgrade.WDAFetchConfig{
+		fetchCfg := &upgrade.PinnedFetchConfig{
 			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
 		}
 
@@ -904,7 +904,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		stateDir := t.TempDir()
 		binUnsigned := t.TempDir()
 		writeFakeXcodebuildWithOpts(t, binUnsigned, filepath.Join(t.TempDir(), "xb-unsigned.log"), fakeXcodeOpts{omitSign: true})
-		fetchCfg := &upgrade.WDAFetchConfig{
+		fetchCfg := &upgrade.PinnedFetchConfig{
 			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
 		}
 		code, doc := runCLI(t, stateDir, binUnsigned, fetchCfg, "--ios", "--apple-team-id", "TEAM999999")

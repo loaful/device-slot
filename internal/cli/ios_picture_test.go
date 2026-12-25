@@ -192,7 +192,7 @@ func startPictureWDA(t *testing.T, job pictureJob) (*wda.Client, string, wda.Win
 	gen := ios.WDALookupConfig{Generation: "gen-ios-picture"}
 	arts := ios.FindWDABuildArtifactsForConfig(job.StateDir, ver, gen)
 	if !arts.SimBuilt {
-		src, err := upgrade.FetchAndExtractWDAArchive(ctx, upgrade.WDAFetchConfig{
+		src, err := upgrade.FetchAndExtractWDAArchive(ctx, upgrade.PinnedFetchConfig{
 			URL: upgrade.PinnedWDAURL, ExpectedSHA256: upgrade.PinnedWDASHA256, DestDir: ios.WDASourceDir(job.StateDir, ver),
 		})
 		if err != nil {

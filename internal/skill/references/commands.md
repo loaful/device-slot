@@ -300,7 +300,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--turn-secret-stdin`: read owner-scoped TURN REST shared secret on stdin (never argv) for local short-lived HMAC-SHA1 credential derivation
   - `--clear-turn`: clear configured TURN URI and shared secret from lend/config.json
   - `--keep-awake`: default keep-awake checkbox state on the macOS lend page: on (default) or off
-  - `--ios`: macOS: prepare iOS WebDriverAgent (fetch pinned archive or use --wda-project, build simulator runner, and build signed physical runner when --apple-team-id is set)
+  - `--ios`: macOS: prepare iOS screens and input: WebDriverAgent (fetch pinned archive or use --wda-project, build simulator runner, and build signed physical runner when --apple-team-id is set) and, on Apple silicon, sim-video for H.264 of simulators (fetch pinned archive; not with --wda-project)
   - `--apple-team-id`: 10-character [A-Z0-9] Apple Team ID for automatic signing of the physical iPhone WDA runner (requires --ios)
   - `--wda-bundle-id`: reverse-DNS bundle identifier for WDA (default: com.loaful.device-slot.wda.<lower-team>; requires --ios)
   - `--wda-project`: local WebDriverAgent directory or .tar.gz archive override (zero network fetch; requires --ios)
