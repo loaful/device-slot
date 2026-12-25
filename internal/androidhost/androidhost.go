@@ -81,8 +81,9 @@ func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap
 	}
 	tk := spec.Ticket
 	handler := spec.ScreenHandler
+	var hs *screen.HostScreen
 	if handler == nil && tk.Capabilities.AllowScreen {
-		hs := screen.NewHostScreen(screen.HostScreenConfig{Bridge: d.HostBridge, StateDir: spec.StateDir, Now: spec.Now})
+		hs = screen.NewHostScreen(screen.HostScreenConfig{Bridge: d.HostBridge, StateDir: spec.StateDir, Now: spec.Now})
 		if spec.Gate != nil {
 			// An Owner Stop ends the capture even while no lane is open.
 			if err := spec.Gate.RegisterSink(session.Sink{
@@ -95,12 +96,17 @@ func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap
 		d.screen.Store(hs)
 		handler = hs.Serve
 	}
-	return adbcap.ServeHostSession(d.HostBridge, transport, adbcap.HostSessionOptions{
+	sess := adbcap.ServeHostSession(d.HostBridge, transport, adbcap.HostSessionOptions{
 		Gate:             spec.Gate,
 		Granted:          tk.Grants,
 		AllowScreen:      tk.Capabilities.AllowScreen,
 		ScreenRights:     tk.Rights,
 		ScreenHandler:    handler,
 		OnCallerReleased: spec.OnCallerReleased,
-	}), nil
+	})
+	if hs != nil {
+		// Beside the Caller's first command, which is served already.
+		hs.Prepare(transport, tk.Rights)
+	}
+	return sess, nil
 }

@@ -477,6 +477,9 @@ func (s *Session) setStreamGen(g uint64) { s.streamGen.Store(g) }
 func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	s, err := launchSession(ctx, cfg)
 	if err != nil {
+		if s != nil {
+			s.abort(err)
+		}
 		return nil, err
 	}
 	if err := s.connect(ctx); err != nil {
@@ -486,7 +489,8 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 }
 
 // launchSession runs steps 1-4: a server that listens, or is about to, and
-// has no encoder until connect. Until then it ends with abort.
+// has no encoder until connect. Until then it ends with abort. So does a session
+// that comes with an error: its server may run all the same.
 func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	if cfg.Bridge == nil {
 		return nil, envelope.New(envelope.CodeInternal, "screen session requires a HostBridge")
@@ -619,21 +623,20 @@ func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 	s.streamGen.Store(1)
 
-	abortCleanup := func(cause error) (*Session, error) {
+	failed := func(cause error) (*Session, error) {
 		started = true
-		s.abort(cause)
-		return nil, cause
+		return s, cause
 	}
 
 	// Step 3: the jar on the device is the pinned one, by size + SHA-256.
 	if err := jar.verified(ctx); err != nil {
 		if ownJar && jar.touched() {
-			return abortCleanup(err)
+			return failed(err)
 		}
 		// No server ran, and no byte of a jar of its own reached the device:
 		// retire the write-ahead journal cleanly without falsely parking
 		// cleanup_pending. A lease's jar is its owner's to remove.
-		if jar.touched() {
+		if jar.touched() && ctx.Err() == nil {
 			s.auditStartFailure(err)
 		}
 		if jerr := retireOrPark(s.bridge, cfg.StateDir, nowFn, journal); jerr != nil {
@@ -643,18 +646,18 @@ func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 	if cfg.OnAfterPush != nil {
 		if err := cfg.OnAfterPush(journal); err != nil {
-			return abortCleanup(err)
+			return failed(err)
 		}
 	}
 
 	// Step 4: launch host-built shell: wrapper holding stdin open.
 	wrapperCmd, err := BuildLaunchWrapperCommandForPath(pathClass, jar.path(), scidHex, enc)
 	if err != nil {
-		return abortCleanup(err)
+		return failed(err)
 	}
 	wrapperStream, err := cfg.Bridge.OpenHostShell(ctx, wrapperCmd)
 	if err != nil {
-		return abortCleanup(classifyScreenDeviceError("launch scrcpy-server wrapper", err))
+		return failed(classifyScreenDeviceError("launch scrcpy-server wrapper", err))
 	}
 	s.wrapperStream = wrapperStream
 	s.launchedAt = time.Now()
@@ -728,6 +731,19 @@ func (s *Session) connect(ctx context.Context) error {
 	go s.pumpVideo()
 	go s.watchBridgeDone()
 	return nil
+}
+
+// serverArgs is what a server of c is launched with, apart from its name.
+func (c SessionConfig) serverArgs() string {
+	path := c.Path
+	if path == "" {
+		path = PathDirect
+	}
+	enc, err := ResolveEncoderOptions(path, c.Encoder)
+	if err != nil {
+		return ""
+	}
+	return FormatFixedServerArgsForPath(path, "", enc)
 }
 
 // abort ends a session that never began to serve.

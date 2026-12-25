@@ -127,15 +127,7 @@ func (m *tiers) done(t *testing.T, l *lab, w *labLoad, from time.Duration) {
 	if n := l.dev.jars.Load(); n != 1 {
 		t.Errorf("the lease pushed the screen's server %d times", n)
 	}
-	l.dev.mu.Lock()
-	left := len(l.dev.procs)
-	for name := range l.dev.files {
-		if filepath.Ext(name) == ".jar" {
-			left++
-		}
-	}
-	l.dev.mu.Unlock()
-	if left != 0 {
+	if left := l.dev.screenLeft(); left != 0 {
 		t.Errorf("%d servers and jars left on the phone", left)
 	}
 	if len(out.Broken)+len(out.Hashes)+len(out.Late)+out.Repeated > 0 {
