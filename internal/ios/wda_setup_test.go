@@ -119,6 +119,20 @@ exit 0
 	return fakeXB
 }
 
+// writeWDAGeneration finishes generation m.Generation of stateDir with its
+// manifest, whatever build is in it, and returns its directory.
+func writeWDAGeneration(t *testing.T, stateDir string, m WDAGenerationManifest) string {
+	t.Helper()
+	dir := WDAGenerationDir(stateDir, m.WDAVersion, m.Generation)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteWDAGenerationManifest(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestWDABuildAndFindArtifacts(t *testing.T) {
 	t.Parallel()
 
@@ -147,7 +161,13 @@ func TestWDABuildAndFindArtifacts(t *testing.T) {
 
 	stateDir := filepath.Join(dir, "state")
 	ver := "v16.15.3"
-	if arts := FindWDABuildArtifacts(stateDir, ver); arts.SimBuilt || arts.PhysicalBuilt {
+	lookup := WDALookupConfig{
+		AppleTeamID: "ABCDE12345",
+		WDABundleID: "com.loaful.device-slot.wda.abcde12345",
+		Generation:  "gen-built",
+	}
+	genDir := WDAGenerationDir(stateDir, ver, lookup.Generation)
+	if arts := FindWDABuildArtifactsForConfig(stateDir, ver, lookup); arts.SimBuilt || arts.PhysicalBuilt {
 		t.Fatalf("expected no built artifacts initially, got %+v", arts)
 	}
 
@@ -155,25 +175,31 @@ func TestWDABuildAndFindArtifacts(t *testing.T) {
 	ctx := context.Background()
 	if err := r.BuildWDASimulator(ctx, getenv, WDABuildOptions{
 		ProjectDir:     projDir,
-		DerivedDataDir: WDASimBuildDir(stateDir, ver),
+		DerivedDataDir: filepath.Join(genDir, "build-sim"),
 		XcodebuildPath: fakeXB,
 	}); err != nil {
 		t.Fatalf("BuildWDASimulator: %v", err)
 	}
 	if err := r.BuildWDAPhysical(ctx, getenv, WDABuildOptions{
 		ProjectDir:     projDir,
-		DerivedDataDir: WDAPhysicalBuildDir(stateDir, ver),
+		DerivedDataDir: filepath.Join(genDir, "build-ios"),
 		XcodebuildPath: fakeXB,
-		AppleTeamID:    "ABCDE12345",
-		WDABundleID:    "com.loaful.device-slot.wda.abcde12345",
+		AppleTeamID:    lookup.AppleTeamID,
+		WDABundleID:    lookup.WDABundleID,
 	}); err != nil {
 		t.Fatalf("BuildWDAPhysical: %v", err)
 	}
 
-	arts := FindWDABuildArtifactsForConfig(stateDir, ver, WDALookupConfig{
-		AppleTeamID: "ABCDE12345",
-		WDABundleID: "com.loaful.device-slot.wda.abcde12345",
+	writeWDAGeneration(t, stateDir, WDAGenerationManifest{
+		Generation:     lookup.Generation,
+		WDAVersion:     ver,
+		SimBuilt:       true,
+		PhysicalBuilt:  true,
+		AppleTeamID:    lookup.AppleTeamID,
+		WDABundleID:    lookup.WDABundleID,
+		RunnerBundleID: RunnerBundleID(lookup.WDABundleID, false),
 	})
+	arts := FindWDABuildArtifactsForConfig(stateDir, ver, lookup)
 	if !arts.SimBuilt || !arts.PhysicalBuilt {
 		t.Fatalf("expected both sim and physical artifacts built, got %+v", arts)
 	}
@@ -235,16 +261,32 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 	team := "TEAM123456"
 	bundle := "com.loaful.device-slot.wda.team123456"
 	runnerBundle := RunnerBundleID(bundle, false)
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+
+	const gen = "gen-signed"
+	physProducts := func(st string) string {
+		return filepath.Join(WDAGenerationDir(st, ver, gen), "build-ios", "Build", "Products")
+	}
+	// The manifest vouches for the build every time: only what is on disk can
+	// make it ineligible.
+	physicalBuild := func(t *testing.T, st string) WDABuildArtifacts {
+		t.Helper()
+		writeWDAGeneration(t, st, WDAGenerationManifest{
+			Generation: gen, WDAVersion: ver, PhysicalBuilt: true,
+			AppleTeamID: team, WDABundleID: bundle, RunnerBundleID: runnerBundle,
+		})
+		return FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Generation: gen, Now: now})
+	}
 
 	// 1. Empty 0-byte stub files (the old permissive fixture) MUST NOT qualify.
 	t.Run("empty_stub_files_ineligible", func(t *testing.T) {
 		st := t.TempDir()
-		prod := filepath.Join(WDAPhysicalBuildDir(st, ver), "Build", "Products")
+		prod := physProducts(st)
 		app := filepath.Join(prod, "Debug-iphoneos", "WebDriverAgentRunner-Runner.app")
 		_ = os.MkdirAll(app, 0o700)
 		_ = os.WriteFile(filepath.Join(app, "Info.plist"), nil, 0o600)
 		_ = os.WriteFile(filepath.Join(prod, "WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun"), nil, 0o600)
-		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle})
+		arts := physicalBuild(t, st)
 		if arts.PhysicalBuilt {
 			t.Fatalf("0-byte stub files must not report PhysicalBuilt=true")
 		}
@@ -253,7 +295,7 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 	// Helper to create a valid complete signed physical artifact tree.
 	makeCompleteSigned := func(t *testing.T, st, provTeam, provAppID, infoBundle, expDate string, binaryInfo bool) string {
 		t.Helper()
-		prod := filepath.Join(WDAPhysicalBuildDir(st, ver), "Build", "Products")
+		prod := physProducts(st)
 		app := filepath.Join(prod, "Debug-iphoneos", "WebDriverAgentRunner-Runner.app")
 		_ = os.MkdirAll(filepath.Join(app, "PlugIns", "WebDriverAgentRunner.xctest"), 0o700)
 		_ = os.MkdirAll(filepath.Join(app, "_CodeSignature"), 0o700)
@@ -285,12 +327,10 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 		return app
 	}
 
-	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
-
 	t.Run("binary_bplist00_info_plist_and_wildcard_profile_eligible", func(t *testing.T) {
 		st := t.TempDir()
 		makeCompleteSigned(t, st, team, team+".*", runnerBundle, "2099-01-01T00:00:00Z", true)
-		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		arts := physicalBuild(t, st)
 		if !arts.PhysicalBuilt {
 			t.Fatalf("expected valid signed bplist00 bundle with wildcard profile to report PhysicalBuilt=true")
 		}
@@ -302,11 +342,11 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 	t.Run("xctestrun_missing_environment_variables_ineligible", func(t *testing.T) {
 		st := t.TempDir()
 		makeCompleteSigned(t, st, team, team+"."+runnerBundle, runnerBundle, "2099-01-01T00:00:00Z", false)
-		xr := filepath.Join(WDAPhysicalBuildDir(st, ver), "Build", "Products", "WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun")
+		xr := filepath.Join(physProducts(st), "WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun")
 		_ = os.WriteFile(xr, []byte(
 			`<?xml version="1.0"?><plist version="1.0"><dict><key>T</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>`,
 		), 0o600)
-		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		arts := physicalBuild(t, st)
 		if arts.PhysicalBuilt {
 			t.Fatalf("xctestrun without EnvironmentVariables cannot launch and must not report PhysicalBuilt=true")
 		}
@@ -315,7 +355,7 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 	t.Run("binary_bplist00_xctestrun_ineligible", func(t *testing.T) {
 		st := t.TempDir()
 		makeCompleteSigned(t, st, team, team+"."+runnerBundle, runnerBundle, "2099-01-01T00:00:00Z", false)
-		xr := filepath.Join(WDAPhysicalBuildDir(st, ver), "Build", "Products", "WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun")
+		xr := filepath.Join(physProducts(st), "WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun")
 		w := &bplistWriter{}
 		raw, err := w.encode(bpDict{
 			{"TestHostPath", "WebDriverAgentRunner-Runner.app"},
@@ -325,7 +365,7 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 			t.Fatal(err)
 		}
 		_ = os.WriteFile(xr, raw, 0o600)
-		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		arts := physicalBuild(t, st)
 		if arts.PhysicalBuilt {
 			t.Fatalf("binary bplist00 xctestrun cannot be patched by WritePerLeaseXCTestRun and must not report PhysicalBuilt=true")
 		}
@@ -335,7 +375,7 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 		st := t.TempDir()
 		app := makeCompleteSigned(t, st, team, team+"."+runnerBundle, runnerBundle, "2099-01-01T00:00:00Z", false)
 		_ = os.RemoveAll(filepath.Join(app, "_CodeSignature"))
-		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		arts := physicalBuild(t, st)
 		if arts.PhysicalBuilt {
 			t.Fatalf("unsigned bundle without _CodeSignature must not report PhysicalBuilt=true")
 		}
@@ -344,7 +384,7 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 	t.Run("wrong_team_ineligible", func(t *testing.T) {
 		st := t.TempDir()
 		makeCompleteSigned(t, st, "OTHERTEAM9", "OTHERTEAM9."+runnerBundle, runnerBundle, "2099-01-01T00:00:00Z", false)
-		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		arts := physicalBuild(t, st)
 		if arts.PhysicalBuilt {
 			t.Fatalf("wrong-team bundle must not report PhysicalBuilt=true")
 		}
@@ -353,7 +393,7 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 	t.Run("wrong_bundle_id_ineligible", func(t *testing.T) {
 		st := t.TempDir()
 		makeCompleteSigned(t, st, team, team+".com.other.wda.xctrunner", "com.other.wda.xctrunner", "2099-01-01T00:00:00Z", false)
-		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		arts := physicalBuild(t, st)
 		if arts.PhysicalBuilt {
 			t.Fatalf("wrong-bundle product must not report PhysicalBuilt=true")
 		}
@@ -362,7 +402,7 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 	t.Run("expired_mobileprovision_ineligible", func(t *testing.T) {
 		st := t.TempDir()
 		makeCompleteSigned(t, st, team, team+"."+runnerBundle, runnerBundle, "2020-01-01T00:00:00Z", false)
-		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		arts := physicalBuild(t, st)
 		if arts.PhysicalBuilt {
 			t.Fatalf("expired provisioning profile must not report PhysicalBuilt=true")
 		}
@@ -410,19 +450,7 @@ func TestRegressionS3_4PruneOldWDAGenerationsAndMonotonicTimestamp(t *testing.T)
 	stateDir := t.TempDir()
 	ver := "v16.15.3"
 	writeCompleted := func(id string, ts int64) string {
-		dir := WDAGenerationDir(stateDir, ver, id)
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := WriteWDAGenerationManifest(dir, WDAGenerationManifest{
-			Generation:        id,
-			WDAVersion:        ver,
-			SimBuilt:          true,
-			CompletedUnixNano: ts,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return dir
+		return writeWDAGeneration(t, stateDir, WDAGenerationManifest{Generation: id, WDAVersion: ver, SimBuilt: true, CompletedUnixNano: ts})
 	}
 
 	// KeepGen has an older timestamp than two other completed generations (index >= maxRetain).
@@ -511,72 +539,44 @@ func TestRegressionS3_4PruneOldWDAGenerationsAndMonotonicTimestamp(t *testing.T)
 	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
 		t.Fatalf("WriteWDAGenerationManifest recreated missing genDir: stat err=%v", err)
 	}
+}
 
-	// S3-9: Exact committed generation lookup resolves strictly that generation
-	// and never falls back to a newer uncommitted sibling manifest; unpinned
-	// lookup ignores RequireConfigPin manifests while preserving historical ones.
-	stPin := t.TempDir()
-	makeSimGen := func(id string, ts int64, requirePin bool) {
-		dir := WDAGenerationDir(stPin, ver, id)
+// TestWDABuildIsFoundByItsCommittedGenerationOnly: complete builds nobody
+// committed are on disk, one in a generation and one beside gens/. Only a
+// config that names a generation finds one, and it finds that one.
+func TestWDABuildIsFoundByItsCommittedGenerationOnly(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	ver := "v16.15.3"
+	writeSimRunner := func(dir string) {
 		app := filepath.Join(dir, "build-sim", "Build", "Products", "Debug-iphonesimulator", "WebDriverAgentRunner-Runner.app")
 		if err := os.MkdirAll(filepath.Join(app, "PlugIns", "WebDriverAgentRunner.xctest"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.WriteFile(filepath.Join(app, "Info.plist"), []byte(`<plist version="1.0"><dict/></plist>`), 0o600)
-		_ = os.WriteFile(filepath.Join(app, "WebDriverAgentRunner-Runner"), []byte("#!/bin/sh\n"), 0o755)
-		_ = os.WriteFile(filepath.Join(app, "PlugIns", "WebDriverAgentRunner.xctest", "Info.plist"), []byte(`<plist version="1.0"><dict/></plist>`), 0o600)
-		if err := WriteWDAGenerationManifest(dir, WDAGenerationManifest{
-			Generation:        id,
-			WDAVersion:        ver,
-			SimBuilt:          true,
-			CompletedUnixNano: ts,
-			RequireConfigPin:  requirePin,
-		}); err != nil {
-			t.Fatal(err)
+		for _, f := range []string{"Info.plist", "WebDriverAgentRunner-Runner", "PlugIns/WebDriverAgentRunner.xctest/Info.plist"} {
+			if err := os.WriteFile(filepath.Join(app, f), []byte("stub"), 0o700); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	makeSimGen("gen-historical", 1000, false)
-	makeSimGen("gen-pinned-pending", 5000, true)
+	writeSimRunner(WDABaseDir(stateDir, ver))
+	for i, id := range []string{"gen-committed", "gen-newer"} {
+		dir := writeWDAGeneration(t, stateDir, WDAGenerationManifest{
+			Generation: id, WDAVersion: ver, SimBuilt: true, CompletedUnixNano: int64(i + 1),
+		})
+		writeSimRunner(dir)
+	}
+	// Built, but without its manifest.
+	writeSimRunner(WDAGenerationDir(stateDir, ver, "gen-staged"))
 
-	artsPinned := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{Generation: "gen-pinned-pending"})
-	if !artsPinned.SimBuilt || artsPinned.Generation != "gen-pinned-pending" {
-		t.Fatalf("pinned lookup resolved %+v, want SimBuilt=true Generation=gen-pinned-pending", artsPinned)
+	arts := FindWDABuildArtifactsForConfig(stateDir, ver, WDALookupConfig{Generation: "gen-committed"})
+	if want := filepath.Join(WDAGenerationDir(stateDir, ver, "gen-committed"), "build-sim"); !arts.SimBuilt || arts.SimBuildDir != want {
+		t.Errorf("committed generation: %+v, want a simulator build in %s", arts, want)
 	}
-	artsPinnedHist := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{Generation: "gen-historical"})
-	if !artsPinnedHist.SimBuilt || artsPinnedHist.Generation != "gen-historical" {
-		t.Fatalf("pinned historical lookup resolved %+v, want SimBuilt=true Generation=gen-historical", artsPinnedHist)
-	}
-	artsMissingPin := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{Generation: "gen-deleted"})
-	if artsMissingPin.SimBuilt {
-		t.Fatalf("missing pinned generation must fail closed (never fall back to newer sibling), got %+v", artsMissingPin)
-	}
-	// Legacy/unpinned lookup MUST ignore RequireConfigPin manifests and select
-	// only historical manifests (S3-9, S3-10).
-	artsLegacy := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{})
-	if !artsLegacy.SimBuilt || artsLegacy.Generation != "gen-historical" {
-		t.Fatalf("unpinned lookup = %+v, want historical gen-historical (ignoring RequireConfigPin pending gen)", artsLegacy)
-	}
-	// With ONLY a RequireConfigPin manifest and no committed config pin,
-	// unpinned lookup MUST return SimBuilt=false.
-	stOnlyPinned := t.TempDir()
-	onlyDir := WDAGenerationDir(stOnlyPinned, ver, "gen-first-uncommitted")
-	onlyApp := filepath.Join(onlyDir, "build-sim", "Build", "Products", "Debug-iphonesimulator", "WebDriverAgentRunner-Runner.app")
-	if err := os.MkdirAll(filepath.Join(onlyApp, "PlugIns", "WebDriverAgentRunner.xctest"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(onlyApp, "Info.plist"), []byte(`<plist version="1.0"><dict/></plist>`), 0o600)
-	_ = os.WriteFile(filepath.Join(onlyApp, "WebDriverAgentRunner-Runner"), []byte("#!/bin/sh\n"), 0o755)
-	_ = os.WriteFile(filepath.Join(onlyApp, "PlugIns", "WebDriverAgentRunner.xctest", "Info.plist"), []byte(`<plist version="1.0"><dict/></plist>`), 0o600)
-	if err := WriteWDAGenerationManifest(onlyDir, WDAGenerationManifest{
-		Generation:        "gen-first-uncommitted",
-		WDAVersion:        ver,
-		SimBuilt:          true,
-		CompletedUnixNano: 5000,
-		RequireConfigPin:  true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if artsNone := FindWDABuildArtifactsForConfig(stOnlyPinned, ver, WDALookupConfig{}); artsNone.SimBuilt {
-		t.Fatalf("unpinned lookup selected uncommitted RequireConfigPin generation: %+v", artsNone)
+	for _, gen := range []string{"", " ", "gen-deleted", "gen-staged", "../gens/gen-newer"} {
+		if arts := FindWDABuildArtifactsForConfig(stateDir, ver, WDALookupConfig{Generation: gen}); arts != (WDABuildArtifacts{}) {
+			t.Errorf("generation %q found %+v, want nothing", gen, arts)
+		}
 	}
 }

@@ -9,14 +9,19 @@ import (
 const (
 	// HostQueueFrames and HostQueueBytes bound the per-subscriber host video
 	// queue, kept strictly separate from the wire credit window (v0.9.0 spec
-	// §12): at most 16 unsent frames and 512 KiB (behind the head keyframe
-	// when that keyframe alone exceeds 512 KiB: a valid oversized IDR is
+	// §12): at most 16 unsent frames (more on the relay, QueueFrames) and
+	// 512 KiB (behind the head keyframe when that keyframe alone exceeds 512 KiB: a valid oversized IDR is
 	// queued alone instead of evicted by its first delta). On overflow the host jumps
 	// to the freshest complete SPS/PPS+IDR (or drops every queued frame and
 	// waits for the next keyframe), never dropping an arbitrary P-frame
 	// while still sending its dependents.
 	HostQueueFrames = 16
 	HostQueueBytes  = 512 << 10
+
+	// relayQueue is how much video the host queue holds on the relay, whose
+	// stalls last up to about that long. Of the 20 frames a second that it shows
+	// by default, HostQueueFrames are as much.
+	relayQueue = 800 * time.Millisecond
 
 	// HostQueueAgePressure is the queue age that counts as pressure: a
 	// keyframe arriving while the oldest unsent frame waited this long
@@ -252,6 +257,18 @@ func (c *CreditWindow) SerializationFrames() int {
 	return min(max(c.targetFPS*int(maxKeySerialization/time.Second), HostQueueFrames), maxSerializationFrames)
 }
 
+// QueueFrames bounds the frames a host queue holds. A relay often stands still
+// for a moment and then catches up: a queue that is full before that drops the
+// picture, and a new keyframe has to make the whole way.
+func (c *CreditWindow) QueueFrames() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cadence != CreditCadenceRelay {
+		return HostQueueFrames
+	}
+	return max(HostQueueFrames, int(math.Ceil(relayQueue.Seconds()*float64(c.targetFPS))))
+}
+
 // KeyInFlight reports a sent keyframe the Caller has not credited yet.
 func (c *CreditWindow) KeyInFlight() bool {
 	c.mu.Lock()
@@ -282,6 +299,63 @@ func (c *CreditWindow) OnCredit(seq uint64) (advanced bool) {
 		c.inFlightSeqs = append(c.inFlightSeqs[:0], c.inFlightSeqs[cut:]...)
 	}
 	return true
+}
+
+const (
+	// A path that lets no frame go for as long as standstill stands still.
+	// Frames that wait for credit leave with every credit, which on the relay is
+	// one CreditCadenceRelay apart.
+	standstill = 300 * time.Millisecond
+	// standstillLag is what a standstill counts for at most. It is a little and
+	// not nothing for the sake of a path that needs as long for every frame.
+	standstillLag = 100 * time.Millisecond
+	// overflowTimes is how often in turn the queue overflows on a path that is
+	// too slow to add up lag: hardly more than keyframes leave there.
+	overflowTimes = 3
+)
+
+// lagMeter measures how far a path falls behind the picture while it carries
+// it: by how much longer each frame waited in the host queue than the one that
+// left just before. On a path that is too slow that adds up. One that stands
+// still and catches up takes back more than its standstill counted for, however
+// often that happens.
+type lagMeter struct {
+	at        time.Time // when the last frame left
+	waited    time.Duration
+	lag       time.Duration
+	overflows int  // since the path last caught up
+	credited  bool // since the last of them: a path that carries nothing for a while has one alone
+}
+
+// overflow notes that the queue dropped the picture.
+func (m *lagMeter) overflow() {
+	if m.credited {
+		m.credited = false
+		m.overflows++
+	}
+}
+
+func (m *lagMeter) behind() time.Duration {
+	if m.overflows >= overflowTimes {
+		return max(m.lag, overload)
+	}
+	return m.lag
+}
+
+// left notes a frame that leaves at now after waiting in the queue. A keyframe
+// may have replaced what waited before it, so it is compared with nothing.
+func (m *lagMeter) left(now time.Time, waited time.Duration, key bool) {
+	if !key {
+		more := waited - m.waited
+		if now.Sub(m.at) >= standstill {
+			more = min(more, standstillLag)
+		}
+		m.lag = max(m.lag+more, 0)
+		if waited < HostQueueAgePressure {
+			m.overflows = 0
+		}
+	}
+	m.at, m.waited = now, waited
 }
 
 // CreditPacer is the rate primitive of the Caller's WAN credit issuer (v0.9.0

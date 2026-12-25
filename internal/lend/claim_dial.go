@@ -229,7 +229,7 @@ func (d *claimDial) next() (*websocket.Conn, time.Duration, error) {
 			due = d.startAt
 		default:
 			if last := d.live[len(d.live)-1]; last.isAsked() {
-				due, _ = d.answers.Again(last.asked, d.tries, true)
+				due, _ = d.answers.Again(last.asked, d.tries, relayproto.LeadTries)
 			} else {
 				asked, due = last.askedCh, time.Now().Add(ClaimBound)
 			}

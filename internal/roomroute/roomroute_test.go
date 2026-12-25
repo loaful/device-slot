@@ -200,12 +200,20 @@ func startBroker(t *testing.T) (*watched, string) {
 }
 
 type side struct {
-	sel *route.Selector
-	in  chan string
-	got []string // of in, that seen has taken
+	sel  *route.Selector
+	met  sync.Map // the room sockets on which the peer was heard, by name
+	open sync.Map // the room sockets that opened, by name
+	in   chan string
+	got  []string // of in, that seen has taken
 }
 
 func startSide(t *testing.T, url string, secret []byte, caller bool, mode route.Mode) *side {
+	t.Helper()
+	return startSideWith(t, url, secret, caller, mode, route.Interactive, route.Picture, route.Bulk)
+}
+
+// startSideWith starts a side that has something to send in these classes.
+func startSideWith(t *testing.T, url string, secret []byte, caller bool, mode route.Mode, classes ...route.Class) *side {
 	t.Helper()
 	room, err := New(url, relayproto.NewRoomTransport(nil, nil), secret, caller)
 	if err != nil {
@@ -221,7 +229,23 @@ func startSide(t *testing.T, url string, secret []byte, caller bool, mode route.
 	s.sel = route.New(route.Config{
 		Caller: caller, Mode: mode, Keys: keys, Now: func() time.Duration { return time.Since(start) },
 		Dial: func(c route.Class, n uint64) route.Dialing { return room.Dial(s.sel, c, n, deliver) },
+		Observe: func(e route.Event) {
+			switch e.What {
+			case "opened":
+				s.met.Delete(e.Slot)
+				s.open.Store(e.Slot, true)
+			case "met":
+				s.met.Store(e.Slot, true)
+			}
+		},
 	})
+	if mode == route.RelayOnly {
+		for _, c := range classes { // it has a socket from its first packet on; there is no way for that one yet
+			if err := s.sel.Send(c, []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	stop := make(chan struct{})
 	go func() {
 		for {
@@ -236,6 +260,8 @@ func startSide(t *testing.T, url string, secret []byte, caller bool, mode route.
 	t.Cleanup(func() { close(stop); s.sel.Close() })
 	return s
 }
+
+func (s *side) isOpen(slot string) bool { _, ok := s.open.Load(slot); return ok }
 
 func eventually(t *testing.T, within time.Duration, what string, ok func() bool) {
 	t.Helper()
@@ -300,8 +326,10 @@ func TestAbandonedDialClosesItsConnection(t *testing.T) {
 func metEverywhere(sides ...*side) func() bool {
 	return func() bool {
 		for _, s := range sides {
-			if s.sel.Status().Met != [route.Classes]bool{true, true, true} {
-				return false
+			for c := range route.Class(route.Classes) {
+				if _, ok := s.met.Load("relay/" + c.String()); !ok {
+					return false
+				}
 			}
 		}
 		return true
@@ -337,6 +365,43 @@ func TestTwoRequestsWithoutAnAnswer(t *testing.T) {
 	w.mu.Unlock()
 	b := startSide(t, url, secret, false, route.RelayOnly)
 	eventually(t, 3*time.Second, "every socket of both sides", metEverywhere(a, b))
+}
+
+// A lease begins with one socket and opens the others alone, when nothing else
+// tells a dial whether the broker answers. Four requests in a row without an
+// answer cost it four seconds, not the lease.
+func TestALoneDialAsksAsOftenAsThree(t *testing.T) {
+	t.Parallel()
+	begin := func(t *testing.T, mute int) (*watched, *side, string) {
+		t.Parallel()
+		w, url := startBroker(t)
+		w.mute = mute
+		return w, startSideWith(t, url, bytes.Repeat([]byte{8}, 32), true, route.RelayOnly, route.Interactive), url
+	}
+	t.Run("the first", func(t *testing.T) {
+		w, s, _ := begin(t, 4)
+		eventually(t, 5*time.Second, "its socket", func() bool { return s.isOpen("relay/interactive") })
+		if opened, _ := w.counts(); opened != 5 {
+			t.Errorf("%d requests, want 5", opened)
+		}
+	})
+	t.Run("a later one", func(t *testing.T) {
+		w, s, url := begin(t, 0)
+		peer := startSideWith(t, url, bytes.Repeat([]byte{8}, 32), false, route.RelayOnly, route.Interactive)
+		eventually(t, 5*time.Second, "the first sockets", func() bool { return s.isOpen("relay/interactive") && peer.isOpen("relay/interactive") })
+		time.Sleep(5500 * time.Millisecond) // its answer tells nothing any more
+		w.mu.Lock()
+		w.mute = 4
+		w.mu.Unlock()
+		if err := s.sel.Send(route.Picture, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		// The peer opens one to answer on, and loses requests as well.
+		eventually(t, 5*time.Second, "both its sockets", func() bool { return s.isOpen("relay/picture") && peer.isOpen("relay/picture") })
+		if opened, _ := w.counts(); opened != 8 {
+			t.Errorf("%d requests, want 8: 4 sockets and 4 without an answer", opened)
+		}
+	})
 }
 
 // A broker behind a slow way answers every request, but after 11 s. It is asked

@@ -499,7 +499,7 @@ func TestLeaseSecretIsSharedAndUnique(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ores, oerr, cres, cerr := claimPair(t, sec, sec.Offer, cr, grantPicker(t, claimSpec(androidInteract)))
+		ores, oerr, cres, cerr := claimPair(t, sec, sec.Offer, cr, grantPicker(t, claimSpec(sec, androidInteract)))
 		if oerr != nil || cerr != nil {
 			t.Fatalf("claim: %v / %v", oerr, cerr)
 		}
@@ -523,7 +523,7 @@ func TestLeaseAdmitsOnlyTheKeysOfItsTicket(t *testing.T) {
 		}
 		bp := &bootstrappedPair{sec: csec}
 		ores, oerr, cres, cerr := claimPair(t, sec, sec.Offer, cr, func(_ context.Context, cr lend.ClaimRequest) (lend.ProviderDecision, error) {
-			g, hp, _, err := lend.BuildSignedClaimGrant(cr, claimSpec(androidInteract))
+			g, hp, _, err := lend.BuildSignedClaimGrant(cr, claimSpec(sec, androidInteract))
 			bp.hostPriv = hp
 			return lend.ProviderDecision{Grant: g}, err
 		})

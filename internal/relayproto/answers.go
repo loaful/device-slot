@@ -18,15 +18,12 @@ import (
 //   - It answered a request that was made at about the same time or later: this
 //     one is lost once it takes much longer than that one, and the next follows.
 //   - It answered none: either this one is lost or the broker is slow. One
-//     asker for all, the lead, tries it twice, and the rest wait for what comes
-//     of it, so that a broker that takes 11 s is not asked for everything over
-//     and over.
+//     asker for all, the lead, tries it a few more times, and the rest wait for
+//     what comes of it, so that a broker that takes 11 s is not asked for
+//     everything over and over.
 const (
 	// leadAgain is well above what an answer takes, also from a broker far away.
 	leadAgain = time.Second
-	// leadTries is how many requests of the lead, all without any answer, go
-	// out a second apart.
-	leadTries = 3
 	// slowAgain is the distance of the next ones, above the slowest broker that
 	// still gets a lease through.
 	slowAgain = 12 * time.Second
@@ -37,6 +34,10 @@ const (
 	overdueAtLeast = 500 * time.Millisecond
 	overdueFactor  = 3
 )
+
+// LeadTries is how many requests a lead makes a second apart, all without any
+// answer, that asks for nothing but its own.
+const LeadTries = 3
 
 // Answers is what some requests to one broker know of each other.
 type Answers struct {
@@ -66,9 +67,10 @@ func (a *Answers) answered(asked time.Time, took time.Duration) {
 }
 
 // Again is when a request made at asked, the last of so many tries, is made
-// once more if it still has no answer. That may change with every answer to
-// another one, which news tells.
-func (a *Answers) Again(asked time.Time, tries int, lead bool) (at time.Time, news <-chan struct{}) {
+// once more if it still has no answer. lead is how many the asker may make a
+// second apart while nothing is answered, 0 if another one leads. The time may
+// change with every answer to another request, which news tells.
+func (a *Answers) Again(asked time.Time, tries, lead int) (at time.Time, news <-chan struct{}) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.news == nil {
@@ -78,7 +80,7 @@ func (a *Answers) Again(asked time.Time, tries int, lead bool) (at time.Time, ne
 	switch {
 	case !a.asked.IsZero() && asked.Sub(a.asked) <= answersFor:
 		wait = OverdueAfter(a.took)
-	case lead && tries < leadTries:
+	case tries < lead:
 		wait = leadAgain
 	}
 	return asked.Add(wait), a.news

@@ -59,7 +59,7 @@ func TestBorrowHoldAndLendAcceptWithLongStateDir(t *testing.T) {
 	if len(filepath.Join(borrowControlDir(callState), "sl-0123456789abcdef.sock")) <= 103 {
 		t.Fatalf("test setup: raw bctl path unexpectedly <= 103 bytes")
 	}
-	if len(store.LeaseControlSocket(provState, "sl-0123456789abcdef")) <= 103 {
+	if len(filepath.Join(store.ControlSocketDir(provState), "sl-0123456789abcdef.sock")) <= 103 {
 		t.Fatalf("test setup: raw ctl path unexpectedly <= 103 bytes")
 	}
 

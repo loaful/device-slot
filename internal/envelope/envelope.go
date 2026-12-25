@@ -87,7 +87,7 @@ type CodeInfo struct {
 	Description string `json:"description"`
 }
 
-// CodeSummary is the map-entry view of one error code for legacy callers.
+// CodeSummary is one error code in the map of `device-slot schema errors`.
 type CodeSummary struct {
 	Exit        int    `json:"exit"`
 	Retryable   bool   `json:"retryable"`

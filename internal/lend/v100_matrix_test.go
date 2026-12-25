@@ -151,7 +151,7 @@ func TestV100MatrixA1RightsAndWDAEligibility(t *testing.T) {
 }
 
 // TestV100MatrixA2LendFiltersAndVerifyGrant verifies Matrix Row A2:
-//   - lend/8 ALPN rejects v7 peers cleanly at TLS handshake;
+//   - lend/9 ALPN rejects v8 peers cleanly at TLS handshake;
 //   - Provider picker filters strictly to devices matching (platform, kind);
 //   - Caller VerifyGrant rejects out-of-filter grants and screenless grants
 //     under require_screen=true before sending Accept;
@@ -402,8 +402,8 @@ func TestV100MatrixA2LendFiltersAndVerifyGrant(t *testing.T) {
 
 	// 3. Protocol ALPN bump: an older peer is rejected at TLS 1.3 ALPN negotiation.
 	t.Run("alpn_old_peer_rejected", func(t *testing.T) {
-		if lend.LendALPN != "device-slot-lend/8" || lend.ProtocolVersion != 8 || lend.ClaimALPN != "device-slot-claim/2" {
-			t.Fatalf("LendALPN=%q ProtocolVersion=%d ClaimALPN=%q, want device-slot-lend/8 v8 device-slot-claim/2", lend.LendALPN, lend.ProtocolVersion, lend.ClaimALPN)
+		if lend.LendALPN != "device-slot-lend/9" || lend.ProtocolVersion != 9 || lend.ClaimALPN != "device-slot-claim/3" {
+			t.Fatalf("LendALPN=%q ProtocolVersion=%d ClaimALPN=%q, want device-slot-lend/9 v9 device-slot-claim/3", lend.LendALPN, lend.ProtocolVersion, lend.ClaimALPN)
 		}
 		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, now)
 		if err != nil {
@@ -422,7 +422,7 @@ func TestV100MatrixA2LendFiltersAndVerifyGrant(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cliCfg.NextProtos = []string{"device-slot-lend/7"}
+		cliCfg.NextProtos = []string{"device-slot-lend/8"}
 		c1, c2 := net.Pipe()
 		defer c1.Close()
 		defer c2.Close()
@@ -433,10 +433,10 @@ func TestV100MatrixA2LendFiltersAndVerifyGrant(t *testing.T) {
 		}()
 		c := tls.Client(c2, cliCfg)
 		if err := c.Handshake(); err == nil {
-			t.Fatalf("v7 ALPN client unexpectedly succeeded against v8 server")
+			t.Fatalf("v8 ALPN client unexpectedly succeeded against v9 server")
 		}
 		if err := <-srvErr; err == nil {
-			t.Fatalf("v8 server unexpectedly accepted v7 ALPN client")
+			t.Fatalf("v9 server unexpectedly accepted v8 ALPN client")
 		}
 	})
 

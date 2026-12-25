@@ -81,7 +81,7 @@ type subscriberEvent struct {
 }
 
 // Subscriber receives framed device-slot-screen/1 events from a Session: an
-// evictable host video queue (HostQueueFrames, HostQueueBytes) decoupled
+// evictable host video queue (QueueFrames, HostQueueBytes) decoupled
 // from the RTT-sized wire credit window, which is charged only when a frame
 // is popped for the wire (v0.9.0 spec §12).
 type Subscriber struct {
@@ -96,7 +96,7 @@ type Subscriber struct {
 	closed           bool
 	awaitingKeyframe bool
 	minEpoch         uint32
-	queue            []subscriberEvent // evictable host queue (HostQueueFrames / HostQueueBytes of live video)
+	queue            []subscriberEvent // evictable host queue (QueueFrames / HostQueueBytes of live video)
 	notify           chan struct{}
 	droppedCount     uint64
 	jumps            uint64 // IDR jumps: queued video evicted in favor of a fresher keyframe
@@ -106,11 +106,7 @@ type Subscriber struct {
 	// bottleneck carries one keyframe at a time instead of a reset loop
 	// (spec §12: one bounded keyframe serialization).
 	resetOwed bool
-	// overflowed counts the overflows of the queue that show a path too slow
-	// for the picture. One without a credit since the last counts as the same:
-	// on a path that carries nothing for a while the picture is not at fault.
-	overflowed uint64
-	credited   bool
+	lag       lagMeter
 }
 
 // Events returns a channel signaled whenever events are queued or closed.
@@ -148,6 +144,10 @@ func (sub *Subscriber) NextEvent(ctx context.Context) (subscriberEvent, bool) {
 				} else {
 					sub.credits.OnSend(ev.video.Seq)
 				}
+				if !ev.at.IsZero() { // of a replay nothing says how long it waited
+					now := sub.now()
+					sub.lag.left(now, now.Sub(ev.at), ev.video.Flags&FlagVideoKeyFrame != 0)
+				}
 			}
 			sub.mu.Unlock()
 			return ev, true
@@ -174,10 +174,24 @@ func (sub *Subscriber) keyWaits() bool {
 	return sub.lastKeyLocked() >= 0
 }
 
-func (sub *Subscriber) overflows() uint64 {
+// now is the clock that dates the queued frames.
+func (sub *Subscriber) now() time.Time {
+	if sub.session == nil {
+		return time.Now()
+	}
+	return sub.session.nowFn()
+}
+
+func (sub *Subscriber) behind() time.Duration {
 	sub.mu.Lock()
 	defer sub.mu.Unlock()
-	return sub.overflowed
+	return sub.lag.behind()
+}
+
+func (sub *Subscriber) forgive() {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	sub.lag.lag, sub.lag.overflows = 0, 0
 }
 
 // lost drops what is queued before the freshest keyframe, or asks for one.
@@ -208,7 +222,7 @@ func (sub *Subscriber) wake() {
 func (sub *Subscriber) OnCredit(seq uint64) {
 	advanced := sub.credits.OnCredit(seq)
 	sub.mu.Lock()
-	sub.credited = sub.credited || advanced
+	sub.lag.credited = sub.lag.credited || advanced
 	reset := sub.resetOwed && !sub.closed && sub.awaitingKeyframe && !sub.credits.KeyInFlight()
 	if reset || !sub.awaitingKeyframe {
 		sub.resetOwed = false
@@ -289,12 +303,13 @@ func (sub *Subscriber) admitLiveLocked(vf *VideoFrame, now time.Time) (needReset
 	key := vf.Flags&FlagVideoKeyFrame != 0
 	// Contiguous deltas are allowed through one bounded keyframe
 	// serialization (spec §12): while a sent keyframe is still uncredited,
-	// the deltas behind it may exceed the 16-frame cap up to the busy
+	// the deltas behind it may exceed QueueFrames up to the busy
 	// bound's video (SerializationFrames) and the byte cap. Once it is
-	// credited the 16-frame cap applies again: a backlog that no longer
+	// credited QueueFrames applies again: a backlog that no longer
 	// fits jumps to the next keyframe rather than draining seconds of
 	// stale deltas (B2: lower glass latency on a saturated link).
-	frameCap := HostQueueFrames
+	queueCap := sub.credits.QueueFrames()
+	frameCap := queueCap
 	if !key && sub.credits.KeyInFlight() {
 		frameCap = sub.credits.SerializationFrames()
 	}
@@ -308,17 +323,14 @@ func (sub *Subscriber) admitLiveLocked(vf *VideoFrame, now time.Time) (needReset
 		if sub.evictBeforeLastKeyLocked() {
 			frames, bytes, _ = sub.queuedVideoLocked()
 			bytes -= sub.headKeyBytesLocked()
-			if frames+1 <= HostQueueFrames && bytes+len(vf.AnnexB) <= HostQueueBytes {
+			if frames+1 <= queueCap && bytes+len(vf.AnnexB) <= HostQueueBytes {
 				break
 			}
 		}
 		sub.queue = dropQueuedVideo(sub.queue, &sub.droppedCount)
 		sub.droppedCount++
 		sub.awaitingKeyframe, sub.jumped = true, true
-		if sub.credited {
-			sub.credited = false
-			sub.overflowed++
-		}
+		sub.lag.overflow()
 		return true
 	}
 	sub.queue = append(sub.queue, subscriberEvent{video: vf, at: now})
@@ -477,6 +489,9 @@ func (s *Session) setStreamGen(g uint64) { s.streamGen.Store(g) }
 func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	s, err := launchSession(ctx, cfg)
 	if err != nil {
+		if s != nil {
+			s.abort(err)
+		}
 		return nil, err
 	}
 	if err := s.connect(ctx); err != nil {
@@ -486,7 +501,8 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 }
 
 // launchSession runs steps 1-4: a server that listens, or is about to, and
-// has no encoder until connect. Until then it ends with abort.
+// has no encoder until connect. Until then it ends with abort. So does a session
+// that comes with an error: its server may run all the same.
 func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	if cfg.Bridge == nil {
 		return nil, envelope.New(envelope.CodeInternal, "screen session requires a HostBridge")
@@ -619,21 +635,20 @@ func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 	s.streamGen.Store(1)
 
-	abortCleanup := func(cause error) (*Session, error) {
+	failed := func(cause error) (*Session, error) {
 		started = true
-		s.abort(cause)
-		return nil, cause
+		return s, cause
 	}
 
 	// Step 3: the jar on the device is the pinned one, by size + SHA-256.
 	if err := jar.verified(ctx); err != nil {
 		if ownJar && jar.touched() {
-			return abortCleanup(err)
+			return failed(err)
 		}
 		// No server ran, and no byte of a jar of its own reached the device:
 		// retire the write-ahead journal cleanly without falsely parking
 		// cleanup_pending. A lease's jar is its owner's to remove.
-		if jar.touched() {
+		if jar.touched() && ctx.Err() == nil {
 			s.auditStartFailure(err)
 		}
 		if jerr := retireOrPark(s.bridge, cfg.StateDir, nowFn, journal); jerr != nil {
@@ -643,18 +658,18 @@ func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 	if cfg.OnAfterPush != nil {
 		if err := cfg.OnAfterPush(journal); err != nil {
-			return abortCleanup(err)
+			return failed(err)
 		}
 	}
 
 	// Step 4: launch host-built shell: wrapper holding stdin open.
 	wrapperCmd, err := BuildLaunchWrapperCommandForPath(pathClass, jar.path(), scidHex, enc)
 	if err != nil {
-		return abortCleanup(err)
+		return failed(err)
 	}
 	wrapperStream, err := cfg.Bridge.OpenHostShell(ctx, wrapperCmd)
 	if err != nil {
-		return abortCleanup(classifyScreenDeviceError("launch scrcpy-server wrapper", err))
+		return failed(classifyScreenDeviceError("launch scrcpy-server wrapper", err))
 	}
 	s.wrapperStream = wrapperStream
 	s.launchedAt = time.Now()
@@ -728,6 +743,19 @@ func (s *Session) connect(ctx context.Context) error {
 	go s.pumpVideo()
 	go s.watchBridgeDone()
 	return nil
+}
+
+// serverArgs is what a server of c is launched with, apart from its name.
+func (c SessionConfig) serverArgs() string {
+	path := c.Path
+	if path == "" {
+		path = PathDirect
+	}
+	enc, err := ResolveEncoderOptions(path, c.Encoder)
+	if err != nil {
+		return ""
+	}
+	return FormatFixedServerArgsForPath(path, "", enc)
 }
 
 // abort ends a session that never began to serve.
@@ -944,8 +972,10 @@ func (s *Session) subscribe(shotOnly, fresh bool, prev *Subscriber) (*Subscriber
 	epoch, w, h, snapFrames, snapValid := s.gop.Snapshot()
 	hello := s.helloFor(epoch, w, h, uint32(initWin))
 	cw := NewCreditWindow(initWin, s.encoder.MaxFPS)
+	var lag lagMeter
 	if prev != nil {
 		cw.inherit(prev.credits)
+		lag.lag = prev.behind() // the path is the same
 		// A resync never replays the cached GOP: it waits for a fresh IDR.
 		snapValid, snapFrames = false, nil
 	}
@@ -961,6 +991,7 @@ func (s *Session) subscribe(shotOnly, fresh bool, prev *Subscriber) (*Subscriber
 		session:  s,
 		shotOnly: shotOnly,
 		credits:  cw,
+		lag:      lag,
 		notify:   make(chan struct{}, 1),
 	}
 	replayCap := sub.credits.Window()
@@ -1295,7 +1326,7 @@ func (s *Session) pumpVideo() {
 				}
 				// Emit explicit config frame for consumers expecting config records
 				// in addition to keyframe-prepended config.
-				if frames, _, _ := sub.queuedVideoLocked(); !sub.awaitingKeyframe && frames < HostQueueFrames {
+				if frames, _, _ := sub.queuedVideoLocked(); !sub.awaitingKeyframe && frames < sub.credits.QueueFrames() {
 					vf := VideoFrame{
 						Epoch:  epoch,
 						Seq:    seq,

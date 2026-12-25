@@ -133,6 +133,9 @@ func (r *RemoteSession) Close() error {
 
 // OpenScreen asks for the screen. The stream of the request becomes its lane.
 func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
+	if r.session != nil {
+		r.session.Prepare(route.Picture) // beside the call: the picture comes right behind the answer
+	}
 	st, resp, stop, err := r.request(ctx, Request{
 		Op: OpOpenScreen, MaxSize: req.MaxSize, MaxFPS: req.MaxFPS, VideoBitRate: req.VideoBitRate,
 	}, nil, 0)

@@ -54,6 +54,7 @@ type probe struct {
 	seen       window
 	join       uint8 // how often this side came in anew: a new room socket, or new addresses
 	peerJoin   uint8 // the peer's count, as far as this side has followed it
+	there      bool  // the peer took a room socket of this class since this side last left the room
 
 	hope         bool          // the UDP link never had a settled way
 	seeking      bool          // it has none now

@@ -50,7 +50,7 @@ type packetConn struct {
 	given uint64   // bytes handed to QUIC; the reader's alone, as is waits
 	waits []uint64 // given after each packet that QUIC has not looked at
 
-	flight atomic.Pointer[flight] // records what is sent first, while set
+	flight atomic.Pointer[flight] // of the interactive connection, until it is made
 
 	mu       sync.Mutex
 	deadline *time.Timer
@@ -196,9 +196,11 @@ func (p *packetConn) SetWriteBuffer(int) error { return nil }
 
 // lane is one QUIC connection of the lease with its transport.
 type lane struct {
-	pc   *packetConn
-	tr   *quic.Transport
-	conn atomic.Pointer[quic.Conn]
+	pc     *packetConn
+	tr     *quic.Transport
+	conn   atomic.Pointer[quic.Conn] // nil until it is made
+	ready  chan struct{}             // closed then
+	wanted bool                      // it is being made, or was; under Conn.mu
 
 	changes atomic.Uint64
 	window  atomic.Int64
@@ -221,4 +223,5 @@ func (l *lane) established(q *quic.Conn, since uint64) {
 	if w := l.window.Load(); w > 0 || l.changes.Load() != since {
 		q.PathChanged(w)
 	}
+	close(l.ready)
 }

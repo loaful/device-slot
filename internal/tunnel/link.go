@@ -73,6 +73,10 @@ type LeaseLink interface {
 	StreamTransport
 	ScreenLink
 
+	// Prepare begins to make the connection that streams of class need, which
+	// their first one would otherwise wait for. The Host has nothing to begin.
+	Prepare(class route.Class)
+
 	// CloseDataLane ends every stream and group. The control stream stays, to
 	// say why.
 	CloseDataLane() error

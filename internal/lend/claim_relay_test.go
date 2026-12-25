@@ -2,8 +2,10 @@ package lend_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,12 +14,11 @@ import (
 	"github.com/loaful/device-slot/internal/lend"
 )
 
-// relayClaim runs one claim for the relay alone on both sides. A side that is
-// old does not know ClaimRelayALPN. begun holds the transports that were
-// opened beside the Grant.
+// relayClaim runs one claim on both sides, for the relay alone unless ask says
+// otherwise. begun holds the transports that were opened beside the Grant.
 type relayClaim struct {
-	oldHost, oldCaller bool
-	decide             func(context.Context, lend.ClaimRequest) (lend.ProviderDecision, error)
+	ask    lend.TransportMode
+	decide func(context.Context, lend.ClaimRequest) (lend.ProviderDecision, error)
 }
 
 type relayClaimed struct {
@@ -25,6 +26,9 @@ type relayClaimed struct {
 	hostErr, callerErr error
 	callerKey          ed25519.PrivateKey
 	begun              []lend.Lease
+	dropped            bool // the Host let go of what it had made ready
+	droppedFirst       bool // before its side decided
+	flights            int  // that either side was given beside the Grant
 }
 
 func (c relayClaim) run(t *testing.T, ctx context.Context, sec *lend.OfferSecret) relayClaimed {
@@ -33,38 +37,42 @@ func (c relayClaim) run(t *testing.T, ctx context.Context, sec *lend.OfferSecret
 	if err != nil {
 		t.Fatal(err)
 	}
-	cr, csec, err := lend.NewClaimRequest(o, lend.TransportRelay, false, time.Now())
+	cr, csec, err := lend.NewClaimRequest(o, cmp.Or(c.ask, lend.TransportRelay), false, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	opened := make(chan lend.Lease, 2)
+	var flights atomic.Int32
 	open := func(cfg lend.LeaseConfig) (lend.Lease, error) {
 		l, err := leasetest.Open(cfg)
 		if err == nil {
 			opened <- l
 		}
-		return l, err
+		return flown{l, &flights}, err
 	}
-	host := lend.ProviderBootstrapOptions{HandshakeTimeout: 2 * time.Second, AcceptTimeout: 2 * time.Second}
-	if !c.oldHost {
-		host.OpenRelay = func(string) (lend.LeaseOpener, func()) { return open, func() {} }
+	var dropped atomic.Bool
+	host := lend.ProviderBootstrapOptions{
+		HandshakeTimeout: 2 * time.Second, AcceptTimeout: 2 * time.Second,
+		OpenRelay: func(string) (lend.LeaseOpener, func()) { return open, func() { dropped.Store(true) } },
 	}
-	caller := lend.ClaimBootstrapOptions{HandshakeTimeout: 2 * time.Second, DecisionTimeout: 5 * time.Second, Key: csec.CallerPriv}
-	if !c.oldCaller {
-		caller.OpenLease = open
-	}
+	caller := lend.ClaimBootstrapOptions{HandshakeTimeout: 2 * time.Second, DecisionTimeout: 5 * time.Second, Key: csec.CallerPriv, OpenLease: open}
 	a, b := bufferedConnPair(t)
 	res := relayClaimed{callerKey: csec.CallerPriv}
+	decide := func(ctx context.Context, cr lend.ClaimRequest) (lend.ProviderDecision, error) {
+		res.droppedFirst = dropped.Load()
+		return c.decide(ctx, cr)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		res.host, res.hostErr = lend.RunOfferBootstrap(ctx, a, sec, host, c.decide)
+		res.host, res.hostErr = lend.RunOfferBootstrap(ctx, a, sec, host, decide)
 	}()
 	res.caller, res.callerErr = lend.RunClaimBootstrap(ctx, b, o, cr, caller)
 	if res.callerErr != nil {
 		_ = b.Close()
 	}
 	<-done
+	res.dropped, res.flights = dropped.Load(), int(flights.Load())
 	close(opened)
 	for l := range opened {
 		res.begun = append(res.begun, l)
@@ -77,43 +85,47 @@ func (c relayClaim) run(t *testing.T, ctx context.Context, sec *lend.OfferSecret
 	return res
 }
 
-// Two sides that know ClaimRelayALPN are in the lease's room before the owner's
-// side has decided. With an old side the lease begins after Accept, as it
-// always did. Either way it is one lease that carries bytes, under the ticket.
+// flown counts the flights that a lease is given.
+type flown struct {
+	lend.Lease
+	n *atomic.Int32
+}
+
+func (l flown) TakeFlight(pkts [][]byte) {
+	if len(pkts) > 0 {
+		l.n.Add(1)
+	}
+	l.Lease.TakeFlight(pkts)
+}
+
+// Both sides of a claim for the relay alone are in the lease's room before the
+// owner's side has decided. Any other claim begins after Accept, and the Host
+// keeps no connection to the broker for it. Either way it is one lease that
+// carries bytes, under the ticket.
 func TestClaimForTheRelayBeginsBesideTheGrant(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		oldHost, oldCaller bool
-		early              int // room sockets before the Grant
+		ask   lend.TransportMode
+		early int // room sockets before the Grant
 	}{
-		{"both", false, false, 6},
-		{"old host", true, false, 0},
-		{"old caller", false, true, 0},
+		{lend.TransportRelay, 2},
+		{lend.TransportAuto, 0},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(string(tc.ask), func(t *testing.T) {
 			b := startRoomBroker(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			sec := newTestOffer(t, b.url, androidInteract)
-			var (
-				early   int32
-				hostKey ed25519.PrivateKey
-			)
-			res := relayClaim{tc.oldHost, tc.oldCaller, func(ctx context.Context, cr lend.ClaimRequest) (lend.ProviderDecision, error) {
+			var early int32
+			res := relayClaim{tc.ask, func(ctx context.Context, cr lend.ClaimRequest) (lend.ProviderDecision, error) {
 				until := time.Now().Add(100 * time.Millisecond)
 				if tc.early > 0 {
 					until = time.Now().Add(3 * time.Second)
 				}
-				for b.rooms.Load() < 6 && time.Now().Before(until) {
+				for b.rooms.Load() < 2 && time.Now().Before(until) {
 					time.Sleep(time.Millisecond)
 				}
 				early = b.rooms.Load()
-				spec := claimSpec(androidInteract)
-				if !tc.oldHost { // which has a fresh key for each lease
-					spec.HostKey = sec.OfferPriv
-				}
-				g, priv, _, err := lend.BuildSignedClaimGrant(cr, spec)
-				hostKey = priv
+				g, _, _, err := lend.BuildSignedClaimGrant(cr, claimSpec(sec, androidInteract))
 				return lend.ProviderDecision{Grant: g}, err
 			}}.run(t, ctx, sec)
 			if res.hostErr != nil || res.callerErr != nil {
@@ -125,14 +137,20 @@ func TestClaimForTheRelayBeginsBesideTheGrant(t *testing.T) {
 			if int(early) != tc.early {
 				t.Fatalf("%d room sockets before the Grant, want %d", early, tc.early)
 			}
-			hostCh := negotiate(t, ctx, lend.NegotiateParams{Boot: res.host, Key: hostKey, Broker: b.url, Open: leasetest.Open})
+			if want := tc.early; res.flights != want {
+				t.Errorf("%d first flights beside the Grant, want %d", res.flights, want)
+			}
+			if ready := tc.early > 0; res.dropped == ready || res.droppedFirst == ready {
+				t.Errorf("the Host let go of its connections to the broker: %v, before it decided: %v, want %v", res.dropped, res.droppedFirst, !ready)
+			}
+			hostCh := negotiate(t, ctx, lend.NegotiateParams{Boot: res.host, Key: sec.OfferPriv, Broker: b.url, Open: leasetest.Open})
 			c := <-negotiate(t, ctx, lend.NegotiateParams{Boot: res.caller, Key: res.callerKey, Broker: b.url, Open: leasetest.Open})
 			h := <-hostCh
 			if c.err != nil || h.err != nil {
 				t.Fatalf("caller %v, host %v", c.err, h.err)
 			}
-			if n := b.rooms.Load(); n != 6 {
-				t.Errorf("%d requests for the room, want 6", n)
+			if n := b.rooms.Load(); n != 2 {
+				t.Errorf("%d requests for the room, want one of each side", n)
 			}
 			echo(t, ctx, c.Lease, h.Lease, "over the room")
 		})
@@ -153,6 +171,9 @@ func TestARefusedClaimEndsWhatItBegan(t *testing.T) {
 	if len(res.begun) != 2 {
 		t.Fatalf("%d transports began, want 2", len(res.begun))
 	}
+	if !res.dropped {
+		t.Error("the Host kept its connections to the broker")
+	}
 	for _, l := range res.begun {
 		select {
 		case <-l.Done():
@@ -162,17 +183,24 @@ func TestARefusedClaimEndsWhatItBegan(t *testing.T) {
 	}
 }
 
-// The Caller made its connections to the key of the link. A Grant that names
-// another host key is not the lease it is connected to.
-func TestClaimOnTheRelayRefusesAnotherHostKey(t *testing.T) {
-	b := startRoomBroker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	res := relayClaim{decide: grantPicker(t, claimSpec(androidInteract))}.run(t, ctx, newTestOffer(t, b.url, androidInteract))
-	if got := claimCode(res.callerErr); got != envelope.CodeApprovalBindingFailed {
-		t.Fatalf("caller: %v, want approval_binding_failed", res.callerErr)
-	}
-	if res.hostErr == nil {
-		t.Fatal("the host has a lease that its caller refused")
+// The lease's host key is the key of the link. A Grant that names another is
+// refused, whether the Caller has connected to that key already or not.
+func TestAClaimRefusesAnotherHostKey(t *testing.T) {
+	for _, ask := range []lend.TransportMode{lend.TransportRelay, lend.TransportAuto} {
+		t.Run(string(ask), func(t *testing.T) {
+			b := startRoomBroker(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			sec := newTestOffer(t, b.url, androidInteract)
+			spec := claimSpec(sec, androidInteract)
+			spec.HostKey = nil // a fresh one
+			res := relayClaim{ask, grantPicker(t, spec)}.run(t, ctx, sec)
+			if got := claimCode(res.callerErr); got != envelope.CodeApprovalBindingFailed {
+				t.Fatalf("caller: %v, want approval_binding_failed", res.callerErr)
+			}
+			if res.hostErr == nil {
+				t.Fatal("the host has a lease that its caller refused")
+			}
+		})
 	}
 }

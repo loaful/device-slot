@@ -249,6 +249,21 @@ func (p pair) connect(t *testing.T) {
 	}
 }
 
+// everyLane makes the connections that a lease makes when it needs them.
+func (p pair) everyLane(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), hang)
+	defer cancel()
+	for _, k := range []route.Class{route.Picture, route.Bulk} {
+		p.caller.Prepare(k)
+		for _, c := range []*Conn{p.caller, p.host} {
+			if _, err := c.made(ctx, k); err != nil {
+				t.Fatalf("the %v connection: %v", k, err)
+			}
+		}
+	}
+}
+
 func (p pair) add(t *testing.T, w *wire) {
 	t.Helper()
 	if err := p.caller.AddRoute(w.ends[0]); err != nil {
@@ -554,6 +569,7 @@ func TestCloseDoesNotWaitForAStalledRoute(t *testing.T) {
 	t.Parallel()
 	p := newPair(t, lend.TransportRelay, nil)
 	p.connect(t)
+	p.everyLane(t)
 	go func() {
 		for {
 			st, err := p.caller.AcceptStream(context.Background())
@@ -612,6 +628,7 @@ func TestGroupsOfThePicture(t *testing.T) {
 	w.delay = 40 * time.Millisecond
 	p.add(t, w)
 	p.connect(t)
+	p.everyLane(t)
 	whole := make([]byte, 600<<10)
 	_, _ = rand.Read(whole)
 	next := func() ([]byte, error) {

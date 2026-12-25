@@ -35,18 +35,6 @@ func WDASourceDir(stateDir, version string) string {
 	return filepath.Join(WDABaseDir(stateDir, version), "src")
 }
 
-// WDASimBuildDir returns the direct/legacy simulator Xcode derivedDataPath:
-// <stateDir>/ios/wda/<version>/build-sim.
-func WDASimBuildDir(stateDir, version string) string {
-	return filepath.Join(WDABaseDir(stateDir, version), "build-sim")
-}
-
-// WDAPhysicalBuildDir returns the direct/legacy signed physical Xcode
-// derivedDataPath: <stateDir>/ios/wda/<version>/build-ios.
-func WDAPhysicalBuildDir(stateDir, version string) string {
-	return filepath.Join(WDABaseDir(stateDir, version), "build-ios")
-}
-
 // WDAGenerationsDir returns <stateDir>/ios/wda/<version>/gens.
 func WDAGenerationsDir(stateDir, version string) string {
 	return filepath.Join(WDABaseDir(stateDir, version), "gens")
@@ -68,9 +56,9 @@ func NewWDAGenerationID() string {
 // WDAGenerationManifest records the non-secret build inputs verified inside a
 // completed staged generation directory (<base>/gens/<gen>/manifest.json).
 // lend/config.json is the single commit point for which (version, team, bundle)
-// is active; readers select the newest complete verified generation matching
-// the on-disk lend/config.json so a crash at any point before or after
-// SaveConfig can never leave config and build artifacts skewed (S3-4).
+// is active; readers take the generation it names and no other, so a crash at
+// any point before or after SaveConfig can never leave config and build
+// artifacts skewed (S3-4).
 type WDAGenerationManifest struct {
 	Generation        string `json:"generation"`
 	WDAVersion        string `json:"wda_version"`
@@ -80,12 +68,6 @@ type WDAGenerationManifest struct {
 	WDABundleID       string `json:"wda_bundle_id,omitempty"`
 	RunnerBundleID    string `json:"runner_bundle_id,omitempty"`
 	CompletedUnixNano int64  `json:"completed_unix_nano"`
-	// RequireConfigPin marks manifests produced by generation-pinned
-	// `lend setup --ios` builds. Unpinned lookups (no config yet or legacy
-	// configs predating ios_wda.generation) ignore RequireConfigPin manifests
-	// so a manifest written before SaveConfig is never visible to lock-free
-	// readers or chosen as a legacy predecessor (S3-9, S3-10).
-	RequireConfigPin bool `json:"require_config_pin,omitempty"`
 }
 
 // WriteWDAGenerationManifest atomically writes manifest.json (0600) inside an
@@ -301,13 +283,9 @@ func RunnerBundleID(wdaBundleID string, isSimulator bool) string {
 	return b + ".xctrunner"
 }
 
-// WDALookupConfig supplies the configured signing and committed generation
-// identifiers against which WDA build products must verify (S3-4, S3-5, S3-9).
-// When Generation is non-empty, lookup resolves strictly that committed
-// generation directory (never selecting an uncommitted newer manifest); when
-// Generation is empty (configs predating ios_wda.generation or direct layout
-// tests), lookup falls back to the newest matching completed generation and
-// then the legacy direct build-sim / build-ios directories.
+// WDALookupConfig supplies the signing identifiers against which WDA build
+// products must verify, and the generation that lend/config.json commits
+// (S3-4, S3-5, S3-9). An empty Generation means that nothing is built.
 type WDALookupConfig struct {
 	AppleTeamID string
 	WDABundleID string
@@ -318,7 +296,6 @@ type WDALookupConfig struct {
 // WDABuildArtifacts describes the locally built WebDriverAgent artifacts
 // discovered live on disk without contacting WDA or persisting readiness flags.
 type WDABuildArtifacts struct {
-	Generation        string
 	SimBuildDir       string
 	PhysicalBuildDir  string
 	SimBuilt          bool
@@ -330,130 +307,39 @@ type WDABuildArtifacts struct {
 	PhysicalXCTestRun string
 }
 
-// FindWDABuildArtifacts inspects locally built WDA artifacts for simulator use
-// (physical eligibility requires signing identifiers via
-// FindWDABuildArtifactsForConfig).
-func FindWDABuildArtifacts(stateDir, version string) WDABuildArtifacts {
-	return FindWDABuildArtifactsForConfig(stateDir, version, WDALookupConfig{})
-}
-
-// FindWDABuildArtifactsForConfig resolves the newest completed verified WDA
-// build generation under <stateDir>/ios/wda/<version>/gens/ matching
-// lend/config.json's (version, AppleTeamID, WDABundleID), falling back to
-// direct build-sim / build-ios directories only when no staged generation
-// matches. Because lend/config.json is the sole commit point, an interrupted
-// rebuild before SaveConfig never breaks resolution of the previous committed
-// generation (S3-4, S3-5).
+// FindWDABuildArtifactsForConfig inspects the build of cfg.Generation under
+// <stateDir>/ios/wda/<version>/gens/. Because lend/config.json is the sole
+// commit point, it never looks at another generation: a build that nobody
+// committed stays unseen, and a committed one that is gone is not built
+// (S3-4, S3-5, S3-9).
 func FindWDABuildArtifactsForConfig(stateDir, version string, cfg WDALookupConfig) WDABuildArtifacts {
-	if strings.TrimSpace(stateDir) == "" || strings.TrimSpace(version) == "" {
+	genID := strings.TrimSpace(cfg.Generation)
+	if strings.TrimSpace(stateDir) == "" || strings.TrimSpace(version) == "" || !validGenerationID(genID) {
 		return WDABuildArtifacts{}
 	}
-	now := cfg.Now
-	if now.IsZero() {
-		now = time.Now()
+	genDir := WDAGenerationDir(stateDir, version, genID)
+	m, ok := readWDAGenerationManifest(genDir, genID, version)
+	if !ok {
+		return WDABuildArtifacts{}
 	}
-	lookupCfg := WDALookupConfig{
-		AppleTeamID: strings.TrimSpace(cfg.AppleTeamID),
-		WDABundleID: strings.TrimSpace(cfg.WDABundleID),
-		Generation:  strings.TrimSpace(cfg.Generation),
-		Now:         now,
-	}
-
-	// 0. Exact committed generation from lend/config.json (S3-9): never fall
-	// back to an uncommitted sibling manifest or legacy directory when a
-	// committed generation ID is explicitly pinned.
-	if lookupCfg.Generation != "" {
-		if !validGenerationID(lookupCfg.Generation) {
-			return WDABuildArtifacts{}
-		}
-		dir := WDAGenerationDir(stateDir, version, lookupCfg.Generation)
-		m, ok := readWDAGenerationManifest(dir, lookupCfg.Generation, version)
-		if !ok {
-			return WDABuildArtifacts{}
-		}
-		return inspectWDABuildDirs(lookupCfg.Generation, filepath.Join(dir, "build-sim"), filepath.Join(dir, "build-ios"), lookupCfg, &m)
-	}
-
-	// 1. Explicit fallback for configs predating ios_wda.generation: scan
-	// completed staged generations sorted newest-first.
-	gensDir := WDAGenerationsDir(stateDir, version)
-	if entries, err := os.ReadDir(gensDir); err == nil {
-		type candidate struct {
-			id  string
-			dir string
-			m   WDAGenerationManifest
-		}
-		var list []candidate
-		for _, e := range entries {
-			if !e.IsDir() || !validGenerationID(e.Name()) {
-				continue
-			}
-			dir := filepath.Join(gensDir, e.Name())
-			if m, ok := readWDAGenerationManifest(dir, e.Name(), version); ok && !m.RequireConfigPin {
-				list = append(list, candidate{id: e.Name(), dir: dir, m: m})
-			}
-		}
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].m.CompletedUnixNano != list[j].m.CompletedUnixNano {
-				return list[i].m.CompletedUnixNano > list[j].m.CompletedUnixNano
-			}
-			return list[i].id > list[j].id
-		})
-
-		var (
-			bestPhys *WDABuildArtifacts
-			bestSim  *WDABuildArtifacts
-		)
-		for _, c := range list {
-			arts := inspectWDABuildDirs(c.id, filepath.Join(c.dir, "build-sim"), filepath.Join(c.dir, "build-ios"), lookupCfg, &c.m)
-			if bestPhys == nil && arts.PhysicalBuilt {
-				cp := arts
-				bestPhys = &cp
-			}
-			if bestSim == nil && arts.SimBuilt {
-				cp := arts
-				bestSim = &cp
-			}
-			if bestPhys != nil && bestPhys.SimBuilt {
-				return *bestPhys
-			}
-		}
-		if bestPhys != nil {
-			out := *bestPhys
-			if !out.SimBuilt && bestSim != nil {
-				out.SimBuilt = bestSim.SimBuilt
-				out.SimBuildDir = bestSim.SimBuildDir
-				out.SimRunnerApp = bestSim.SimRunnerApp
-				out.SimProductsDir = bestSim.SimProductsDir
-				out.SimXCTestRun = bestSim.SimXCTestRun
-			}
-			return out
-		}
-		if bestSim != nil {
-			return *bestSim
-		}
-	}
-
-	// 2. Direct/legacy layout (e.g. direct BuildWDASimulator/BuildWDAPhysical tests).
-	simDir := WDASimBuildDir(stateDir, version)
-	physDir := WDAPhysicalBuildDir(stateDir, version)
-	return inspectWDABuildDirs("", simDir, physDir, lookupCfg, nil)
+	return inspectWDABuildDir(genDir, cfg, &m)
 }
 
 // InspectStagedWDABuildDir validates a staged generation directory's build
 // products (`<genDir>/{build-sim,build-ios}`) before manifest.json is written
 // under config.lock (S3-4).
-func InspectStagedWDABuildDir(genDir, genID string, cfg WDALookupConfig) WDABuildArtifacts {
-	return inspectWDABuildDirs(genID, filepath.Join(genDir, "build-sim"), filepath.Join(genDir, "build-ios"), cfg, nil)
+func InspectStagedWDABuildDir(genDir string, cfg WDALookupConfig) WDABuildArtifacts {
+	return inspectWDABuildDir(genDir, cfg, nil)
 }
 
-func inspectWDABuildDirs(genID, simBuildDir, physBuildDir string, cfg WDALookupConfig, manifest *WDAGenerationManifest) WDABuildArtifacts {
+func inspectWDABuildDir(genDir string, cfg WDALookupConfig, manifest *WDAGenerationManifest) WDABuildArtifacts {
 	now := cfg.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
+	simBuildDir := filepath.Join(genDir, "build-sim")
+	physBuildDir := filepath.Join(genDir, "build-ios")
 	out := WDABuildArtifacts{
-		Generation:       genID,
 		SimBuildDir:      simBuildDir,
 		PhysicalBuildDir: physBuildDir,
 	}

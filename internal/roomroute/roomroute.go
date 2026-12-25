@@ -37,6 +37,35 @@ type Room struct {
 	header   http.Header
 	pad      bool               // send padding on every new socket
 	answers  relayproto.Answers // to the requests of all classes
+
+	mu    sync.Mutex
+	dials [route.Classes]int // under way
+}
+
+// lead is how many requests the dial of c may make a second apart while the
+// broker answers none (relayproto.Answers). One class leads all that dial at the
+// moment, and has the requests of those that do not: a lease begins with one
+// socket and opens the others alone, and a side that hears nothing makes as many
+// requests for one socket as for three.
+func (r *Room) lead(c route.Class) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tries := relayproto.LeadTries
+	for other, n := range r.dials {
+		switch {
+		case n == 0:
+			tries++
+		case other < int(c):
+			return 0
+		}
+	}
+	return tries
+}
+
+func (r *Room) underWay(c route.Class, n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dials[c] += n
 }
 
 // New derives this side's role token and the room's name from the lease
@@ -102,6 +131,7 @@ func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(r
 		asked: make(chan struct{}, 1), outcomes: make(chan outcome), news: make(chan struct{}),
 	}
 	d.ctx, d.cancel = context.WithTimeout(context.Background(), dialBound)
+	r.underWay(c, 1)
 	go d.run()
 	return d.dialing()
 }
@@ -140,6 +170,7 @@ type outcome struct {
 // run makes the requests, and it alone decides which socket is the current one.
 func (d *dial) run() {
 	defer d.cancel()
+	defer d.room.underWay(d.c, -1)
 	defer func() { d.wait(nil) }()
 	var (
 		tries int
@@ -172,7 +203,7 @@ func (d *dial) run() {
 		case cur != nil && cur.try == tries:
 			at = cur.until
 		case asked != 0:
-			at, answers = d.room.answers.Again(time.Unix(0, asked), tries, d.c == route.Interactive)
+			at, answers = d.room.answers.Again(time.Unix(0, asked), tries, d.room.lead(d.c))
 		}
 		if at.IsZero() {
 			again.Reset(time.Hour)

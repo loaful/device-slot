@@ -162,8 +162,7 @@ func TestRIDReopenServerPermissionsValidationAndCleanup(t *testing.T) {
 		t.Fatalf("post-close RequestRIDReopen = %v, want resource_locked", err)
 	}
 
-	// S4 regression: a 68-byte stateDir that fits LeaseControlSocket MUST also fit RIDReopenSocket,
-	// and full 32-hex rid mismatch on the wire MUST fail closed with fence_mismatch.
+	// A long stateDir serves too, and a full 32-hex rid mismatch on the wire MUST fail closed with fence_mismatch.
 	base := shortControlDir(t)
 	padLen := 68 - len(base) - 1
 	if padLen < 1 {
@@ -172,13 +171,6 @@ func TestRIDReopenServerPermissionsValidationAndCleanup(t *testing.T) {
 	longState := filepath.Join(base, strings.Repeat("a", padLen))
 	if err := os.MkdirAll(longState, 0o700); err != nil {
 		t.Fatal(err)
-	}
-	leaseID, err := store.NewLeaseID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(store.RIDReopenSocket(longState, rid)) > len(store.LeaseControlSocket(longState, leaseID)) {
-		t.Fatalf("RIDReopenSocket (%d bytes) exceeds LeaseControlSocket (%d bytes)", len(store.RIDReopenSocket(longState, rid)), len(store.LeaseControlSocket(longState, leaseID)))
 	}
 	longSrv, err := adbadapter.StartRIDReopenServer(longState, rid, func() (string, error) {
 		return "http://127.0.0.1:45679/#boot=token_long_0123456789abcdef0123456789abcdef", nil
@@ -224,8 +216,8 @@ func TestControlAndRIDReopenServersLongStateDirAndSecurity(t *testing.T) {
 	}
 	leaseID := "sl-0123456789abcdef"
 	rid := "0123456789abcdef0123456789abcdef"
-	if len(store.LeaseControlSocket(longState, leaseID)) <= 103 {
-		t.Fatalf("test setup: legacy ctl path len=%d, want >103", len(store.LeaseControlSocket(longState, leaseID)))
+	if n := len(filepath.Join(store.ControlSocketDir(longState), leaseID+".sock")); n <= 103 {
+		t.Fatalf("test setup: a socket in the state dir has a path of %d bytes, want >103", n)
 	}
 
 	// 1. ControlServer binds short /tmp/ds-ctl-*/c.sock, serves Reopen & Revoke, and cleans up 100%.

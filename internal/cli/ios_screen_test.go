@@ -216,8 +216,9 @@ func newFakeLocalIOSScreenEnv(t *testing.T, buildWDA bool, wildcardBind bool) *f
 	}
 
 	if buildWDA {
-		simBuild := ios.WDASimBuildDir(stateDir, lend.DefaultWDAVersion)
-		runnerApp := filepath.Join(simBuild, "Build", "Products", "Debug-iphonesimulator", "WebDriverAgentRunner-Runner.app")
+		const gen = "gen-local-screen"
+		genDir := writeWDAGeneration(t, stateDir, ios.WDAGenerationManifest{Generation: gen, WDAVersion: lend.DefaultWDAVersion, SimBuilt: true})
+		runnerApp := filepath.Join(genDir, "build-sim", "Build", "Products", "Debug-iphonesimulator", "WebDriverAgentRunner-Runner.app")
 		xctestDir := filepath.Join(runnerApp, "PlugIns", "WebDriverAgentRunner.xctest")
 		if err := os.MkdirAll(xctestDir, 0o755); err != nil {
 			t.Fatal(err)
@@ -235,6 +236,7 @@ func newFakeLocalIOSScreenEnv(t *testing.T, buildWDA bool, wildcardBind bool) *f
 			Version: lend.ConfigVersion,
 			IOSWDA: &lend.IOSWDAConfig{
 				WDAVersion:   lend.DefaultWDAVersion,
+				Generation:   gen,
 				SimWDAPort:   wdaPort,
 				SimMJPEGPort: mjpegPort,
 			},

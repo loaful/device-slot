@@ -30,6 +30,7 @@ import (
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/route"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -1735,11 +1736,16 @@ func TestRelayCanaryInviteSeedNeverReachesBroker(t *testing.T) {
 	c, h := negotiateBoth(t, ctx, bp, brokerURL, nil, nil)
 	mustBoth(t, c, h)
 	echo(t, ctx, c.Lease, h.Lease, canaryText)
+	c.Lease.Prepare(route.Picture) // each with a room socket of its own
+	c.Lease.Prepare(route.Bulk)
 
 	// Inspect every HTTP request and every relayed WebSocket frame.
-	httpMu.Lock()
-	reqs := append([]httpRecord(nil), requests...)
-	httpMu.Unlock()
+	var reqs []httpRecord
+	for end := time.Now().Add(10 * time.Second); len(reqs) < 9 && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		httpMu.Lock()
+		reqs = append([]httpRecord(nil), requests...)
+		httpMu.Unlock()
+	}
 	obs.mu.Lock()
 	lendFrames := append([][]byte(nil), obs.lendFrames...)
 	roomFrames := append([][]byte(nil), obs.roomFrames...)

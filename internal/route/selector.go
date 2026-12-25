@@ -33,6 +33,11 @@ const (
 // on the way, and the peer would wait for them when it comes.
 var blindLimit = [Classes]int{Interactive: 192 << 10, Picture: 192 << 10, Bulk: 64 << 10}
 
+// borrowLimit is how many bytes of another class the interactive socket takes
+// until that class has a socket of its own: a handshake and the beginning of a
+// picture. Inputs wait behind what is in the socket already.
+const borrowLimit = 64 << 10
+
 // Config wires a Selector. The callbacks run under its lock: they return at
 // once and never call back into it.
 type Config struct {
@@ -71,7 +76,7 @@ type Dialing struct {
 // Event is one internal decision.
 type Event struct {
 	At   time.Duration
-	What string // "suspect", "moved", "settled", "dial", "dial_given_up", "opened", "serve", "room_left"
+	What string // "suspect", "moved", "settled", "dial", "dial_given_up", "opened", "met", "serve", "room_left"
 	Slot string
 	// Peer: suspect was learned from the peer, not from this side's own silence.
 	// dial: the direct or TURN route in use still answers this side.
@@ -87,13 +92,12 @@ type Status struct {
 	Reconnects, Switches int
 	// Reconnecting is set while the serving route is silent.
 	Reconnecting bool
-	// Met is set for a class once the peer was heard on a route that carries
-	// its packets. In the room every class has a socket of its own, and the
-	// broker drops what is sent before the peer's is there.
-	Met [Classes]bool
-	// Blind is set for a class that may send in the room and has not met the
+	// Met is set once the peer was heard on a route that carries packets. The
+	// broker drops what is sent in the room before the peer's socket is there.
+	Met bool
+	// Blind is set while this side may send in the room and has not met the
 	// peer: whether its socket is there, nobody can say.
-	Blind [Classes]bool
+	Blind bool
 }
 
 type lane struct {
@@ -102,8 +106,10 @@ type lane struct {
 	firstAt time.Duration // when the oldest queued packet came
 	wroteAt time.Duration // when the last message left the queue
 	signals [][]byte
-	writing int // messages a room socket is just taking
-	blind   int // bytes written to the socket before anything was heard on it
+	writing int  // messages a room socket is just taking
+	blind   int  // bytes written before anything was heard on the socket, or borrowing another
+	used    bool // a packet was sent or received: the class has a socket in the room
+	made    bool // its connection is there (Made)
 
 	asksAt time.Duration // first packet that is owed an acknowledgement since one was received, or since it last started over
 	nudged int           // nudges since the last packet received
@@ -151,7 +157,7 @@ type Selector struct {
 	reconnects, switches int
 	last                 Status
 	started              bool
-	met                  [Classes]bool
+	met                  bool
 	begun                bool // Begun
 	startedAt            time.Duration
 	quietSince           time.Duration // start of the current silence
@@ -174,6 +180,7 @@ func New(cfg Config) *Selector {
 		s.via[i] = viaNone
 		s.lanes[i].retryAt, s.lanes[i].asksAt = never, never
 	}
+	s.lanes[Interactive].used = true
 	s.peer.serving = None
 	s.want = cfg.Mode == RelayOnly
 	return s
@@ -405,7 +412,10 @@ func (s *Selector) roomGone(c Class) {
 	if p.answered {
 		s.lanes[c].retryAt = never
 	}
-	s.clearLane(c)
+	s.lanes[c].blind = 0
+	if s.via[c] == int(p.slot) {
+		s.clearLane(c)
+	}
 	if !s.closed {
 		s.step(now)
 	}
@@ -514,14 +524,22 @@ func (s *Selector) Close() {
 	}
 }
 
-// Begun says that the lease is made. Until then every packet is one of a
-// handshake that somebody waits for: none waits for company, and none is
-// dropped when the path changes. And a better route serves as soon as it
-// answers, because nothing runs yet that a second move would disturb.
+// Made says that the connection of c is there. Until then every packet of c is
+// one of a handshake that somebody waits for: none waits for company, and none
+// is dropped when the path changes.
+func (s *Selector) Made(c Class) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lanes[c].made = true
+}
+
+// Begun says that the lease is made, and with it the interactive connection.
+// Until then a better route serves as soon as it answers, because nothing runs
+// yet that a second move would disturb.
 func (s *Selector) Begun() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.begun = true
+	s.begun, s.lanes[Interactive].made = true, true
 }
 
 // EndData ends the traffic of the picture and the bulk connection for good.
@@ -831,14 +849,12 @@ func (s *Selector) assign(now time.Duration) {
 				udp = int(k)
 			}
 		}
-		ln := int(laneSlot(c))
+		room := s.inRoom(c)
 		switch {
 		case s.choice == None:
-			// The relay serves once the interactive socket is open. Another that
-			// is there before carries its own class already: what that drops now,
-			// QUIC sends again only after a second or three.
-			if s.probes[ln].link != nil && s.cfg.Mode != DirectOnly {
-				v = ln
+			// The relay serves once the interactive socket is open.
+			if s.cfg.Mode != DirectOnly {
+				v = room
 			}
 		case s.choice != Relay:
 			if s.probes[s.choice].link != nil {
@@ -846,17 +862,37 @@ func (s *Selector) assign(now time.Duration) {
 			}
 		case c == Picture && s.high && !s.fell:
 			v = udp // too big for the room: it waits out the hold where it was
-		case s.probes[ln].link != nil:
-			v = ln
+		case room != viaNone:
+			v = room
 		default:
 			v = udp
 		}
 		if v == s.via[c] {
 			continue
 		}
+		// What the interactive socket took for c still arrives on it.
+		returned := s.via[c] == int(slotRelay) && v == int(laneSlot(c)) && s.probes[slotRelay].link != nil
 		s.via[c] = v
-		s.startOver(c)
+		if returned {
+			s.moved.Broadcast()
+		} else {
+			s.startOver(c)
+		}
 	}
+}
+
+// inRoom is the room socket that c goes on: its own once the peer has been at
+// the other end of it, and before that the interactive one, where a new
+// connection need not wait for a socket.
+func (s *Selector) inRoom(c Class) int {
+	p := &s.probes[laneSlot(c)]
+	switch {
+	case p.link != nil && (c == Interactive || p.heard >= p.opened || p.there):
+		return int(p.slot)
+	case c != Interactive && s.probes[slotRelay].link != nil:
+		return int(slotRelay)
+	}
+	return viaNone
 }
 
 // startOver drops what waits for the room socket of c, and QUIC sends it
@@ -868,7 +904,7 @@ func (s *Selector) startOver(c Class) {
 }
 
 func (s *Selector) dropQueue(c Class) {
-	if s.begun {
+	if s.lanes[c].made {
 		s.clearLane(c)
 	}
 }
@@ -939,7 +975,7 @@ func (s *Selector) roomWanted() bool {
 
 // dialRoom dials, replaces, gives up and leaves the room's sockets.
 func (s *Selector) dialRoom(now time.Duration) {
-	wanted := s.roomWanted()
+	roomWanted := s.roomWanted()
 	// A side hangs up once the peer has left the room too; closing earlier
 	// would lose its last acknowledgements.
 	peerLeft := s.peerSeen && s.peer.serving != Relay
@@ -949,6 +985,7 @@ func (s *Selector) dialRoom(now time.Duration) {
 		if s.cfg.Mode == DirectOnly && c != Interactive {
 			continue
 		}
+		wanted := roomWanted && ln.used
 		silent := p.link != nil && p.silent(now)
 		if silent && (!p.answered || !s.begun) && now-p.opened < freshDial {
 			// Just opened: the peer may not be there yet, or its first large
@@ -978,7 +1015,7 @@ func (s *Selector) dialRoom(now time.Duration) {
 		if !wanted && p.link != nil && peerLeft {
 			s.observe(now, "room_left", p.slot, false)
 			l := p.link
-			p.link, p.asking = nil, false
+			p.link, p.asking, p.there = nil, false, false
 			ln.dial = 0
 			s.dropQueue(c)
 			_ = l.Close()
@@ -1120,6 +1157,7 @@ func (s *Selector) Send(c Class, pkt []byte) error {
 		return errFrame
 	}
 	s.mu.Lock()
+	s.use(c)
 	v := s.via[c]
 	for v != viaNone && slot(v).relay() && s.lanes[c].bytes >= queueLimit && !s.closed && !s.over(c) {
 		s.moved.Wait()
@@ -1165,6 +1203,14 @@ func (s *Selector) Send(c Class, pkt []byte) error {
 	return nil
 }
 
+// use gives c a socket of its own in the room, from its first packet on.
+func (s *Selector) use(c Class) {
+	if !s.lanes[c].used && !s.closed {
+		s.lanes[c].used = true
+		s.step(s.cfg.Now())
+	}
+}
+
 // second is the UDP route that carries a second copy while the room serves:
 // for interactive packets, and for the Caller's picture acknowledgements.
 // QUIC drops whichever comes later.
@@ -1197,14 +1243,33 @@ func (s *Selector) message(c Class, now time.Duration) []byte {
 	if p.heard < p.opened && ln.blind >= blindLimit[c] {
 		return nil // the peer may not be there
 	}
-	if len(ln.queue) == 0 || s.lingers(c, now) {
+	if c != Interactive {
+		if s.via[c] == int(slotRelay) {
+			return nil // the interactive socket has it
+		}
+		return s.data(p, c, maxMessage, now)
+	}
+	b := s.data(p, c, maxMessage, now)
+	for k := c + 1; k < Classes && b == nil; k++ {
+		if s.via[k] == int(slotRelay) {
+			b = s.data(p, k, min(maxMessage, borrowLimit-s.lanes[k].blind), now)
+		}
+	}
+	return b
+}
+
+// data composes a room message for p, of most bytes, of what waits in the queue
+// of c. nil: nothing does, or not even one packet fits.
+func (s *Selector) data(p *probe, c Class, most int, now time.Duration) []byte {
+	ln := &s.lanes[c]
+	if len(ln.queue) == 0 || s.lingers(c, now) || headerBytes+2+len(ln.queue[0]) > most {
 		return nil
 	}
-	b := make([]byte, headerBytes, headerBytes+min(ln.bytes+2*len(ln.queue), maxMessage))
+	b := make([]byte, headerBytes, min(headerBytes+ln.bytes+2*len(ln.queue), most))
 	n := 0
 	for ; n < len(ln.queue); n++ {
 		q := ln.queue[n]
-		if n > 0 && len(b)+2+len(q) > maxMessage {
+		if len(b)+2+len(q) > most {
 			break
 		}
 		b = append(b, byte(len(q)>>8), byte(len(q)))
@@ -1221,10 +1286,10 @@ func (s *Selector) message(c Class, now time.Duration) []byte {
 }
 
 // lingers reports whether what is queued for the room socket of c waits for
-// company. Until the lease has begun nothing does: its start waits for it.
+// company. Nothing does before the connection of c is made: that waits for it.
 func (s *Selector) lingers(c Class, now time.Duration) bool {
 	ln := &s.lanes[c]
-	if !s.begun {
+	if !ln.made {
 		return false
 	}
 	switch c {
@@ -1321,14 +1386,14 @@ func (s *Selector) receive(x slot, l Link, w Way, frame []byte, deliver func(Cla
 			// What this side said when it opened its socket was lost if the
 			// peer's was not there yet, and the peer waits to hear something.
 			p.kick = true
+			s.observe(now, "met", p.slot, false)
 		}
-		for c := range s.met {
-			s.met[c] = s.met[c] || !x.relay() && !p.hope || x == laneSlot(Class(c)) && s.cfg.Mode != DirectOnly
-		}
+		s.met = s.met || !x.relay() && !p.hope || x == slotRelay && s.cfg.Mode != DirectOnly
 		switch h.typ {
 		case typeData:
 			s.lanes[h.class].asksAt, s.lanes[h.class].nudged = never, 0
-			if x > slotRelay && len(body) >= noAck {
+			s.use(h.class)
+			if x.relay() && h.class != Interactive && len(body) >= noAck {
 				p.flow = now
 			}
 		case typePing:
@@ -1411,7 +1476,7 @@ func (s *Selector) hear(p *probe, w Way, st ping, now time.Duration) {
 			}
 		}
 		if q.slot.relay() && st.joins[i] != q.peerJoin {
-			q.peerJoin = st.joins[i]
+			q.peerJoin, q.there = st.joins[i], true
 			q.kick = true // the peer's new socket has not heard anything yet
 			s.reset(q.slot)
 		}
@@ -1436,10 +1501,8 @@ func (s *Selector) hear(p *probe, w Way, st ping, now time.Duration) {
 func (s *Selector) publish(now time.Duration) {
 	st := Status{Serving: s.choice, Epoch: max(s.seq, 1), Reconnects: s.reconnects, Switches: s.switches}
 	if s.started {
-		st.Met = s.met
-		for c, v := range s.via {
-			st.Blind[c] = !s.met[c] && v != viaNone && slot(v).relay()
-		}
+		v := s.via[Interactive]
+		st.Met, st.Blind = s.met, !s.met && v != viaNone && slot(v).relay()
 	}
 	switch {
 	case s.choice == Relay:

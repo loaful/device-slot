@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -297,6 +298,53 @@ func (f *FakeUpstreamForTest) HoldLaunchForTest() (release func()) {
 	f.inner.launchGate = gate
 	f.inner.mu.Unlock()
 	return sync.OnceFunc(func() { close(gate) })
+}
+
+// HoldPushForTest keeps a push at its first part until release is called.
+func (f *FakeUpstreamForTest) HoldPushForTest() (release func()) {
+	gate := make(chan struct{})
+	f.inner.mu.Lock()
+	f.inner.pushGate = gate
+	f.inner.mu.Unlock()
+	return sync.OnceFunc(func() { close(gate) })
+}
+
+// RefuseLaunchForTest makes the device refuse to start a server, or start one
+// again.
+func (f *FakeUpstreamForTest) RefuseLaunchForTest(on bool) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	f.inner.refuseLaunch = on
+}
+
+// RefusedForTest is how many launches the device refused.
+func (f *FakeUpstreamForTest) RefusedForTest() int {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	return f.inner.refused
+}
+
+// RefuseCleanupForTest makes every cleanup command fail, or work again.
+func (f *FakeUpstreamForTest) RefuseCleanupForTest(on bool) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	f.inner.failShellCleanup = on
+}
+
+// WaitingForTest is the arguments of the servers that listen and that nobody is
+// connected to.
+func (f *FakeUpstreamForTest) WaitingForTest() (args []string) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	for _, inst := range f.inner.instances {
+		p := f.inner.procs[inst.pid]
+		inst.mu.Lock()
+		if inst.acceptCount == 0 && p != nil && p.alive {
+			args = append(args, strings.Join(inst.args, " "))
+		}
+		inst.mu.Unlock()
+	}
+	return args
 }
 
 // RunningForTest reports whether a capture runs.

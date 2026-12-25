@@ -48,7 +48,6 @@ func (h *Handle) Release() error {
 	return err
 }
 
-// ServeLockPath/TryAcquireServe removed when Pool mode retired.
 // TryAcquireNamed takes a non-blocking exclusive flock on
 // <stateDir>/<filename>, creating stateDir (0700) and the lock file (0600) as
 // needed. The file is never unlinked on Release so flock serialization stays
