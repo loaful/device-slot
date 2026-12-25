@@ -133,6 +133,9 @@ func startScreenPair(t *testing.T, o pairOpts) *testScreenPair {
 	p.hostSess = adbcap.ServeHostSession(p.bridge, p.host, adbcap.HostSessionOptions{
 		Gate: gate, Granted: tk.Grants, AllowScreen: tk.Capabilities.AllowScreen, ScreenRights: tk.Rights, ScreenHandler: handler,
 	})
+	if p.screen != nil {
+		p.screen.Prepare(p.host, tk.Rights)
+	}
 	p.remoteSess = adbcap.NewRemoteSession(tk, p.caller, adbcap.RemoteSessionOptions{})
 	t.Cleanup(func() {
 		_ = p.remoteSess.Close()

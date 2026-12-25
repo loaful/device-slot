@@ -144,6 +144,9 @@ type fakeUpstreamADB struct {
 	onControlWrite          func(opcode uint8, raw []byte)
 	killedPIDs              []int
 	launchGate              chan struct{} // no server starts before it closes
+	refuseLaunch            bool          // the device starts no shell for a server
+	refused                 int           // how often it did not
+	pushGate                chan struct{} // a push gets no further than its first part before it closes
 	wg                      sync.WaitGroup
 }
 
@@ -306,6 +309,15 @@ func (f *fakeUpstreamADB) handleSync(conn net.Conn) {
 						return
 					}
 					buf.Write(chunk)
+					f.mu.Lock()
+					gate := f.pushGate
+					if gate != nil {
+						f.files[path] = append([]byte(nil), buf.Bytes()...)
+					}
+					f.mu.Unlock()
+					if gate != nil {
+						<-gate
+					}
 					if dropMid {
 						f.mu.Lock()
 						f.files[path] = append([]byte(nil), buf.Bytes()...)
@@ -404,8 +416,15 @@ func (f *fakeUpstreamADB) handleShell(conn net.Conn, cmd string) {
 	// 2. Launch wrapper command
 	if strings.Contains(cmd, "com.genymobile.scrcpy.Server") {
 		f.mu.Lock()
-		gate := f.launchGate
+		gate, refuse := f.launchGate, f.refuseLaunch
+		if refuse {
+			f.refused++
+		}
 		f.mu.Unlock()
+		if refuse {
+			_ = adbproto.WriteFAIL(conn, "closed")
+			return
+		}
 		if gate != nil {
 			<-gate
 		}

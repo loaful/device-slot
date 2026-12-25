@@ -368,6 +368,19 @@ func (d *labDevice) handleScrcpy(conn net.Conn, scid string) {
 	d.serveControl(conn, rst)
 }
 
+// screenLeft counts the screen's servers and jars on the phone.
+func (d *labDevice) screenLeft() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	left := len(d.procs)
+	for name := range d.files {
+		if strings.HasSuffix(name, ".jar") {
+			left++
+		}
+	}
+	return left
+}
+
 func (d *labDevice) tell(what string) {
 	if f := d.atServer.Load(); f != nil {
 		(*f)(what)

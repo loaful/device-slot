@@ -63,6 +63,35 @@ func TestLabFirstPicture(t *testing.T) {
 	}
 }
 
+// The screen is prepared when the lease begins, if its rights have one, and a
+// lease that ends without anybody looking leaves nothing of it on the phone.
+func TestLabScreenNobodyOpens(t *testing.T) {
+	for _, tc := range []struct {
+		rights lend.Rights
+		want   int // jar and server
+	}{{lend.RightsInfo, 0}, {lend.RightsView, 2}, {lend.RightsDebug, 2}} {
+		t.Run(string(tc.rights), func(t *testing.T) {
+			l := startLab(t, labConfig{Rights: tc.rights})
+			if tc.want == 0 {
+				time.Sleep(500 * time.Millisecond) // for a preparation that should not come
+			}
+			for end := time.Now().Add(guard(10 * time.Second)); l.dev.screenLeft() != tc.want; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("%d servers and jars on the phone, want %d", l.dev.screenLeft(), tc.want)
+				}
+			}
+			if n := l.dev.encoders.Load(); n != 0 {
+				t.Errorf("%d encoders were started", n)
+			}
+			l.release()
+			recs, err := store.ReadScreenJournalsForSerial(l.ownerState, labSerial)
+			if left := l.dev.screenLeft(); left != 0 || len(recs) != 0 || err != nil {
+				t.Errorf("%d servers and jars and %d journal entries left, %v", left, len(recs), err)
+			}
+		})
+	}
+}
+
 // A direct route that only comes late does not keep the lease waiting, and it
 // is taken when it is there.
 func TestLabLateDirectRoute(t *testing.T) {

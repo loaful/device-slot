@@ -74,9 +74,10 @@ type hostSource interface {
 	// that does not run two, which pairs then knows; start works all the same
 	// once the other one is gone.
 	beside(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, tier PathClass) (hostCapture, error)
-	// ready prepares the capture that lane falls to from its direct route, of
-	// the given tier, so that it starts faster. unready gives that up at the
-	// end of the lane.
+	// ready begins to prepare a capture of tier for lane, so that it starts
+	// faster, and returns at once: the first one of a lease, or the one that a
+	// lane falls to from its direct route. unready gives up what no capture
+	// took by the end of the lane.
 	ready(ctx context.Context, lane *tunnel.ScreenLane, tier PathClass)
 	unready()
 	// close ends the source for good, with the captures that still run. It
@@ -107,6 +108,17 @@ func (h *HostScreen) Serve(ctx context.Context, lane *tunnel.ScreenLane) error {
 	h.serveMu.Lock()
 	defer h.serveMu.Unlock()
 	return serveHostLane(ctx, h, lane)
+}
+
+// Prepare gets the lease's first capture ready in the background, for the route
+// that link has now and a Caller that asks for nothing special. The driver calls
+// it once the lease is committed and Close is registered with the gate.
+func (h *HostScreen) Prepare(link tunnel.ScreenLink, rights string) {
+	tier := PathDirect
+	if tunnel.RelayTier(link.Path()) {
+		tier = PathRelay
+	}
+	h.src.ready(context.Background(), &tunnel.ScreenLane{Link: link, Rights: rights}, tier)
 }
 
 // Captures is how many captures the lease has started (tests).
@@ -201,9 +213,12 @@ func NewHostScreen(cfg HostScreenConfig) *HostScreen {
 	return &HostScreen{src: &androidSource{cfg: cfg, jar: newDeviceJar(cfg.Bridge, cfg.StateDir, fmt.Sprintf("%08x", id), cfg.Now, cfg.TeardownTimeout)}}
 }
 
-// androidSource starts one scrcpy-server per capture. While the picture of the
-// direct tier runs, a server of the tier below waits on the device: it
-// has everything but an encoder, which it starts when it is connected to.
+// androidSource starts one scrcpy-server per capture. At most one more waits on
+// the device for the next capture: it has everything but an encoder, which it
+// starts when it is connected to. Before the first screen of the lease that is
+// the one that Prepare asked for; while the picture of the direct tier runs, one
+// of the tier below. Waiting costs the device memory alone and has no time
+// limit, so it lasts until a capture takes it or its lane or lease ends.
 type androidSource struct {
 	cfg HostScreenConfig
 	jar *deviceJar // of the lease
@@ -213,11 +228,24 @@ type androidSource struct {
 	mu      sync.Mutex
 	closed  bool
 	waiting *waitingServer
+	unsure  []*Session // whose launch failed: verified gone at the end of the lease
 }
 
 type waitingServer struct {
+	args     string // what it was launched with
+	cancel   context.CancelFunc
 	launched chan struct{}
-	s        *Session // nil when the launch failed
+	s        *Session // nil when nothing was launched
+	err      error    // of the launch
+}
+
+func (w *waitingServer) failed() bool {
+	select {
+	case <-w.launched:
+		return w.err != nil
+	default:
+		return false
+	}
 }
 
 // encoderStart bounds the time from a server's answer to its first keyframe.
@@ -273,35 +301,51 @@ func (a *androidSource) beside(ctx context.Context, lane *tunnel.ScreenLane, gen
 	return nil, err
 }
 
-// open connects to the server that waits, or to a new one. One waits only while
-// the lane is on its direct route, for the tier it falls to.
+// open connects to the server that waits, or to a new one.
 func (a *androidSource) open(ctx context.Context, lane *tunnel.ScreenLane, tier PathClass) (*Session, error) {
-	if tier != PathDirect {
-		a.mu.Lock()
-		w := a.waiting
-		a.waiting = nil
-		a.mu.Unlock()
-		if w != nil {
-			<-w.launched // bounded like every launch, and by the lane
-			if w.s != nil {
-				err := w.s.connect(ctx)
-				if err == nil {
-					return w.s, nil
-				}
-				if !w.s.absent || ctx.Err() != nil {
-					return nil, err
-				}
+	cfg := a.session(lane, tier)
+	if w := a.take(lane, cfg.serverArgs()); w != nil {
+		select {
+		case <-w.launched:
+		case <-ctx.Done():
+			a.drop(w)
+			return nil, ctx.Err()
+		}
+		if w.err != nil {
+			a.drop(w)
+		} else {
+			err := w.s.connect(ctx)
+			if err == nil {
+				return w.s, nil
+			}
+			if !w.s.absent || ctx.Err() != nil {
+				return nil, err
 			}
 		}
 	}
-	s, err := launchSession(ctx, a.session(lane, tier))
-	if err != nil {
-		return nil, err
+	return StartSession(ctx, cfg)
+}
+
+// take returns the waiting server when it was launched with args. Another one
+// goes on waiting if lane can get to its tier, and is given up if not.
+func (a *androidSource) take(lane *tunnel.ScreenLane, args string) *waitingServer {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	w := a.waiting
+	if w == nil {
+		return nil
 	}
-	if err := s.connect(ctx); err != nil {
-		return nil, err
+	if w.args != args {
+		for _, tier := range []PathClass{PathDirect, PathRelay, PathSlow} {
+			if w.args == a.session(lane, tier).serverArgs() {
+				return nil
+			}
+		}
+		a.drop(w)
+		w = nil
 	}
-	return s, nil
+	a.waiting = nil
+	return w
 }
 
 func (a *androidSource) session(lane *tunnel.ScreenLane, tier PathClass) SessionConfig {
@@ -322,16 +366,31 @@ func (a *androidSource) session(lane *tunnel.ScreenLane, tier PathClass) Session
 }
 
 func (a *androidSource) ready(ctx context.Context, lane *tunnel.ScreenLane, tier PathClass) {
-	w := &waitingServer{launched: make(chan struct{})}
+	cfg := a.session(lane, tier)
+	w := &waitingServer{args: cfg.serverArgs(), launched: make(chan struct{})}
 	a.mu.Lock()
-	if a.closed || a.waiting != nil {
-		a.mu.Unlock()
+	defer a.mu.Unlock()
+	if a.closed {
 		return
 	}
+	if a.waiting != nil {
+		if a.waiting.args == w.args && !a.waiting.failed() {
+			return
+		}
+		a.drop(a.waiting)
+	}
 	a.waiting = w
-	a.mu.Unlock()
-	w.s, _ = launchSession(ctx, a.session(lane, tier)) // without it the fall starts a new one
-	close(w.launched)
+	ctx, w.cancel = context.WithCancel(ctx)
+	go func() {
+		defer close(w.launched)
+		w.s, w.err = launchSession(ctx, cfg) // without it the capture starts a new one
+		if w.err != nil && w.s != nil {
+			w.s.closeDeviceStreams()
+			if ctx.Err() == nil {
+				w.s.auditStartFailure(w.err)
+			}
+		}
+	}()
 }
 
 func (a *androidSource) unready() {
@@ -339,22 +398,45 @@ func (a *androidSource) unready() {
 	w := a.waiting
 	a.waiting = nil
 	a.mu.Unlock()
-	if w == nil {
-		return
+	if w != nil {
+		a.drop(w)
 	}
+}
+
+// drop ends a server that no capture takes.
+func (a *androidSource) drop(w *waitingServer) {
+	w.cancel()
 	a.cfg.Bridge.GoCleanup(func() {
 		<-w.launched
-		if w.s != nil {
+		if w.s != nil && (w.err == nil || !a.putOff(w.s)) {
 			_ = w.s.cleanDevice()
 		}
 	})
 }
 
+// putOff leaves it to the end of the lease to verify that s is gone. Its launch
+// failed, so the device may be in trouble, and a verification that fails parks
+// the slot, which ends the Caller's commands too. Nobody may have asked for a
+// screen.
+func (a *androidSource) putOff(s *Session) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.closed {
+		a.unsure = append(a.unsure, s)
+	}
+	return !a.closed
+}
+
 func (a *androidSource) close(running []hostCapture, reason envelope.Code) {
 	a.mu.Lock()
 	a.closed = true
+	unsure := a.unsure
+	a.unsure = nil
 	a.mu.Unlock()
 	a.unready()
+	for _, s := range unsure {
+		a.cfg.Bridge.GoCleanup(func() { _ = s.cleanDevice() })
+	}
 	for _, c := range running {
 		s := c.(androidCapture)
 		s.closeInCleanup(reason)
