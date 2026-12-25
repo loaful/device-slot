@@ -23,6 +23,8 @@ PHONE_BROKER  the deployed broker, for the row `deployed` only
 
 The result goes to stdout. With --record it also goes into
 docs/evidence/relay-picture.json, as `today` (the row `before`) and `field`.
+Each run has the load of this machine at its end; a row that a busy machine
+spoiled may be made again, and what it showed before stays beside it.
 It holds figures only: no serial, address, broker or lease. Why a row missed 30
 (`missed_because`) and what holds the row `before` (`today.limited_by`) are
 findings: whoever reads the figures writes them down by hand. The two rows with
@@ -51,6 +53,11 @@ SMOOTH = {"relay_max_fps": 60, "relay_bit_rate": 2000000}
 ASKED = {"relay-400ms": SMOOTH, "deployed": SMOOTH}
 EVIDENCE = Path(__file__).resolve().parent.parent / "docs/evidence/relay-picture.json"
 OWNER = "relay-picture-phone"
+LIMIT_MIN = 20  # then the session ends as after an error, and the pool takes the phone back soon after
+# device-slot runs adb to list the phones, and adb starts a server when it finds
+# none and ends one of another version. This takes its place there.
+ADB = Path(__file__).resolve().with_name("adb-socket.py")
+BUSY = 10  # a row with a run that ended at a higher load of this machine is spoiled, whatever it shows
 DELAY = 0.1  # each way, for each side: 400 ms from the Caller to the Host and back
 WATCH = 16.0  # seconds of picture in a run
 DRAG, REST, MOVES_PER_S = 0.5, 1.0, 125
@@ -118,11 +125,11 @@ class Host:
 
     def __init__(self, target, serial):
         self.target, self.serial = target, serial
-        self.dir = self.lease = None
+        self.dir = None
 
     def run(self, command, timeout=180, **kw):
         # A shell that ssh starts may not find adb and device-slot.
-        command = "PATH=$PATH:/opt/homebrew/bin:/usr/local/bin; " + command
+        command = "PATH=$PATH:/opt/homebrew/bin:/usr/local/bin; " + (f"export ADB_PATH={self.dir}/adb; " if self.dir else "") + command
         argv = ["bash", "-c", command]
         if self.target:
             argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", self.target, command]
@@ -148,34 +155,45 @@ class Host:
             return {"ok": False, "error": {"code": "no_answer", "message": r.stderr.decode(errors="replace")[-300:]}}
 
     def take(self, builds):
-        got = self.answer(f"device-slot --json lease --serial {shlex.quote(self.serial)} --owner {OWNER} --ttl 40m")
+        self.dir = self.run("mktemp -d /tmp/ds-phone.XXXXXX", check=True).stdout.decode().strip()
+        for name, program in {**{n: Path(p).read_bytes() for n, p in builds.items()}, "adb": ADB.read_bytes()}.items():
+            self.run(f"mkdir -p {self.dir}/state && cat > {self.dir}/{name} && chmod 700 {self.dir}/{name}", input=program, check=True)
+        # What the pool says stays there too, for an answer that is lost on the
+        # way, and give_back waits for it: a lost connection does not stop the asking.
+        lease = f"device-slot --json lease --serial {shlex.quote(self.serial)} --owner {OWNER} --ttl {LIMIT_MIN + 5}m > pool.new 2>/dev/null; mv pool.new pool.json"
+        got = self.answer(f"cd {self.dir} && touch asked && {{ nohup sh -c {shlex.quote(lease)} </dev/null >/dev/null 2>&1; cat pool.json; }}")
         if not got["ok"]:
             fail("the pool did not give the phone: " + got["error"]["code"])
-        self.lease = got["data"]
-        self.dir = self.run("mktemp -d /tmp/ds-phone.XXXXXX", check=True).stdout.decode().strip()
-        for name, path in builds.items():
-            self.run(f"mkdir -p {self.dir}/state && cat > {self.dir}/{name} && chmod 700 {self.dir}/{name}", input=Path(path).read_bytes(), check=True)
 
     def give_back(self, limit=120):
-        """Removes the folder and releases the phone. The way to the host may be
-        down for a while; what is still there after limit seconds is named."""
-        left = {}
-        if self.dir:
-            left["folder"] = f"rm -rf {shlex.quote(self.dir)}"
-        if self.lease:
-            left["phone"] = f"device-slot --json release {shlex.quote(self.serial)} --owner {OWNER} --lease {self.lease['lease_id']} --fence {self.lease['fence']}"
+        """Ends what still lends the phone, releases it, and removes the folder. The
+        way to the host may be down for a while; then the command is named."""
+        if not self.dir:
+            return
+        script = f"""export ADB_PATH={self.dir}/adb
+pkill -TERM -f '^(/private)?{self.dir}/'
+for i in 1 2 3 4 5 6; do pgrep -f '^(/private)?{self.dir}/' >/dev/null || break; sleep 1; done
+pkill -KILL -f '^(/private)?{self.dir}/'
+cd {self.dir} || exit 1
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -f asked ] && [ ! -s pool.json ] || break; sleep 1; done
+[ ! -f asked ] || [ -s pool.json ] || exit 1
+lease=$(python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1])).get("data")
+print(d and "--lease %s --fence %s" % (d["lease_id"], d["fence"]) or "")' {self.dir}/pool.json 2>/dev/null)
+if [ -n "$lease" ]; then device-slot --json release {shlex.quote(self.serial)} --owner {OWNER} $lease || exit 1; fi
+cd / && rm -rf {self.dir}
+"""
+        command = f"[ ! -d {self.dir} ] || bash -c {shlex.quote(script)}"
         until = time.monotonic() + limit
-        while True:
-            left = {what: command for what, command in left.items() if self.ask(command, until) is None}
-            if not left:
-                return
-            if time.monotonic() > until:
-                break
+        while (left := until - time.monotonic()) > 1:
+            try:
+                if self.run(command, timeout=min(60, left)).returncode == 0:
+                    return
+            except subprocess.TimeoutExpired:
+                pass
             time.sleep(2)
-        print("NOT CLEANED UP. Run this on the machine the phone is plugged into:", *left.values(), sep="\n    ", file=sys.stderr)
-        if "phone" in left:
-            print(f"The pool takes the phone back by itself at {self.lease['expires_at']}.", file=sys.stderr)
-        fail("left behind: " + ", ".join(left))
+        print("NOT GIVEN BACK. Run this on the machine the phone is plugged into:", command, sep="\n    ", file=sys.stderr)
+        fail(f"the pool takes the phone back by itself {LIMIT_MIN + 5} minutes after the start")
 
     def offer(self, build, broker):
         return self.answer(
@@ -352,29 +370,39 @@ def lease(host, build, binary, broker, scratch, asked):
 
 
 def summary(row, runs, failures):
+    median = lambda key: statistics.median(r[key] for r in runs) if runs else None
     return {
         "id": row,
         "asked": ASKED.get(row, {}),
         "runs": len(runs),
         "swipe_fps": [r["swipe_fps"] for r in runs],
-        "swipe_fps_median": statistics.median(r["swipe_fps"] for r in runs),
-        "swipe_fps_median_not_shifted": statistics.median(r["not_shifted"] for r in runs),
-        "round_trip_ms_median": statistics.median(r["round_trip_ms"] for r in runs),
+        "swipe_fps_median": median("swipe_fps"),
+        "swipe_fps_median_not_shifted": median("not_shifted"),
+        "round_trip_ms_median": median("round_trip_ms"),
         "broken_streams": sum(r["broken"] for r in runs),
-        "encoder_restarts": max(r["encoder_restarts"] for r in runs),
+        "encoder_restarts": max((r["encoder_restarts"] for r in runs), default=0),
         "failed_starts": failures,
+        "load": [r["load"] for r in runs],
+        "spoiled": any(r["load"] > BUSY for r in runs),
     }
 
 
-def record(rows, wanted):
+def again(old, new):
+    """new, with what the same row showed before it, when it is made again."""
+    if not old or old.get("commit") != new["commit"]:
+        return new
+    return dict(new, earlier=old.get("earlier", []) + [{k: v for k, v in old.items() if k != "earlier"}])
+
+
+def record(rows, wanted, commit):
     evidence = json.loads(EVIDENCE.read_text())
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     for row in rows:
-        row = dict(row, recorded_at=at)
+        row = dict(row, recorded_at=at, commit=commit)
         if row["id"] == "before":
             evidence["today"] = dict(evidence.get("today", {}), **row)
         else:
-            evidence["field"] = [r for r in evidence.get("field", []) if r["id"] != row["id"]] + [row]
+            evidence["field"] = [r for r in evidence.get("field", []) if r["id"] != row["id"]] + [again(next((r for r in evidence.get("field", []) if r["id"] == row["id"]), None), row)]
     done = {r["id"] for r in evidence.get("field", []) if r["runs"] >= wanted}
     if evidence.get("today", {}).get("runs", 0) >= wanted:
         done.add("before")
@@ -406,6 +434,7 @@ def main():
     if not shutil.which("adb"):
         parser.error("adb is not on PATH")
     builds = {"after": os.path.abspath(args.after)}
+    commit = json.loads(subprocess.run([builds["after"], "--json", "version"], capture_output=True, check=True).stdout)["data"]["commit"]
     if "before" in rows:
         builds["before"] = os.path.abspath(args.before)
     for path in builds.values():
@@ -413,7 +442,9 @@ def main():
             parser.error(path + " is no program")
 
     # A signal ends the session as an error does: the phone goes back.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    for s in (signal.SIGTERM, signal.SIGALRM):
+        signal.signal(s, lambda s, _: sys.exit(128 + s))
+    signal.alarm(LIMIT_MIN * 60)
     host, children, out = Host(target, serial), [], []
     scratch = Path(tempfile.mkdtemp(prefix="ds-phone-", dir="/tmp"))
     try:
@@ -433,18 +464,25 @@ def main():
             fail("the broker or its tunnel did not start")
         for row in rows:
             build, runs, failures = "before" if row == "before" else "after", [], []
-            while len(runs) < args.runs:
-                got, why = lease(host, build, builds[build], deployed if row == "deployed" else near, scratch, ASKED.get(row, {}))
-                print(f"{row}: {got or why}", file=sys.stderr)
-                if got:
-                    runs.append(got)
-                else:
-                    failures.append(why)
-                if len(failures) > 2:
-                    fail(f"{row}: three leases did not start: " + "; ".join(failures))
-            out.append(summary(row, runs, failures))
+            try:
+                while len(runs) < args.runs:
+                    got, why = None, "the session ended"
+                    try:
+                        got, why = lease(host, build, builds[build], deployed if row == "deployed" else near, scratch, ASKED.get(row, {}))
+                    finally:
+                        print(f"{row}: {got or why}", file=sys.stderr)
+                        if got:
+                            runs.append(dict(got, load=round(os.getloadavg()[0], 1)))
+                        else:
+                            failures.append(why)
+                    if len(failures) > 2:
+                        fail(f"{row}: three leases did not start: " + "; ".join(failures))
+            finally:  # a row that was cut short is on the record too
+                out.append(summary(row, runs, failures))
+                if args.record:
+                    record(out[-1:], 5, commit)
     finally:
-        for s in (signal.SIGINT, signal.SIGTERM):
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):
             signal.signal(s, signal.SIG_IGN)  # nothing cuts the cleanup short
         try:
             host.give_back()
@@ -454,8 +492,6 @@ def main():
             shutil.rmtree(scratch, ignore_errors=True)
             if out:
                 print(json.dumps(out, indent=2))
-    if args.record:
-        record(out, 5)
 
 
 if __name__ == "__main__":

@@ -53,7 +53,7 @@ def source():
 
 
 def main():
-    commit = source()
+    commit, load = source(), round(os.getloadavg()[0], 1)
     with tempfile.TemporaryDirectory() as tmp:
         jobs = []
         for pkg, tests in TESTS.items():
@@ -75,7 +75,7 @@ def main():
     record = json.loads(out.read_text()) if out.exists() else {}
     record["load"] = {
         "recorded_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "commit": commit, "race": True, "gomaxprocs": 2, "times_judged": False,
+        "commit": commit, "race": True, "load": [load, round(os.getloadavg()[0], 1)], "gomaxprocs": 2, "times_judged": False,
     }
     record["load_tests"] = sorted(done.values(), key=lambda r: r["id"])
     out.write_text(json.dumps(record, indent=2) + "\n")
