@@ -178,6 +178,21 @@ exit 0
 	}
 }
 
+// writeWDAGeneration finishes generation m.Generation of stateDir with its
+// manifest, whatever build is in it, and returns its directory. Only a
+// lend/config.json that names the generation commits it.
+func writeWDAGeneration(t *testing.T, stateDir string, m ios.WDAGenerationManifest) string {
+	t.Helper()
+	dir := ios.WDAGenerationDir(stateDir, m.WDAVersion, m.Generation)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ios.WriteWDAGenerationManifest(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility verifies row C1 and
 // spec §7:
 //   - without --ios: zero fetch, zero build, and WDA sub-flags are refused;
@@ -290,6 +305,9 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 		if !doc.Data.IOSWDA.WouldFetch || !doc.Data.IOSWDA.WouldBuildSim || !doc.Data.IOSWDA.WouldBuildPhysical {
 			t.Fatalf("unexpected dry-run preview: %+v", doc.Data.IOSWDA)
+		}
+		if doc.Data.IOSWDA.SimBuildDir != "" || doc.Data.IOSWDA.PhysicalBuildDir != "" {
+			t.Fatalf("--dry-run named build directories although no build is committed: %+v", doc.Data.IOSWDA)
 		}
 		if doc.Data.Config.IOSWDA == nil || doc.Data.Config.IOSWDA.WDABundleID != "com.loaful.device-slot.wda.abcde12345" {
 			t.Fatalf("unexpected dry-run config preview: %+v", doc.Data.Config.IOSWDA)
@@ -576,7 +594,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("stage uncommitted phys: %v", err)
 		}
-		if err := ios.WriteWDAGenerationManifest(uncommittedDir, ios.WDAGenerationManifest{
+		writeWDAGeneration(t, stateDir, ios.WDAGenerationManifest{
 			Generation:        uncommittedGen,
 			WDAVersion:        upgrade.PinnedWDAVersion,
 			SimBuilt:          true,
@@ -585,9 +603,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			WDABundleID:       "com.loaful.device-slot.wda.teambbbbbb",
 			RunnerBundleID:    ios.RunnerBundleID("com.loaful.device-slot.wda.teambbbbbb", false),
 			CompletedUnixNano: time.Now().UTC().Add(time.Second).UnixNano(),
-		}); err != nil {
-			t.Fatalf("write uncommitted manifest: %v", err)
-		}
+		})
 		// Simulate crash before SaveConfig: on-disk lend/config.json is still TEAMAAAAAA.
 		evalCrash := ioshost.LiveWDAEligibility(iosWDAConfigFromLend(stateDir, cfgAfterFail))
 		if got := evalCrash(physDev); got != hostcap.WDAEligible {
@@ -652,14 +668,10 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 	})
 
-	// S3-9 + S3-10: Simulator-only rebuild interrupted after manifest write
+	// S3-9: Simulator-only rebuild interrupted after manifest write
 	// under config.lock and before SaveConfig MUST NOT become visible to
-	// lock-free discovery or launch readers in ANY state:
-	//   (a) committed config with ios_wda.generation,
-	//   (b) first-time setup with no lend/config.json yet,
-	//   (c) legacy V1 config predating ios_wda.generation (and its first
-	//       migration publish MUST preserve the real legacy predecessor and
-	//       prune the interrupted pending manifest).
+	// lock-free discovery or launch readers, neither beside a committed config
+	// nor at a first setup that has no lend/config.json yet.
 	t.Run("regression_S3_9_sim_rebuild_not_visible_before_config_commit", func(t *testing.T) {
 		binOK := t.TempDir()
 		writeFakeXcodebuild(t, binOK, filepath.Join(t.TempDir(), "xb-s39.log"))
@@ -675,8 +687,8 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		simDev := hostcap.DiscoveredDevice{Platform: "ios", DeviceKind: "simulator", Serial: "SIM-S39"}
 
 		// Helper: stage an interrupted generation manifest under config.lock
-		// exactly as runLendSetup writes it (RequireConfigPin: true), without SaveConfig.
-		stageInterruptedSim := func(t *testing.T, stateDir, srcDir string) (string, string) {
+		// exactly as runLendSetup writes it, without SaveConfig.
+		stageInterruptedSim := func(t *testing.T, stateDir, srcDir string) {
 			t.Helper()
 			gen := ios.NewWDAGenerationID()
 			dir := ios.WDAGenerationDir(stateDir, upgrade.PinnedWDAVersion, gen)
@@ -695,16 +707,12 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NextWDAGenerationTimestamp: %v", err)
 			}
-			if err := ios.WriteWDAGenerationManifest(dir, ios.WDAGenerationManifest{
+			writeWDAGeneration(t, stateDir, ios.WDAGenerationManifest{
 				Generation:        gen,
 				WDAVersion:        upgrade.PinnedWDAVersion,
 				SimBuilt:          true,
 				CompletedUnixNano: ts,
-				RequireConfigPin:  true,
-			}); err != nil {
-				t.Fatalf("write interrupted manifest: %v", err)
-			}
-			return gen, dir
+			})
 		}
 
 		// (a) Committed config with ios_wda.generation.
@@ -730,8 +738,8 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			WDABundleID: wdaCfg.BundleID,
 			Generation:  wdaCfg.Generation,
 		})
-		if !arts.SimBuilt || arts.Generation != committedGen {
-			t.Fatalf("pinned lookup before SaveConfig selected %q (SimBuilt=%v) instead of committed %q", arts.Generation, arts.SimBuilt, committedGen)
+		if want := filepath.Join(ios.WDAGenerationDir(statePinned, upgrade.PinnedWDAVersion, committedGen), "build-sim"); !arts.SimBuilt || arts.SimBuildDir != want {
+			t.Fatalf("lookup before SaveConfig selected %q (SimBuilt=%v) instead of committed %q", arts.SimBuildDir, arts.SimBuilt, want)
 		}
 
 		// (b) First-time setup interrupted before SaveConfig (no lend/config.json yet).
@@ -744,74 +752,6 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		evalFirst := ioshost.LiveWDAEligibility(iosWDAConfigFromLend(stateFirst, emptyCfg))
 		if got := evalFirst(simDev); got != hostcap.WDANotBuilt {
 			t.Fatalf("first setup interrupted before SaveConfig: discovery got %q want not_built", got)
-		}
-
-		// (c) Legacy V1 config without ios_wda.generation (historical manifest
-		// without RequireConfigPin) + interrupted same-settings rebuild +
-		// first migration publish (S3-9 + S3-10).
-		stateLegacy := t.TempDir()
-		codeL, docL := runCLI(t, stateLegacy, binOK, fetchCfg, "--ios")
-		if codeL != 0 || !docL.OK {
-			t.Fatalf("seed legacy state failed: code=%d doc=%+v", codeL, docL)
-		}
-		legacyCfg, ok, err := lend.LoadConfig(stateLegacy)
-		if err != nil || !ok || legacyCfg.IOSWDA == nil || legacyCfg.IOSWDA.Generation == "" {
-			t.Fatalf("load seeded legacy state: ok=%v cfg=%+v err=%v", ok, legacyCfg, err)
-		}
-		legacyGen := legacyCfg.IOSWDA.Generation
-		legacyGenDir := ios.WDAGenerationDir(stateLegacy, upgrade.PinnedWDAVersion, legacyGen)
-		// Rewrite genA's manifest and lend/config.json to match a historical
-		// pre-generation installation (no RequireConfigPin, no ios_wda.generation).
-		if err := ios.WriteWDAGenerationManifest(legacyGenDir, ios.WDAGenerationManifest{
-			Generation:        legacyGen,
-			WDAVersion:        upgrade.PinnedWDAVersion,
-			SimBuilt:          true,
-			CompletedUnixNano: time.Now().UTC().Add(-time.Second).UnixNano(),
-		}); err != nil {
-			t.Fatalf("write historical manifest: %v", err)
-		}
-		legacyCfg.IOSWDA.Generation = ""
-		if _, err := lend.SaveConfig(stateLegacy, legacyCfg); err != nil {
-			t.Fatalf("save legacy v1 config without generation: %v", err)
-		}
-
-		// Stage interrupted same-settings rebuild B (RequireConfigPin: true, no SaveConfig).
-		_, interruptedBDir := stageInterruptedSim(t, stateLegacy, ios.WDASourceDir(stateLegacy, upgrade.PinnedWDAVersion))
-
-		// Lock-free lookup with legacy config MUST still select legacyGen, NOT B.
-		legacyReadCfg, _, err := lend.LoadConfig(stateLegacy)
-		if err != nil {
-			t.Fatalf("LoadConfig legacy: %v", err)
-		}
-		wdaLegacy := iosWDAConfigFromLend(stateLegacy, legacyReadCfg)
-		artsLegacy := ios.FindWDABuildArtifactsForConfig(wdaLegacy.StateDir, wdaLegacy.Version, ios.WDALookupConfig{
-			AppleTeamID: wdaLegacy.AppleTeamID,
-			WDABundleID: wdaLegacy.BundleID,
-			Generation:  wdaLegacy.Generation,
-		})
-		if !artsLegacy.SimBuilt || artsLegacy.Generation != legacyGen {
-			t.Fatalf("legacy lookup before SaveConfig selected %q instead of committed %q", artsLegacy.Generation, legacyGen)
-		}
-
-		// S3-10: Now run ONE real `lend setup --ios` migration publish C.
-		// C MUST preserve legacyGen on disk and prune interrupted B!
-		codeMig, docMig := runCLI(t, stateLegacy, binOK, fetchCfg, "--ios")
-		if codeMig != 0 || !docMig.OK {
-			t.Fatalf("legacy migration publish failed: code=%d doc=%+v", codeMig, docMig)
-		}
-		if _, err := os.Stat(legacyGenDir); err != nil {
-			t.Fatalf("S3-10: actual previous legacy generation %s lost after one publish: %v", legacyGen, err)
-		}
-		if _, err := os.Stat(interruptedBDir); !os.IsNotExist(err) {
-			t.Fatalf("S3-10: interrupted pending generation B was not pruned: stat err=%v", err)
-		}
-		migratedCfg, ok, err := lend.LoadConfig(stateLegacy)
-		if err != nil || !ok || migratedCfg.IOSWDA == nil || migratedCfg.IOSWDA.Generation == "" || migratedCfg.IOSWDA.Generation == legacyGen {
-			t.Fatalf("expected migrated config to commit new generation, got ok=%v cfg=%+v err=%v", ok, migratedCfg, err)
-		}
-		gens, _ := os.ReadDir(ios.WDAGenerationsDir(stateLegacy, upgrade.PinnedWDAVersion))
-		if len(gens) != 2 {
-			t.Fatalf("expected exactly 2 generations (migrated + legacy predecessor), got %d", len(gens))
 		}
 	})
 
@@ -834,18 +774,12 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			t.Fatalf("seed TEAMAAAAAA failed: code=%d doc=%+v", code, doc)
 		}
 		futureGen := ios.NewWDAGenerationID()
-		futureDir := ios.WDAGenerationDir(stateDir, upgrade.PinnedWDAVersion, futureGen)
-		if err := os.MkdirAll(futureDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := ios.WriteWDAGenerationManifest(futureDir, ios.WDAGenerationManifest{
+		writeWDAGeneration(t, stateDir, ios.WDAGenerationManifest{
 			Generation:        futureGen,
 			WDAVersion:        upgrade.PinnedWDAVersion,
 			SimBuilt:          true,
 			CompletedUnixNano: time.Now().UTC().Add(5 * time.Second).UnixNano(),
-		}); err != nil {
-			t.Fatal(err)
-		}
+		})
 
 		// Record existing gen dir names before launching Writer C.
 		beforeEntries, err := os.ReadDir(ios.WDAGenerationsDir(stateDir, upgrade.PinnedWDAVersion))
@@ -922,19 +856,12 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 
 		// Simulate Writer D completing its own generation and pruning while holding config.lock.
 		genD := ios.NewWDAGenerationID()
-		genDDir := ios.WDAGenerationDir(stateDir, upgrade.PinnedWDAVersion, genD)
-		if err := os.MkdirAll(genDDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := ios.WriteWDAGenerationManifest(genDDir, ios.WDAGenerationManifest{
+		writeWDAGeneration(t, stateDir, ios.WDAGenerationManifest{
 			Generation:        genD,
 			WDAVersion:        upgrade.PinnedWDAVersion,
 			SimBuilt:          true,
 			CompletedUnixNano: time.Now().UTC().UnixNano(),
-			RequireConfigPin:  true,
-		}); err != nil {
-			t.Fatal(err)
-		}
+		})
 		ios.PruneOldWDAGenerations(stateDir, upgrade.PinnedWDAVersion, []string{genD}, 2)
 
 		if _, serr := os.Stat(genCDir); serr != nil {
@@ -987,13 +914,9 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		if _, err := os.Stat(lend.ConfigPath(stateDir)); !os.IsNotExist(err) {
 			t.Fatalf("failed unsigned setup must not persist lend/config.json")
 		}
-		eval := ioshost.LiveWDAEligibility(ioshost.WDAConfig{
-			StateDir: stateDir, Version: upgrade.PinnedWDAVersion,
-			AppleTeamID: "TEAM999999", BundleID: "com.loaful.device-slot.wda.team999999",
-		})
-		physDev := hostcap.DiscoveredDevice{Platform: "ios", DeviceKind: "physical", Serial: "PHYS-UNSIGNED"}
-		if got := eval(physDev); got != hostcap.WDANotBuilt {
-			t.Fatalf("unsigned physical artifacts must stay not_built, got %q", got)
+		gens, err := os.ReadDir(ios.WDAGenerationsDir(stateDir, upgrade.PinnedWDAVersion))
+		if err != nil || len(gens) != 0 {
+			t.Fatalf("failed unsigned setup left its staged generation behind: %v (err=%v)", gens, err)
 		}
 	})
 }

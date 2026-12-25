@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -89,7 +90,9 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 			t.Fatalf("FetchAndExtractWDAArchive(%s): %v", ver, err)
 		}
 	}
-	simBuildDir := ios.WDASimBuildDir(stateDir, ver)
+	const gen = "gen-m5"
+	genDir := ios.WDAGenerationDir(stateDir, ver, gen)
+	simBuildDir := filepath.Join(genDir, "build-sim")
 	buildStart := time.Now()
 	if err := runner.BuildWDASimulator(context.Background(), os.Getenv, ios.WDABuildOptions{
 		ProjectDir:     projDir,
@@ -99,9 +102,12 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 	}
 	t.Logf("M5 WDA %s simulator build succeeded in %s", ver, time.Since(buildStart).Round(time.Millisecond))
 
-	arts := ios.FindWDABuildArtifacts(stateDir, ver)
+	if err := ios.WriteWDAGenerationManifest(genDir, ios.WDAGenerationManifest{Generation: gen, WDAVersion: ver, SimBuilt: true}); err != nil {
+		t.Fatalf("WriteWDAGenerationManifest: %v", err)
+	}
+	arts := ios.FindWDABuildArtifactsForConfig(stateDir, ver, ios.WDALookupConfig{Generation: gen})
 	if !arts.SimBuilt {
-		t.Fatalf("FindWDABuildArtifacts did not locate built simulator runner under %s", simBuildDir)
+		t.Fatalf("FindWDABuildArtifactsForConfig did not locate built simulator runner under %s", simBuildDir)
 	}
 
 	// 4. Boot the throwaway simulator with bootstatus -b.
