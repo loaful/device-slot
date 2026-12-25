@@ -166,7 +166,7 @@ class Path:
 
 
 async def adb(r, w):
-    """An adb server with one phone, as far as a grant asks."""
+    """An adb server with one phone, as far as a grant and one shell command ask."""
     msg = lambda s: b"OKAY" + b"%04x" % len(s) + s.encode()
     selected = False
     try:
@@ -177,7 +177,7 @@ async def adb(r, w):
                 selected = True
                 continue
             if selected:
-                w.write(b"OKAY")
+                w.write(b"OKAY" + (b"37\n" if req.startswith("shell") else b""))
             else:
                 w.write(msg({"host:version": "0029", "host:devices": SERIAL + "\tdevice\n"}.get(req, "device" if req.endswith("get-state") else "cmd")))
             break

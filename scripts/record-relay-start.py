@@ -30,8 +30,10 @@ the lease.
 The part `field` goes through the deployed broker with the phone on this machine,
 the versions in random order. There start_ms runs from the start of `borrow
 claim` to the output of the one read-only adb command it is given, and the steps
-are those of the close report.
+are those of the close report. Just before each start two requests on connections
+of their own, a small and a large one, say what the line does then.
 
+`rehearse` runs starts like those of the field with a fake phone and prints them.
 `record` builds the versions from git and records the parts it is told, each
 beside the parts already recorded of the same code. `gate` runs `make gate` on
 the commit that is checked out and records how it ended. `starts` runs starts of
@@ -344,7 +346,7 @@ def save(change):
         with open(FILE) as f:
             out = json.load(f)
     if out.get("commits") != commits:
-        out = {"recorder": "python3 -I scripts/record-relay-start.py record", "definitions": " ".join(__doc__.split("\n\n", 1)[1].split("\n\n`record`")[0].split()),
+        out = {"recorder": "python3 -I scripts/record-relay-start.py record", "definitions": " ".join(__doc__.split("\n\n", 1)[1].split("\n\n`rehearse`")[0].split()),
                "commits": commits, "recorded_at": {}}
     change(out)
     with open(FILE + ".new", "w") as f:
@@ -461,18 +463,38 @@ def record_mixed(built, a):
     return lambda out: out.update(mixed=[{"owner": name(p.split("+")[0]), "caller": name(p.split("+")[1]), "rtt_ms": 100} | summary(rs) for p, rs in rows.items()])
 
 
-async def field_start(binary, base, url, serial):
+async def probe_line(url):
+    """What one round trip on a fresh connection to the broker takes, with a
+    request that fits one packet and with one that does not."""
+    u = urllib.parse.urlsplit(url)
+    secure = u.scheme in ("https", "wss")
+
+    async def ask(size):
+        r, w = await asyncio.open_connection(u.hostname, u.port or (443 if secure else 80), ssl=ssl.create_default_context() if secure else None)
+        try:
+            head = "GET %s/healthz HTTP/1.1\r\nHost: %s\r\nX-Padding: " % (u.path.rstrip("/"), u.hostname)
+            t = time.monotonic()
+            w.write((head + "0" * (size - len(head) - 4) + "\r\n\r\n").encode())
+            await r.readuntil(b"\r\n\r\n")
+            return round((time.monotonic() - t) * 1000, 1)
+        finally:
+            w.close()
+    got = await asyncio.gather(*(asyncio.wait_for(ask(n), 10) for n in (1000, 2000)), return_exceptions=True)
+    return {k: v if isinstance(v, float) else None for k, v in zip(("small_ms", "large_ms"), got)}
+
+
+async def field_start(binary, sides, base, url, serial):
     """One start through the deployed broker. Nothing of the broker's or the
     phone's name gets into the result."""
     hide = [url, urllib.parse.urlsplit(url).hostname, serial]
     out, envs = {"load": round(os.getloadavg()[0], 1)}, []
-    for side in ("owner", "caller"):
+    for side, env in sides.items():
         d = base + "/" + side
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d + "/lend", 0o700)
         with open(os.open(d + "/lend/config.json", os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
             json.dump({"version": 1, "brokers": [url], "transport": "relay"}, f)
-        envs.append(os.environ | {"DEVICE_SLOT_STATE_DIR": d})
+        envs.append(env | {"DEVICE_SLOT_STATE_DIR": d})
     own, worker, claim = base + "/owner", None, None
     try:
         offer = await asyncio.create_subprocess_exec(binary, "--json", "lend", "offer", "--platform", "android", "--kind", "physical", "--device", serial, "--rights", "debug",
@@ -482,7 +504,7 @@ async def field_start(binary, base, url, serial):
             raise RuntimeError("offer: " + str(offered["error"]))
         with open(own + "/leases/" + serial + ".json") as f:
             worker = json.load(f).get("pid")
-        await asyncio.sleep(1)
+        out["line"], _ = await asyncio.gather(probe_line(url), asyncio.sleep(1))
         t0 = time.monotonic()
         claim = await asyncio.create_subprocess_exec(binary, "borrow", "claim", "--transport", "relay", "--", "adb", "shell", "getprop", "ro.build.version.sdk",
                                                      env=envs[1], stdin=PIPE, stdout=PIPE, stderr=PIPE, start_new_session=True)
@@ -493,7 +515,7 @@ async def field_start(binary, base, url, serial):
         took = time.monotonic() - t0
         await asyncio.wait_for(claim.wait(), 30)
         if not line.isdigit():
-            raise RuntimeError("after %d ms: %s" % (took * 1000, (await said).decode()[-300:]))
+            raise RuntimeError("after %d ms, exit %s: %s" % (took * 1000, claim.returncode, (line + (await claim.stdout.read()).decode() + (await said).decode())[-300:]))
         for _ in range(100):
             if os.path.exists(own + "/lend/history.jsonl"):
                 break
@@ -523,6 +545,23 @@ async def field_start(binary, base, url, serial):
     return out
 
 
+async def rehearse(a):
+    """Field starts of any binaries with the fake phone: the deployed broker, and
+    the real adb on the Caller's side."""
+    bench = await setup.Bench().start({})
+    try:
+        with open(os.path.expanduser("~/.device-slot/lend/config.json")) as f:
+            url = json.load(f)["brokers"][0]
+        sides = {"owner": bench.base_env, "caller": bench.base_env | {"PATH": os.path.dirname(shutil.which("adb")) + ":/usr/bin:/bin"}}
+        names = dict(b.split("=", 1) for b in a.bin)
+        order = list(names) * a.runs
+        random.SystemRandom().shuffle(order)
+        for v in order:
+            print(json.dumps({"version": v} | await field_start(names[v], sides, bench.dir + "/field", url, SERIAL)), flush=True)
+    finally:
+        await bench.close()
+
+
 def record_field(built, a):
     """At most a.minutes of the phone; what is missing then is not recorded."""
     with open(os.path.expanduser("~/.device-slot/lend/config.json")) as f:
@@ -539,7 +578,7 @@ def record_field(built, a):
         for v in order:
             if time.monotonic() > end:
                 break
-            rows.append({"version": v, "at_s": round(time.monotonic() - end + a.minutes * 60, 1)} | asyncio.run(field_start(built.dir + "/" + v, base, url, phones[0])))
+            rows.append({"version": v, "at_s": round(time.monotonic() - end + a.minutes * 60, 1)} | asyncio.run(field_start(built.dir + "/" + v, {"owner": dict(os.environ), "caller": dict(os.environ)}, base, url, phones[0])))
             print(json.dumps(rows[-1]), file=sys.stderr, flush=True)
     finally:
         shutil.rmtree(base, ignore_errors=True)
@@ -548,6 +587,10 @@ def record_field(built, a):
         mine = [r for r in rows if r["version"] == v]
         steps = [r["steps"] for r in mine if "steps" in r]
         field[v] = summary(mine, "start_ms") | {"steps_ms_median": {k: median([s[k] for s in steps if s.get(k) is not None]) for k in (steps[0] if steps else {})}}
+    asked = [r["line"] for r in rows if "line" in r]
+    field["line"] = {"what": "one round trip on a fresh connection just before each start, with a request of 1000 and one of 2000 bytes; null is none within 10 s"}
+    field["line"] |= {k + "_median": median([l[k] for l in asked if l[k] is not None]) for k in ("small_ms", "large_ms")}
+    field["line"]["large_1_s_later"] = sum(None not in l.values() and l["large_ms"] - l["small_ms"] > 1000 for l in asked)
     return lambda out: out.update(field=field | {"starts": rows})
 
 
@@ -587,6 +630,10 @@ def main():
     r.add_argument("--minutes", type=float, default=28, help="when no other field start begins")
     r.set_defaults(do=record)
     sub.add_parser("gate").set_defaults(do=gate)
+    f = sub.add_parser("rehearse")
+    f.add_argument("--bin", action="append", required=True, help="version=path")
+    f.add_argument("--runs", type=int, default=3)
+    f.set_defaults(do=lambda a: asyncio.run(rehearse(a)))
     s = sub.add_parser("starts")
     s.add_argument("--bin", action="append", required=True, help="version=path")
     s.add_argument("--broker", required=True, help="the binary that serves the broker")
