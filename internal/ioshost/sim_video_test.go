@@ -3,7 +3,6 @@ package ioshost
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -161,11 +160,6 @@ func TestSimVideoThatEnds(t *testing.T) {
 				t.Errorf("the end: %v", err)
 			}
 		})
-	}
-	s := &simVideo{}
-	var ve *screen.VideoError
-	if _, err := s.Start(context.Background(), screen.EncoderOptions{}); !errors.As(err, &ve) || ve.Reason != screen.FallbackVideoMissing {
-		t.Errorf("without sim-video: %v", err)
 	}
 }
 

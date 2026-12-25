@@ -560,10 +560,20 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 
 			// 3. The screen: its captures start with the lanes, its inputs go
 			//    through WebDriverAgent.
+			onCodec := spec.OnScreenCodec
+			if onCodec == nil {
+				onCodec = func(string) {}
+			}
+			onCodec(screen.CodecH264)
+			audit := auditFallback(d.stateDir, d.ticket.LeaseID, d.ticket.Fence, spec.Now)
+			onFallback := func(why *screen.VideoError) {
+				onCodec(screen.CodecMJPEG)
+				audit(why)
+			}
 			scr, err := screen.NewIOSHostScreen(screen.IOSScreenConfig{
 				WDA:         handle.Source,
 				Video:       handle.Video,
-				OnFallback:  auditFallback(d.stateDir, d.ticket.LeaseID, d.ticket.Fence, spec.Now),
+				OnFallback:  onFallback,
 				SessionID:   handle.SessionID,
 				Rights:      screen.Rights(d.ticket.Rights),
 				DeviceKind:  d.ticket.DeviceKind,
@@ -786,9 +796,9 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 
 	var video screen.VideoSource
 	videoProcs := ios.NewProcessTracker()
-	if p.target.IsSimulator {
+	if path := ios.FindSimVideo(p.stateDir, p.getenv); path != "" && p.target.IsSimulator {
 		video = &simVideo{
-			path: ios.FindSimVideo(p.stateDir, p.getenv), target: p.target, tracker: videoProcs, alive: runner.Alive,
+			path: path, target: p.target, tracker: videoProcs, alive: runner.Alive,
 			display: func(ctx context.Context) (w, h int, err error) {
 				return ios.Runner{Environ: p.environ}.SimulatorDisplay(ctx, videoProcs, p.xcrunPath, p.target)
 			},

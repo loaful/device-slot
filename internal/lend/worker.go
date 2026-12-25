@@ -1,6 +1,7 @@
 package lend
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"fmt"
@@ -1135,7 +1136,7 @@ func serveGrantedHostSession(
 	var host *session.Host
 	var lease Lease
 	var wdaStatusMu sync.Mutex
-	var wdaStatus string
+	var wdaStatus, screenCodec string
 	setWDAStatus := func(st string) {
 		if !hostcap.ValidWDAStatus(st) {
 			return
@@ -1147,6 +1148,16 @@ func serveGrantedHostSession(
 		if changed && cfg.OnWDAStatus != nil {
 			cfg.OnWDAStatus(st)
 		}
+	}
+	setScreenCodec := func(codec string) {
+		wdaStatusMu.Lock()
+		defer wdaStatusMu.Unlock()
+		screenCodec = codec
+	}
+	getScreenCodec := func() string {
+		wdaStatusMu.Lock()
+		defer wdaStatusMu.Unlock()
+		return screenCodec
 	}
 	getWDAStatus := func() string {
 		wdaStatusMu.Lock()
@@ -1274,6 +1285,7 @@ func serveGrantedHostSession(
 					Now:           cfg.now,
 					ScreenHandler: cfg.ScreenHandler,
 					OnWDAStatus:   setWDAStatus,
+					OnScreenCodec: setScreenCodec,
 					OnCallerReleased: func(tunnel.TerminalNotice) {
 						// Host-owned constant detail: never persist caller-supplied free text (S2-3).
 						signalTerm(termSignal{
@@ -1487,7 +1499,7 @@ func serveGrantedHostSession(
 		histLink = &ls
 	}
 	redactedID := RedactedDeviceID(tk.Platform, tk.Serial)
-	codec := leaseCodecFor(tk.Platform, tk.Capabilities)
+	codec := cmp.Or(getScreenCodec(), leaseCodecFor(tk.Platform, tk.Capabilities))
 	finalWDA := string(granted.wdaEligibility)
 	if ws := getWDAStatus(); ws != "" {
 		finalWDA = ws
@@ -1581,12 +1593,11 @@ func sendBootPhases(lease Lease, phases <-chan string) {
 	}
 }
 
+// leaseCodecFor is the codec of a lease's screen as far as the grant tells: an iOS
+// screen says it itself (hostcap.ServeSpec.OnScreenCodec).
 func leaseCodecFor(platform string, caps tunnel.Capabilities) string {
-	if !caps.AllowScreen {
+	if !caps.AllowScreen || platform == tunnel.PlatformIOS {
 		return ""
-	}
-	if platform == tunnel.PlatformIOS {
-		return "mjpeg"
 	}
 	return "h264"
 }

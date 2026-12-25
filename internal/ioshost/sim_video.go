@@ -19,7 +19,7 @@ import (
 // changes on its display and sends nothing while nothing does. It opens no
 // socket: frames come on its stdout, requests for a keyframe go to its stdin.
 type simVideo struct {
-	path    string // "": there is none
+	path    string
 	target  ios.Target
 	tracker *ios.ProcessTracker
 	display func(ctx context.Context) (w, h int, err error)
@@ -31,13 +31,18 @@ type simVideo struct {
 
 var _ screen.VideoSource = (*simVideo)(nil)
 
+// ScreenCodec is what the picture of a device will be, and why it is not H.264.
+func ScreenCodec(stateDir string, getenv func(string) string, simulator bool) (codec, fallback string) {
+	if simulator && ios.FindSimVideo(stateDir, getenv) != "" {
+		return screen.CodecH264, ""
+	}
+	return screen.CodecMJPEG, screen.FallbackVideoMissing
+}
+
 // Pairs: two of them share a display without slowing each other down.
 func (s *simVideo) Pairs() bool { return true }
 
 func (s *simVideo) Start(ctx context.Context, opt screen.EncoderOptions) (screen.VideoEncoder, error) {
-	if s.path == "" {
-		return nil, &screen.VideoError{Reason: screen.FallbackVideoMissing, Err: errors.New("no sim-video: run lend setup --ios")}
-	}
 	long, err := s.longSide(ctx)
 	if err != nil {
 		return nil, err
