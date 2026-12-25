@@ -25,6 +25,12 @@ import (
 const (
 	// dialBound ends a dial that neither opens nor fails.
 	dialBound = 20 * time.Second
+	// answerBound ends one whose connection is there while the broker does not
+	// answer the request on it: the selector dials again. A lease has 20 s to
+	// start and needs every socket of the room, so that one lost answer must not
+	// take them all. Only the first dial of a socket ends so soon: the answer may
+	// also be slow, and the next one waits for it.
+	answerBound = 5 * time.Second
 	// readLimit is above the largest message a peer composes.
 	readLimit = 64 << 10
 )
@@ -34,6 +40,7 @@ type Room struct {
 	client   *http.Client
 	endpoint string // without the lane
 	header   http.Header
+	silent   [route.Classes]atomic.Bool // the last dial got no answer in time
 }
 
 // New derives this side's role token and the room's name from the lease
@@ -86,20 +93,32 @@ var lanes = [route.Classes]string{
 // and hands every packet that arrives on it to deliver.
 func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) route.Dialing {
 	ctx, cancel := context.WithTimeout(context.Background(), dialBound)
-	var asked atomic.Bool
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { asked.Store(true) }})
+	var asked atomic.Pointer[time.Timer] // ends the dial if no answer comes
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		bound := answerBound
+		if r.silent[c].Load() {
+			bound = dialBound
+		}
+		asked.Store(time.AfterFunc(bound, cancel))
+	}})
 	go func() {
 		defer cancel()
 		ws, resp, err := websocket.Dial(ctx, r.endpoint+"&lane="+lanes[c], &websocket.DialOptions{
 			HTTPClient: r.client, HTTPHeader: r.header, CompressionMode: websocket.CompressionDisabled,
 		})
+		t := asked.Load()
+		unanswered := t != nil && !t.Stop()
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
+			if unanswered {
+				r.silent[c].Store(true)
+			}
 			sel.RoomFailed(c, n)
 			return
 		}
+		r.silent[c].Store(false)
 		ws.SetReadLimit(readLimit)
 		s := &socket{ws: ws}
 		s.ctx, s.end = context.WithCancel(context.Background())
@@ -110,7 +129,7 @@ func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(r
 		go sel.RunRoom(c, s)
 		s.read(sel, c, deliver)
 	}()
-	return route.Dialing{Cancel: cancel, Asked: asked.Load}
+	return route.Dialing{Cancel: cancel, Asked: func() bool { return asked.Load() != nil }}
 }
 
 // socket is one open room socket.
