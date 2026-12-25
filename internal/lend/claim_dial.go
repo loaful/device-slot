@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -78,22 +79,51 @@ func Claim(ctx context.Context, o ClaimOffer, cr ClaimRequest, configuredBrokers
 	}
 }
 
+// quietWatch decides once whether the claim's socket is quiet or was met. The
+// ClaimRequest goes out only on one that was met, and only a quiet one is given
+// up for another, so met waits for a timer that has fired already.
+type quietWatch struct {
+	once   sync.Once
+	timer  *time.Timer
+	giveUp func()
+	quiet  bool
+}
+
+func watchQuiet(within time.Duration, giveUp func()) *quietWatch {
+	w := &quietWatch{giveUp: giveUp}
+	w.timer = time.AfterFunc(within, w.expire)
+	return w
+}
+
+func (w *quietWatch) expire() {
+	w.once.Do(func() {
+		w.quiet = true
+		w.giveUp()
+	})
+}
+
+// met says that something came back. false: too late, it was given up.
+func (w *quietWatch) met() bool {
+	w.timer.Stop()
+	w.once.Do(func() {})
+	return !w.quiet
+}
+
 // claimOver runs the bootstrap over one socket. It gives the socket up while
 // nothing at all came back on it: the pong comes from the broker, so a slow
 // offerer is not taken for a dead line.
 func claimOver(ctx context.Context, ws *websocket.Conn, took time.Duration, o ClaimOffer, cr ClaimRequest, opts ClaimBootstrapOptions) (*BootstrapResult, error) {
 	actx, giveUp := context.WithCancelCause(ctx)
-	quiet := time.AfterFunc(relayproto.OverdueAfter(took), func() { giveUp(errQuiet) })
-	opts.met = quiet.Stop
+	watch := watchQuiet(relayproto.OverdueAfter(took), func() { giveUp(errQuiet) })
+	opts.met = watch.met
 	cctx, end := context.WithCancel(ctx)
 	conn := WSToNetConn(cctx, ws)
-	relayproto.Prove(cctx, ws, func() { quiet.Stop() })
+	relayproto.Prove(cctx, ws, func() { watch.met() })
 	res, err := RunClaimBootstrap(actx, conn, o, cr, opts)
-	quiet.Stop()
-	if err != nil {
+	if quiet := !watch.met(); err != nil {
 		end()
 		_ = ws.CloseNow()
-		if context.Cause(actx) == errQuiet {
+		if quiet {
 			err = &ClaimBootstrapError{Err: envelope.New(envelope.CodeBrokerUnreachable, "the relay's connection for the claim carries nothing"), Fresh: true}
 		}
 		giveUp(nil)
@@ -231,6 +261,7 @@ func (d *claimDial) next() (*websocket.Conn, time.Duration, error) {
 			}
 			d.live = slices.Delete(d.live, i, i+1)
 			if r.err == nil {
+				d.endAt = time.Time{}
 				// The context of a dial does not outlive it.
 				took := time.Since(r.try.asked)
 				return r.ws, took, nil
@@ -264,9 +295,9 @@ func (d *claimDial) failed(r claimOutcome) bool {
 		// An earlier request has the offer. Its answer is lost, once it takes
 		// much longer than this one.
 		if d.endAt.IsZero() {
-			first := d.live[0].asked
-			if !d.live[0].isAsked() {
-				first = time.Now()
+			first := time.Now()
+			if d.live[0].isAsked() {
+				first = d.live[0].asked
 			}
 			d.endAt = first.Add(relayproto.OverdueAfter(d.took))
 		}

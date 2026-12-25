@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/relayproto"
 )
@@ -105,13 +106,13 @@ func (c deafConn) Read(b []byte) (int, error) {
 // claimAgainst claims with a key of its own, as `borrow claim` does each time.
 func claimAgainst(t *testing.T, ctx context.Context, h *offerHarness, o lend.ClaimOffer) (*lend.BootstrapResult, error) {
 	t.Helper()
-	cr, _, err := lend.NewClaimRequest(o, lend.TransportRelay, false, time.Now())
+	cr, sec, err := lend.NewClaimRequest(o, lend.TransportRelay, false, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Every claim has connections of its own, as every process has.
 	client := &http.Client{Transport: relayproto.NewBrokerTransport(nil)}
-	return lend.Claim(ctx, o, cr, []string{h.brokerURL}, lend.ClaimBootstrapOptions{HTTPClient: client})
+	return lend.Claim(ctx, o, cr, []string{h.brokerURL}, lend.ClaimBootstrapOptions{HTTPClient: client, OpenLease: leasetest.Open, Key: sec.CallerPriv})
 }
 
 // A request that is lost, on the way or on the way back, or whose socket
@@ -130,7 +131,7 @@ func TestAClaimSurvivesABadLine(t *testing.T) {
 		// offer is back.
 		{"fine", nil, nil, time.Second, 1},
 		{"request lost", []string{lineLost}, nil, 1800 * time.Millisecond, 2},
-		{"answer lost", []string{lineAnswerLost}, nil, 2500 * time.Millisecond, 3},
+		{"answer lost", []string{lineAnswerLost}, nil, 2500 * time.Millisecond, 4},
 		{"quiet socket", []string{lineQuiet}, nil, 1500 * time.Millisecond, 3},
 		{"cut", []string{lineCut}, nil, time.Second, 2},
 		{"two lost", []string{lineLost, lineLost}, nil, 2800 * time.Millisecond, 3},

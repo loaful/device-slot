@@ -95,7 +95,7 @@ var lanes = [route.Classes]string{
 func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) route.Dialing {
 	d := &dial{
 		room: r, sel: sel, c: c, n: n, deliver: deliver,
-		asked: make(chan struct{}, 1), outcomes: make(chan outcome), news: make(chan *socket),
+		asked: make(chan struct{}, 1), outcomes: make(chan outcome), news: make(chan struct{}),
 	}
 	d.ctx, d.cancel = context.WithTimeout(context.Background(), dialBound)
 	go d.run()
@@ -116,9 +116,9 @@ type dial struct {
 	lastAsked atomic.Int64  // Unix nanoseconds; 0 while the last request waits for its connection
 	asked     chan struct{} // lastAsked changed
 	outcomes  chan outcome
-	news      chan *socket // one was proven, or lost its seat
+	news      chan struct{} // something changed about a socket
 	current   atomic.Pointer[socket]
-	waiting   atomic.Pointer[socket] // open, and to prove that it has the seat
+	waiting   *socket // open, and to prove that it has the seat; only run knows it
 }
 
 func (d *dial) dialing() route.Dialing {
@@ -132,8 +132,10 @@ type outcome struct {
 	refused bool
 }
 
+// run makes the requests, and it alone decides which socket is the current one.
 func (d *dial) run() {
 	defer d.cancel()
+	defer func() { d.wait(nil) }()
 	var (
 		tries, live int
 		again       = time.NewTimer(time.Hour) // the next request, or the end of current's proof
@@ -146,12 +148,14 @@ func (d *dial) run() {
 	}
 	start()
 	for {
-		cur := d.current.Load()
-		if live == 0 && cur == nil && d.waiting.Load() == nil {
-			d.sel.RoomFailed(d.c, d.n)
+		if !d.seat() {
 			return
 		}
-		if live == 0 && cur != nil && cur.proven.Load() && d.waiting.Load() == nil {
+		cur := d.current.Load()
+		if live == 0 && d.waiting == nil && (cur == nil || cur.proven.Load()) {
+			if cur == nil {
+				d.sel.RoomFailed(d.c, d.n)
+			}
 			return
 		}
 		var (
@@ -178,19 +182,7 @@ func (d *dial) run() {
 			return
 		case <-d.asked:
 		case <-answers:
-		case s := <-d.news:
-			if s.unseated.Load() && d.current.CompareAndSwap(s, nil) {
-				// The room gave the seat to a later request of this dial.
-				if w := d.waiting.Load(); w != nil && w.use() {
-					_ = s.Close()
-					continue
-				}
-				wanted := d.sel.RoomLost(d.c, d.n, s, d.dialing())
-				_ = s.Close()
-				if !wanted {
-					return
-				}
-			}
+		case <-d.news:
 		case <-again.C:
 			if !at.IsZero() {
 				start()
@@ -198,14 +190,48 @@ func (d *dial) run() {
 		case o := <-d.outcomes:
 			live--
 			if o.ws != nil {
-				if !d.open(o, tries) {
-					return
-				}
+				d.open(o, tries)
 			} else if cur := d.current.Load(); !o.refused && tries < maxTries && (live > 0 || cur != nil && !cur.proven.Load()) {
 				start() // the others may be lost as well
 			}
 		}
 	}
+}
+
+// seat brings current and waiting up to date with what their readers and pongs
+// said. false: nobody wants a socket any more.
+func (d *dial) seat() bool {
+	if w := d.waiting; w != nil && (w.ended.Load() || !w.proven.Load() && !time.Now().Before(w.until)) {
+		d.wait(nil)
+	}
+	cur := d.current.Load()
+	over := cur != nil && cur.ended.Load()
+	if w := d.waiting; w != nil && (cur == nil || over || !cur.proven.Load() || w.proven.Load()) {
+		d.waiting = nil
+		if !w.use() {
+			return false
+		}
+		if over {
+			_ = cur.Close()
+		}
+		return true
+	}
+	if over {
+		// Most likely the room gave the seat to a later request of this dial.
+		d.current.Store(nil)
+		wanted := d.sel.RoomLost(d.c, d.n, cur, d.dialing())
+		_ = cur.Close()
+		return wanted
+	}
+	return true
+}
+
+// wait makes s the waiting socket in place of an earlier one.
+func (d *dial) wait(s *socket) {
+	if d.waiting != nil {
+		_ = d.waiting.Close()
+	}
+	d.waiting = s
 }
 
 // request makes one request and reports how it ended.
@@ -244,35 +270,23 @@ func (d *dial) request() {
 	}
 }
 
-// open puts a new socket to use. false: nobody wants one any more.
-func (d *dial) open(o outcome, try int) bool {
+// open takes in a new socket. While the current one is proven it has to prove
+// itself first: the room may have seated it before that one, whose answer was
+// faster. Then the room closes it now, and no ping is answered.
+func (d *dial) open(o outcome, try int) {
 	o.ws.SetReadLimit(readLimit)
-	s := &socket{ws: o.ws, dial: d, try: try, took: o.took, until: time.Now().Add(relayproto.OverdueAfter(o.took))}
+	s := &socket{ws: o.ws, dial: d, try: try, until: time.Now().Add(relayproto.OverdueAfter(o.took))}
 	s.ctx, s.end = context.WithCancel(context.Background())
-	if cur := d.current.Load(); cur != nil && cur.proven.Load() {
-		// The room may have seated this one before the current one, whose answer
-		// was faster. Then it closes it now, and no ping is answered.
-		if older := d.waiting.Swap(s); older != nil {
-			_ = older.Close()
-		}
-		time.AfterFunc(time.Until(s.until), func() {
-			if d.waiting.CompareAndSwap(s, nil) {
-				_ = s.Close()
-				s.tell()
-			}
-		})
-	} else if !s.use() {
-		return false
+	d.wait(s)
+	if !d.seat() { // before anything is read: the selector ignores other sockets
+		return
 	}
+	time.AfterFunc(time.Until(s.until), s.tell)
 	go s.read()
 	relayproto.Prove(s.ctx, s.ws, func() {
 		s.proven.Store(true)
-		if d.waiting.Load() == s {
-			s.use()
-		}
 		s.tell()
 	})
-	return true
 }
 
 // socket is one open room socket.
@@ -284,24 +298,18 @@ type socket struct {
 	end  context.CancelFunc
 	once sync.Once
 
-	took     time.Duration // of the answer that opened it
-	until    time.Time     // when it counts as quiet
-	proven   atomic.Bool   // the broker answers on it
-	used     atomic.Bool   // it is, or was, the socket of its class
-	unseated atomic.Bool   // the room gave the seat to a later request
+	until  time.Time   // when it counts as quiet
+	proven atomic.Bool // the broker answers on it
+	ended  atomic.Bool // its reader is gone
 }
 
 // use makes s the socket of its class. false: it is not wanted any more, and
 // neither is another one of this dial.
 func (s *socket) use() bool {
 	d := s.dial
-	if s.used.Swap(true) {
-		return true
-	}
 	old := d.current.Swap(s)
-	d.waiting.CompareAndSwap(s, nil)
 	if !d.sel.RoomOpened(d.c, d.n, s) {
-		d.current.CompareAndSwap(s, old)
+		d.current.Store(old)
 		_ = s.Close()
 		d.cancel()
 		return false
@@ -311,12 +319,10 @@ func (s *socket) use() bool {
 }
 
 // tell wakes the dial, if it still runs.
-func (s *socket) tell() bool {
+func (s *socket) tell() {
 	select {
-	case s.dial.news <- s:
-		return true
+	case s.dial.news <- struct{}{}:
 	case <-s.dial.ctx.Done():
-		return false
 	}
 }
 
@@ -344,19 +350,16 @@ func (s *socket) read() {
 	for {
 		typ, msg, err := s.ws.Read(s.ctx)
 		if err != nil {
-			if websocket.CloseStatus(err) == relayproto.RoomCloseReplaced && s.dial.current.Load() == s {
-				s.unseated.Store(true)
-				if s.tell() {
-					return
-				}
-			}
-			s.dial.current.CompareAndSwap(s, nil)
-			s.dial.sel.RoomClosed(s.dial.c, s)
-			_ = s.Close()
-			return
+			break
 		}
 		if typ == websocket.MessageBinary {
 			s.dial.sel.ReceiveRoom(s.dial.c, s, msg, s.dial.deliver)
 		}
 	}
+	s.ended.Store(true)
+	s.tell()
+	<-s.dial.ctx.Done()
+	// What the dial has not seen to by its end is seen to here.
+	s.dial.sel.RoomClosed(s.dial.c, s)
+	_ = s.Close()
 }

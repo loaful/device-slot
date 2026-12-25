@@ -515,3 +515,65 @@ func TestRoomRefusesUnsafeBrokers(t *testing.T) {
 		}
 	}
 }
+
+// Of three overlapping requests the second may be answered, and its socket
+// closed for the third, before the first one's socket is told that it lost the
+// seat. The closed socket then is no successor: nothing would ever come on it,
+// and the selector would leave it alone for five seconds.
+func TestAnEndedSocketIsNoSuccessor(t *testing.T) {
+	t.Parallel()
+	_, url := startBroker(t)
+	room, err := New(url, relayproto.NewRoomTransport(nil, nil), bytes.Repeat([]byte{4}, 32), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := route.DeriveKeys(bytes.Repeat([]byte{4}, 32), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var number uint64
+	sel := route.New(route.Config{
+		Caller: true, Mode: route.RelayOnly, Keys: keys, Now: func() time.Duration { return time.Second },
+		Dial: func(c route.Class, n uint64) route.Dialing {
+			if c == route.Interactive {
+				number = n
+			}
+			return route.Dialing{Cancel: func() {}}
+		},
+	})
+	defer sel.Close()
+	sel.UseRoom()
+	d := &dial{room: room, sel: sel, c: route.Interactive, n: number, asked: make(chan struct{}, 1), outcomes: make(chan outcome), news: make(chan struct{})}
+	d.ctx, d.cancel = context.WithCancel(context.Background())
+	defer d.cancel()
+	open := func() *socket {
+		ws, _, err := websocket.Dial(d.ctx, room.endpoint+"&lane="+lanes[d.c], &websocket.DialOptions{HTTPClient: room.client, HTTPHeader: room.header})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &socket{ws: ws, dial: d, until: time.Now().Add(time.Minute)}
+		s.ctx, s.end = context.WithCancel(context.Background())
+		return s
+	}
+	first, second := open(), open()
+	d.wait(first)
+	if !d.seat() || d.current.Load() != first {
+		t.Fatal("the first socket was not taken")
+	}
+	first.proven.Store(true)
+	d.wait(second)
+	if !d.seat() || d.current.Load() != first || d.waiting != second {
+		t.Fatal("the second socket did not have to prove its seat")
+	}
+	second.ended.Store(true)
+	first.ended.Store(true)
+	if !d.seat() || d.current.Load() != nil || d.waiting != nil {
+		t.Fatal("a socket that had ended took the seat, or the dial ended")
+	}
+	third := open()
+	d.wait(third)
+	if !d.seat() || d.current.Load() != third {
+		t.Fatal("the dial did not go on with the third socket")
+	}
+	_ = third.Close()
+}

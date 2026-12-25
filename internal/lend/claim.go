@@ -1028,8 +1028,8 @@ func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr Clai
 		}
 		return nil, err
 	}
-	if opts.met != nil && !opts.met() && ctx.Err() != nil {
-		return nil, ctx.Err()
+	if opts.met != nil && !opts.met() {
+		return nil, context.Cause(ctx)
 	}
 	stopWatch := context.AfterFunc(ctx, func() { _ = tlsConn.SetDeadline(time.Now()) })
 	defer stopWatch()
