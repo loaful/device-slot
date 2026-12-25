@@ -16,8 +16,10 @@ import (
 	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/ioscap"
+	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/session"
+	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 	"github.com/loaful/device-slot/internal/usbmux"
 	"github.com/loaful/device-slot/internal/wda"
@@ -53,6 +55,8 @@ type WDAStartRequest struct {
 type WDAHandle struct {
 	// Source serves MJPEG frames and typed input commands (typically *wda.Client).
 	Source screen.WDA
+	// Video makes H.264 of the device's screen, nil: the picture is Source's.
+	Video screen.VideoSource
 	// SessionID is the host-created WDA session ID.
 	SessionID string
 	// Window is the cached WDA window size in iOS points.
@@ -556,6 +560,8 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 			//    through WebDriverAgent.
 			scr, err := screen.NewIOSHostScreen(screen.IOSScreenConfig{
 				WDA:         handle.Source,
+				Video:       handle.Video,
+				OnFallback:  auditFallback(d.stateDir, d.ticket.LeaseID, d.ticket.Fence, spec.Now),
 				SessionID:   handle.SessionID,
 				Rights:      screen.Rights(d.ticket.Rights),
 				DeviceKind:  d.ticket.DeviceKind,
@@ -614,6 +620,20 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 			}
 		}()
 	})
+}
+
+// auditFallback records why a lease's screen gave up H.264: the Caller only gets
+// the closed reason, what the encoder said stays with the Host.
+func auditFallback(stateDir, leaseID string, fence uint64, now func() time.Time) func(*screen.VideoError) {
+	return func(why *screen.VideoError) {
+		if stateDir == "" {
+			return
+		}
+		_ = store.AppendAudit(stateDir, store.AuditEntry{
+			Event: "screen_video_fallback", HostID: "local", Platform: tunnel.PlatformIOS,
+			LeaseID: leaseID, Fence: fence, Codec: screen.CodecMJPEG, Detail: sanitize.Strip(why.Error()),
+		}, now)
+	}
 }
 
 // screenSink ends the screen inside the access barrier: afterwards nothing of it

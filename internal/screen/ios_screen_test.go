@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -306,5 +308,118 @@ func TestIOSVideoFollowsTheRoute(t *testing.T) {
 			t.Errorf("options: %+v, then %+v", a, b)
 		}
 		_ = lc.end()
+	}
+}
+
+// localScreen serves host the way a screen.sock on the device's own Mac does.
+func localScreen(t *testing.T, host *screen.HostScreen) (*screen.LocalLanes, *screen.RemoteProxy) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "ds-ios-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	lanes := screen.NewLocalLanes(host, screen.RightsInteract)
+	t.Cleanup(lanes.Close)
+	srv, err := screen.StartRemoteProxy(screen.RemoteProxyConfig{Session: lanes, ExplicitSocketPath: filepath.Join(dir, "screen.sock")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.EnsureReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return lanes, srv
+}
+
+// A local screen.sock stays open when the encoder is given up: a framed watch
+// goes on with the JPEGs, a raw H.264 one ends with a reason, and a shot is a
+// JPEG from then on. The end of the screen ends the lanes.
+func TestIOSLocalScreenGoesOnInMJPEG(t *testing.T) {
+	t.Parallel()
+	v, src := &fakeVideo{}, newFakeMJPEGSource(390, 650)
+	host := newVideoScreen(t, src, v, nil)
+	lanes, srv := localScreen(t, host)
+	if h := srv.Hello(); h.Codec != screen.CodecH264 || h.Width != 120 {
+		t.Fatalf("hello: %+v", h)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	watch := func(raw bool, frames int) (*screen.Client, *bytes.Buffer, chan error) {
+		cl, err := screen.Dial(ctx, srv.SocketPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cl.Close() })
+		out, done := &bytes.Buffer{}, make(chan error, 1)
+		go func() {
+			_, err := cl.Watch(ctx, out, raw, frames)
+			done <- err
+		}()
+		return cl, out, done
+	}
+	_, _, raw := watch(true, 0)
+	_, framed, wire := watch(false, 2) // the keyframe, then a JPEG
+
+	pic := makeTestJPEG(t, 120, 200, 5)
+	time.Sleep(300 * time.Millisecond) // both have the picture
+	close(v.encoder(t, 0).broken)
+	close(v.encoder(t, 1).broken)
+	host.IngestForTest(wda.JPEGFrame{Data: pic})
+	if err := <-raw; envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+		t.Errorf("the raw watch ended with %v", err)
+	}
+	if err := <-wire; err != nil {
+		t.Errorf("the framed watch ended with %v", err)
+	}
+	var codecs []string
+	var last []byte
+	for framed.Len() > 0 {
+		rec, err := screen.ReadRawRecord(framed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch rec.Type {
+		case screen.RecordHello:
+			h, err := screen.DecodeHelloRecord(rec.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := len(codecs); n == 0 || codecs[n-1] != h.Codec {
+				codecs = append(codecs, h.Codec)
+			}
+		case screen.RecordVideo:
+			f, err := screen.DecodeVideoRecord(rec.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			last = f.AnnexB
+		}
+	}
+	if len(codecs) != 2 || codecs[1] != screen.CodecMJPEG || !bytes.Equal(last, pic) {
+		t.Errorf("the framed watch saw %v and ended with %d bytes", codecs, len(last))
+	}
+	cl, err := screen.Dial(ctx, srv.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if h := cl.Hello(); h.Fallback != screen.FallbackVideoFailed {
+		t.Errorf("a new client's hello: %+v", h)
+	}
+	if shot, err := cl.Shot(ctx, false); err != nil || shot.Codec != screen.CodecMJPEG || !bytes.Equal(shot.AnnexB, pic) {
+		t.Errorf("shot: %s of %d bytes, %v", shot.Codec, len(shot.AnnexB), err)
+	}
+	if ack, err := cl.SendInput(ctx, screen.InputMessage{Epoch: cl.Hello().Epoch, Op: "home"}); err != nil || !ack.OK {
+		t.Errorf("home: %+v, %v", ack, err)
+	}
+
+	host.Close(envelope.CodePreempted)
+	select {
+	case <-lanes.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lanes outlived the screen")
 	}
 }

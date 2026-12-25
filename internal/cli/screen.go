@@ -209,6 +209,7 @@ type screenServeInfo struct {
 	Socket         string        `json:"socket,omitempty"`
 	Rights         screen.Rights `json:"rights"`
 	Codec          string        `json:"codec"`
+	Fallback       string        `json:"fallback,omitempty"` // why an iOS screen is not H.264
 	Epoch          uint32        `json:"epoch,omitempty"`
 	Width          uint32        `json:"width,omitempty"`
 	Height         uint32        `json:"height,omitempty"`
@@ -727,6 +728,7 @@ func startLocalIOSScreenSession(
 		Socket:     iosScreen.SocketPath(),
 		Rights:     rights,
 		Codec:      hello.Codec,
+		Fallback:   hello.Fallback,
 		Epoch:      hello.Epoch,
 		Width:      hello.Width,
 		Height:     hello.Height,

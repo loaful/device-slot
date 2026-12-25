@@ -217,6 +217,8 @@ func StartLocalScreen(ctx context.Context, cfg LocalScreenConfig) (*LocalScreen,
 
 	scr, err := screen.NewIOSHostScreen(screen.IOSScreenConfig{
 		WDA:         handle.Source,
+		Video:       handle.Video,
+		OnFallback:  auditFallback(cfg.StateDir, cfg.LeaseID, cfg.Fence, nowFn),
 		SessionID:   handle.SessionID,
 		Rights:      cfg.Rights,
 		DeviceKind:  screenKind,

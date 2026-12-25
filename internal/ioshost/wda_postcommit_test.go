@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -84,6 +85,15 @@ exit 0
 //  2. Post-Commit verification failure (not_loopback / udid_mismatch / port_in_use)
 //     ends ONLY the screen with wda_unavailable(<reason>) while cap/info and
 //     cap/ios remain alive on the same lease.
+//
+// noEncoder is a Host without an H.264 encoder.
+type noEncoder struct{}
+
+func (noEncoder) Pairs() bool { return false }
+func (noEncoder) Start(context.Context, screen.EncoderOptions) (screen.VideoEncoder, error) {
+	return nil, &screen.VideoError{Reason: screen.FallbackVideoMissing, Err: errors.New("no encoder at /opt/x")}
+}
+
 func TestIOSHostPostCommitWDALifecycleAndCLIDegradation(t *testing.T) {
 	t.Parallel()
 
@@ -242,6 +252,7 @@ func TestIOSHostPostCommitWDALifecycleAndCLIDegradation(t *testing.T) {
 						}
 						return ioshost.WDAHandle{
 							Source:    cl,
+							Video:     noEncoder{},
 							SessionID: sid,
 							Window:    win,
 							DeleteSession: func(dctx context.Context) error {
@@ -369,7 +380,7 @@ func TestIOSHostPostCommitWDALifecycleAndCLIDegradation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("screen.Dial: %v", err)
 		}
-		if h := cl.Hello(); h.Codec != screen.CodecMJPEG || h.Platform != screen.PlatformIOS {
+		if h := cl.Hello(); h.Codec != screen.CodecMJPEG || h.Platform != screen.PlatformIOS || h.Fallback != screen.FallbackVideoMissing {
 			t.Fatalf("unexpected Hello: %+v", h)
 		}
 		shot, err := cl.Shot(ctx, false)
@@ -410,6 +421,9 @@ func TestIOSHostPostCommitWDALifecycleAndCLIDegradation(t *testing.T) {
 			if delCount.Load() != 1 {
 				t.Fatalf("normal caller release must send DELETE /session once before barrier, got %d", delCount.Load())
 			}
+		}
+		if raw, err := os.ReadFile(store.AuditLogPath(stateDir)); err != nil || strings.Count(string(raw), `"screen_video_fallback"`) != 1 || !strings.Contains(string(raw), "no encoder at /opt/x") {
+			t.Fatalf("the audit log does not say once why there is no H.264: %v\n%s", err, raw)
 		}
 		if !cleanupRan.Load() {
 			t.Fatalf("post-barrier WDA WaitCleanup did not run")
