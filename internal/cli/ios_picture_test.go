@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -187,18 +188,25 @@ func startPictureWDA(t *testing.T, job pictureJob) (*wda.Client, string, wda.Win
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	ver := upgrade.PinnedWDAVersion
-	if !ios.FindWDABuildArtifacts(job.StateDir, ver).SimBuilt {
+	// A generation of a fixed name: the next run takes the same build again.
+	gen := ios.WDALookupConfig{Generation: "gen-ios-picture"}
+	arts := ios.FindWDABuildArtifactsForConfig(job.StateDir, ver, gen)
+	if !arts.SimBuilt {
 		src, err := upgrade.FetchAndExtractWDAArchive(ctx, upgrade.WDAFetchConfig{
 			URL: upgrade.PinnedWDAURL, ExpectedSHA256: upgrade.PinnedWDASHA256, DestDir: ios.WDASourceDir(job.StateDir, ver),
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := runner.BuildWDASimulator(ctx, os.Getenv, ios.WDABuildOptions{ProjectDir: src, DerivedDataDir: ios.WDASimBuildDir(job.StateDir, ver)}); err != nil {
+		simBuildDir := filepath.Join(ios.WDAGenerationDir(job.StateDir, ver, gen.Generation), "build-sim")
+		if err := runner.BuildWDASimulator(ctx, os.Getenv, ios.WDABuildOptions{ProjectDir: src, DerivedDataDir: simBuildDir}); err != nil {
 			t.Fatal(err)
 		}
+		writeWDAGeneration(t, job.StateDir, ios.WDAGenerationManifest{Generation: gen.Generation, WDAVersion: ver, SimBuilt: true})
+		if arts = ios.FindWDABuildArtifactsForConfig(job.StateDir, ver, gen); !arts.SimBuilt {
+			t.Fatalf("no simulator runner under %s", simBuildDir)
+		}
 	}
-	arts := ios.FindWDABuildArtifacts(job.StateDir, ver)
 	gate := session.NewGate(nil)
 	client, err := wda.NewClient(wda.Endpoint{IsSimulator: true, LoopbackHost: "127.0.0.1", WDAPort: wda.DefaultSimWDAPort, MJPEGPort: wda.DefaultSimMJPEGPort, Gate: gate})
 	if err != nil {

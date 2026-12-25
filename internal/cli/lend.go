@@ -615,22 +615,14 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		}
 
 		if dry {
-			simDir := artsBefore.SimBuildDir
-			if simDir == "" {
-				simDir = ios.WDASimBuildDir(stateDir, normWDA.WDAVersion)
-			}
-			physDir := artsBefore.PhysicalBuildDir
-			if physDir == "" {
-				physDir = ios.WDAPhysicalBuildDir(stateDir, normWDA.WDAVersion)
-			}
 			iosWDAReport = &lendSetupIOSWDA{
 				Enabled:            true,
 				DryRun:             true,
 				Version:            normWDA.WDAVersion,
 				SourceMode:         srcMode,
 				SourceDir:          effectiveSrcDir,
-				SimBuildDir:        simDir,
-				PhysicalBuildDir:   physDir,
+				SimBuildDir:        artsBefore.SimBuildDir,
+				PhysicalBuildDir:   artsBefore.PhysicalBuildDir,
 				WouldFetch:         needFetch,
 				SimBuilt:           artsBefore.SimBuilt,
 				PhysicalBuilt:      artsBefore.PhysicalBuilt,
@@ -726,7 +718,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 			// NOT write manifest.json until holding config.lock right before
 			// SaveConfig: a manifest-less staging dir is protected from
 			// concurrent PruneOldWDAGenerations while waiting on config.lock (S3-4).
-			artsAfter := ios.InspectStagedWDABuildDir(stagedGenDir, stagedGenID, ios.WDALookupConfig{
+			artsAfter := ios.InspectStagedWDABuildDir(stagedGenDir, ios.WDALookupConfig{
 				AppleTeamID: normWDA.AppleTeamID,
 				WDABundleID: normWDA.WDABundleID,
 				Now:         env.Now(),
@@ -764,19 +756,11 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 			Generation:  preCfg.IOSWDA.EffectiveGeneration(),
 			Now:         env.Now(),
 		})
-		simDir := arts.SimBuildDir
-		if simDir == "" {
-			simDir = ios.WDASimBuildDir(stateDir, ver)
-		}
-		physDir := arts.PhysicalBuildDir
-		if physDir == "" {
-			physDir = ios.WDAPhysicalBuildDir(stateDir, ver)
-		}
 		iosWDAReport = &lendSetupIOSWDA{
 			Enabled:          false,
 			Version:          ver,
-			SimBuildDir:      simDir,
-			PhysicalBuildDir: physDir,
+			SimBuildDir:      arts.SimBuildDir,
+			PhysicalBuildDir: arts.PhysicalBuildDir,
 			SimBuilt:         arts.SimBuilt,
 			PhysicalBuilt:    arts.PhysicalBuilt,
 		}
@@ -918,13 +902,6 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 			// PruneOldWDAGenerations pins exact committed generations (S3-10).
 			if cfg.IOSWDA != nil && cfg.IOSWDA.EffectiveWDAVersion() == lockedWDA.WDAVersion {
 				prevCommittedGen = cfg.IOSWDA.EffectiveGeneration()
-				if prevCommittedGen == "" {
-					prevCommittedGen = ios.FindWDABuildArtifactsForConfig(stateDir, lockedWDA.WDAVersion, ios.WDALookupConfig{
-						AppleTeamID: cfg.IOSWDA.AppleTeamID,
-						WDABundleID: cfg.IOSWDA.EffectiveWDABundleID(),
-						Now:         env.Now(),
-					}).Generation
-				}
 			}
 			cp := lockedWDA
 			cp.Generation = stagedGenID
@@ -960,7 +937,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		// the previous committed config and generation completely intact, and
 		// SaveConfig failure removes stagedGenDir before releasing the lock (S3-4).
 		if stagedGenID != "" && norm.IOSWDA != nil {
-			artsLocked := ios.InspectStagedWDABuildDir(stagedGenDir, stagedGenID, ios.WDALookupConfig{
+			artsLocked := ios.InspectStagedWDABuildDir(stagedGenDir, ios.WDALookupConfig{
 				AppleTeamID: norm.IOSWDA.AppleTeamID,
 				WDABundleID: norm.IOSWDA.WDABundleID,
 				Now:         env.Now(),
@@ -985,7 +962,6 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				WDABundleID:       norm.IOSWDA.WDABundleID,
 				RunnerBundleID:    ios.RunnerBundleID(norm.IOSWDA.WDABundleID, false),
 				CompletedUnixNano: ts,
-				RequireConfigPin:  true,
 			}
 			if norm.IOSWDA.AppleTeamID == "" {
 				manifest.RunnerBundleID = ""
