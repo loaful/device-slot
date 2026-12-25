@@ -185,13 +185,13 @@ func (sub *Subscriber) now() time.Time {
 func (sub *Subscriber) behind() time.Duration {
 	sub.mu.Lock()
 	defer sub.mu.Unlock()
-	return sub.lag.lag
+	return sub.lag.behind()
 }
 
 func (sub *Subscriber) forgive() {
 	sub.mu.Lock()
 	defer sub.mu.Unlock()
-	sub.lag.lag = 0
+	sub.lag.lag, sub.lag.overflows = 0, 0
 }
 
 // lost drops what is queued before the freshest keyframe, or asks for one.
@@ -220,8 +220,9 @@ func (sub *Subscriber) wake() {
 // OnCredit advances this subscriber's cumulative video credit window and
 // wakes a writer waiting for credit.
 func (sub *Subscriber) OnCredit(seq uint64) {
-	sub.credits.OnCredit(seq)
+	advanced := sub.credits.OnCredit(seq)
 	sub.mu.Lock()
+	sub.lag.credited = sub.lag.credited || advanced
 	reset := sub.resetOwed && !sub.closed && sub.awaitingKeyframe && !sub.credits.KeyInFlight()
 	if reset || !sub.awaitingKeyframe {
 		sub.resetOwed = false
@@ -329,6 +330,7 @@ func (sub *Subscriber) admitLiveLocked(vf *VideoFrame, now time.Time) (needReset
 		sub.queue = dropQueuedVideo(sub.queue, &sub.droppedCount)
 		sub.droppedCount++
 		sub.awaitingKeyframe, sub.jumped = true, true
+		sub.lag.overflow()
 		return true
 	}
 	sub.queue = append(sub.queue, subscriberEvent{video: vf, at: now})

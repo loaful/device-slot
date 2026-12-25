@@ -12,13 +12,15 @@ import (
 
 // pathSim plays a picture of fps frames a second into a host queue, and out of it
 // over a path of the relay's round trip. The path takes perFrame for each frame
-// and carries nothing while stands says so.
+// and perKey more for a keyframe, and carries nothing while stands says so. A
+// keyframe comes when the last one was credited, once a second at most.
 type pathSim struct {
 	sub      *Subscriber
 	s        *Session
 	now      time.Time
 	fps      time.Duration
 	perFrame time.Duration
+	perKey   time.Duration
 	stands   func(at time.Duration) bool
 }
 
@@ -43,6 +45,7 @@ func (p *pathSim) run(d time.Duration) (fell time.Duration, dropped int) {
 		way            []onWay
 		seq, seen      uint64
 		free, credited time.Duration
+		asked          = -time.Second
 		begin          = p.now
 	)
 	seq = 1
@@ -52,7 +55,8 @@ func (p *pathSim) run(d time.Duration) (fell time.Duration, dropped int) {
 		if at/(time.Second/p.fps) != (at+step)/(time.Second/p.fps) {
 			seq++
 			f := &VideoFrame{Seq: seq}
-			if p.sub.awaitingKeyframe {
+			if p.sub.awaitingKeyframe && !p.sub.credits.KeyInFlight() && at-asked >= time.Second {
+				asked = at
 				f.Flags, p.sub.awaitingKeyframe = FlagVideoKeyFrame, false
 			}
 			if p.sub.admitLiveLocked(f, p.now) {
@@ -76,6 +80,9 @@ func (p *pathSim) run(d time.Duration) (fell time.Duration, dropped int) {
 		if free <= at && len(p.sub.queue) > 0 && p.sub.credits.CanSend() {
 			ev, _ := p.sub.NextEvent(context.Background())
 			free = max(free, at-step) + p.perFrame
+			if ev.video.Flags&FlagVideoKeyFrame != 0 {
+				free += p.perKey
+			}
 			way = append(way, onWay{ev.video.Seq, free + rtt})
 		}
 		if p.sub.behind() >= overload {
@@ -128,6 +135,28 @@ func TestASlowPathIsAnOverload(t *testing.T) {
 				t.Errorf("no overload within 20 s when each of %d frames a second takes %v (with stalls: %t)", c.fps, c.perFrame, stands != nil)
 			}
 		}
+	}
+}
+
+// So is one on which hardly more than keyframes leave the queue, whose waits
+// say nothing.
+func TestAPathOfKeyframesIsAnOverload(t *testing.T) {
+	for _, c := range []struct {
+		fps      int
+		perFrame time.Duration
+	}{{60, 200 * time.Millisecond}, {30, 400 * time.Millisecond}, {60, 400 * time.Millisecond}, {30, 800 * time.Millisecond}, {30, 1600 * time.Millisecond}} {
+		p := newPathSim(c.fps)
+		p.perFrame, p.perKey = c.perFrame, 19*c.perFrame
+		within := 4*20*c.perFrame + 2*time.Second // four keyframes
+		if fell, _ := p.run(within); fell == 0 {
+			t.Errorf("no overload within %v when each of %d frames a second takes %v, and a keyframe 20 times that", within, c.fps, c.perFrame)
+		}
+	}
+	// One that carries nothing at all is not found to be slow.
+	p := newPathSim(60)
+	p.perFrame, p.stands = 5*time.Millisecond, func(at time.Duration) bool { return at > time.Second && at < time.Minute }
+	if fell, _ := p.run(2 * time.Minute); fell != 0 {
+		t.Errorf("an overload after %v on a path that stood still for a minute", fell)
 	}
 }
 

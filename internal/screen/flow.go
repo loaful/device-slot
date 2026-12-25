@@ -309,6 +309,9 @@ const (
 	// standstillLag is what a standstill counts for at most. It is a little and
 	// not nothing for the sake of a path that needs as long for every frame.
 	standstillLag = 100 * time.Millisecond
+	// overflowTimes is how often in turn the queue overflows on a path that is
+	// too slow to add up lag: hardly more than keyframes leave there.
+	overflowTimes = 3
 )
 
 // lagMeter measures how far a path falls behind the picture while it carries
@@ -317,9 +320,26 @@ const (
 // still and catches up takes back more than its standstill counted for, however
 // often that happens.
 type lagMeter struct {
-	at     time.Time // when the last frame left
-	waited time.Duration
-	lag    time.Duration
+	at        time.Time // when the last frame left
+	waited    time.Duration
+	lag       time.Duration
+	overflows int  // since the path last caught up
+	credited  bool // since the last of them: a path that carries nothing for a while has one alone
+}
+
+// overflow notes that the queue dropped the picture.
+func (m *lagMeter) overflow() {
+	if m.credited {
+		m.credited = false
+		m.overflows++
+	}
+}
+
+func (m *lagMeter) behind() time.Duration {
+	if m.overflows >= overflowTimes {
+		return max(m.lag, overload)
+	}
+	return m.lag
 }
 
 // left notes a frame that leaves at now after waiting in the queue. A keyframe
@@ -331,6 +351,9 @@ func (m *lagMeter) left(now time.Time, waited time.Duration, key bool) {
 			more = min(more, standstillLag)
 		}
 		m.lag = max(m.lag+more, 0)
+		if waited < HostQueueAgePressure {
+			m.overflows = 0
+		}
 	}
 	m.at, m.waited = now, waited
 }
