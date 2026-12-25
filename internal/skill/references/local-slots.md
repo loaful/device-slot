@@ -16,7 +16,7 @@ Use this reference when devices, Android emulators, or iOS simulators are attach
   # Local iOS simulator lease (injects explicit SIMULATOR_UDID + SIMULATOR_DEVICE_SET; add --boot to boot a shutdown simulator and shut it down on exit):
   device-slot exec --platform ios --simulator --boot -- device-slot ios info
   ```
-- **Interactive local Android or iOS screen WebUI (1 command, returns at once):** leases the slot, runs pinned `scrcpy-server` v5.0.1 (Android, H.264) or verified WebDriverAgent from `lend setup --ios` (iOS, MJPEG, `/usr/sbin/lsof` loopback gate), serves `screen.sock`, opens the browser UI, and exits 0 while a detached worker holds the lease:
+- **Interactive local Android or iOS screen WebUI (1 command, returns at once):** leases the slot, runs pinned `scrcpy-server` v5.0.1 (Android, H.264) or verified WebDriverAgent from `lend setup --ios` (iOS: input, `/usr/sbin/lsof` loopback gate; the picture is H.264 when that setup brought an encoder, otherwise MJPEG with the reason in `data.fallback`), serves `screen.sock`, opens the browser UI, and exits 0 while a detached worker holds the lease:
   ```sh
   device-slot --json screen serve --serial <serial> --ui --detach
   device-slot --json screen serve --platform ios --simulator --ui --detach

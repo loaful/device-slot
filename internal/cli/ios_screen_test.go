@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -282,6 +283,10 @@ if [ "$1" = "simctl" ]; then
     install)
       exit 0
       ;;
+    io)
+      printf 'Display class: 0\n    Default width: 1206\n    Default height: 2622\n'
+      exit 0
+      ;;
     get_app_container)
       kind="$3"
       if [ "$kind" = "app" ]; then
@@ -404,6 +409,91 @@ func (e *fakeLocalIOSScreenEnv) runSync(args ...string) (int, map[string]any, st
 	var doc map[string]any
 	_ = json.Unmarshal(outBuf.Bytes(), &doc)
 	return code, doc, outBuf.String()
+}
+
+// With a sim-video on PATH the local screen of a simulator is its H.264: the
+// dry-run says so, the inputs go to WebDriverAgent, no process is left after the
+// release, and the end of the simulator ends the screen although sim-video itself
+// does not notice it.
+func TestLocalIOSScreenOfSimVideo(t *testing.T) {
+	t.Parallel()
+	for _, simulatorEnds := range []bool{false, true} {
+		t.Run(fmt.Sprintf("simulator_ends=%v", simulatorEnds), func(t *testing.T) {
+			t.Parallel()
+			e := newFakeLocalIOSScreenEnv(t, true, false)
+			sample, err := filepath.Abs("../ioshost/testdata/sim-video.mp4")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pids := filepath.Join(e.root, "sim-video.pids")
+			script := fmt.Sprintf("#!/bin/sh\necho $$ >> %q\ncat %q\nwhile read -r l; do cat %q; done\n", pids, sample, sample)
+			if err := os.WriteFile(filepath.Join(e.binDir, "sim-video"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, doc, raw := e.runSync("screen", "serve", "--platform", "ios", "--simulator", "--dry-run"); doc["data"].(map[string]any)["codec"] != "h264" {
+				t.Fatalf("dry-run: %s", raw)
+			}
+
+			m := e.envMap()
+			pr, pw := io.Pipe()
+			served := make(chan int, 1)
+			go func() {
+				code := Execute(BuildFor(registry.DefaultProgram), Process{
+					Argv0: "device-slot", Args: []string{"--json", "screen", "serve", "--platform", "ios", "--simulator", "--owner", "ios-local-dev"},
+					Getenv: func(k string) string { return m[k] }, Environ: e.environ, Home: e.homeDir, Cwd: e.homeDir, Now: time.Now,
+					Streams: envelope.Streams{In: bytes.NewReader(nil), Out: pw, Err: io.Discard}, ADB: fakeADBClient{}, Proc: proc.OS{PathEnv: m["PATH"]},
+				})
+				_ = pw.Close()
+				served <- code
+			}()
+			var doc struct {
+				Data screenServeInfo `json:"data"`
+			}
+			if err := json.NewDecoder(pr).Decode(&doc); err != nil {
+				t.Fatal(err)
+			}
+			go func() { _, _ = io.Copy(io.Discard, pr) }()
+			if doc.Data.Codec != screen.CodecH264 || doc.Data.Fallback != "" || doc.Data.Width != 120 || doc.Data.Height != 262 {
+				t.Fatalf("serve: %+v", doc.Data)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cl, err := screen.Dial(ctx, doc.Data.Socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cl.Close()
+			if shot, err := cl.Shot(ctx, true); err != nil || shot.Codec != screen.CodecH264 || !bytes.Contains(shot.AnnexB, []byte{0, 0, 0, 1, 0x25, 0xb8}) {
+				t.Fatalf("shot: %s of %d bytes, %v", shot.Codec, len(shot.AnnexB), err)
+			}
+			if ack, err := cl.SendInput(ctx, screen.InputMessage{Epoch: cl.Hello().Epoch, Op: "tap", X: 60, Y: 131}); err != nil || !ack.OK {
+				t.Fatalf("tap: %+v, %v", ack, err)
+			}
+			if b, _ := os.ReadFile(e.actionLog); !bytes.Contains(b, []byte("actions")) {
+				t.Errorf("WebDriverAgent saw %q", b)
+			}
+
+			if simulatorEnds {
+				_ = syscall.Kill(e.runnerPID(), syscall.SIGKILL)
+				if _, err := cl.Watch(ctx, io.Discard, false, 0); err == nil || ctx.Err() != nil {
+					t.Errorf("the screen went on without its simulator: %v", err)
+				}
+			}
+			e.runSync("release", e.simUDID, "--owner", "ios-local-dev", "--lease", doc.Data.LeaseID, "--fence", strconv.FormatUint(doc.Data.Fence, 10))
+			select {
+			case <-served:
+			case <-time.After(20 * time.Second):
+				t.Fatal("screen serve did not end")
+			}
+			b, _ := os.ReadFile(pids)
+			for _, f := range strings.Fields(string(b)) {
+				if pid, _ := strconv.Atoi(f); pidAlive(pid) {
+					t.Errorf("sim-video %d is left", pid)
+				}
+			}
+		})
+	}
 }
 
 func TestScreenServeIOSDryRunWithAndWithoutWDA(t *testing.T) {
