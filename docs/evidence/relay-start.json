@@ -1,52 +1,53 @@
 {
  "recorder": "python3 -I scripts/record-relay-start.py record",
- "definitions": "Every start is the shipped commands from outside, as in record-relay-setup.py, whose bench this uses: `lend offer`, then `borrow claim --hold --transport relay`. setup_ms runs from the start of `borrow claim` to its hold envelope. All versions share one `broker serve` of v2.4.0. Between a side and the broker is a TCP path with a delay: a round trip between the two sides crosses it four times, and a new connection takes two round trips to the broker more, for TCP and TLS, before its request goes out. A disturbed row disturbs the connections that either side makes from the start of `borrow claim` on, whatever they are for, one in eight at random: no-answer the request gets no answer; the broker gets every other one of them silent the socket opens, and then carries nothing either way cut the connection ends during its TLS handshake A disturbed connection stays open until its client closes it, and then ends for the broker too. The row `cut` speaks real TLS to the path. For that its binaries are built with one change, a certificate authority that they trust besides (--tls), and calm_ms_median is of the same binaries. slow_broker answers every request 11 s late, and gets every other one of them 11 s late as well. After a start that failed, a second `borrow claim` of the same link from another state root shows whether the link was burnt: it gave no lease and gives none any more. leases_per_link counts the grants in the owner's audit log. requests are those that reached the end of the path, of both sides, from `borrow claim` to the lease. The part `field` goes through the deployed broker with the phone on this machine, the versions in random order. There start_ms runs from the start of `borrow claim` to the output of the one read-only adb command it is given, and the steps are those of the close report.",
+ "definitions": "Every start is the shipped commands from outside, as in record-relay-setup.py, whose bench this uses: `lend offer`, then `borrow claim --hold --transport relay`. setup_ms runs from the start of `borrow claim` to its hold envelope. All versions share one `broker serve` of v2.4.0. Between a side and the broker is a TCP path with a delay: a round trip between the two sides crosses it four times, and a new connection takes two round trips to the broker more, for TCP and TLS, before its request goes out. A disturbed row disturbs the connections that either side makes from the start of `borrow claim` on, whatever they are for, one in eight at random: no-answer the request gets no answer; the broker gets every other one of them silent the socket opens, and then carries nothing either way cut the connection ends during its TLS handshake A disturbed connection stays open until its client closes it, and then ends for the broker too. disturbed_connections counts them by what they asked for. A connection that is cut has not asked yet: there it counts whether the broker had paired the claim with the offer, before which the claim is made and after which the room; some of these are spare ones that nothing would have been asked on. The row `cut` speaks real TLS to the path. For that its binaries are built with one change, a certificate authority that they trust besides (--tls), and calm_ms_median is of the same binaries. slow_broker answers every request 11 s late, and gets every other one of them 11 s late as well. After a start that failed, a second `borrow claim` of the same link from another state root shows whether the link was burnt: it gave no lease and gives none any more. leases_per_link counts the grants in the owner's audit log. requests are those that reached the end of the path, of both sides, from `borrow claim` to the lease. Medians and maxima are of the starts that did not fail; the time that 95 of 100 stay within is of all of them, a failed one being over every time. The part `field` goes through the deployed broker with the phone on this machine, the versions in random order. There start_ms runs from the start of `borrow claim` to the output of the one read-only adb command it is given, and the steps are those of the close report. Just before each start two requests on connections of their own, a small and a large one, say what the line does then.",
  "commits": {
   "before": "794c3d3802169503e0b01cf29ead65c2dcb9a31f",
   "v230": "c8545c14b10090519ef3f1149c9e25c52de2b502",
-  "after": "5b6891c9e4eb25a4c9e67414ca36d4d97f22fa72"
+  "after": "b1c8499a7ac9fb67b7f9197a98b76c1d560d3fc0"
  },
  "recorded_at": {
-  "calm": "2026-12-25T02:27:16Z",
-  "mixed": "2026-12-25T02:27:32Z",
-  "slow": "2026-12-25T02:28:09Z"
+  "calm": "2026-12-25T03:31:10Z",
+  "slow": "2026-12-25T03:31:46Z",
+  "mixed": "2026-12-25T03:32:00Z",
+  "bad": "2026-12-25T04:07:47Z"
  },
  "steps": [
   {
    "step": "claim_asked",
    "what": "the claim's request reaches the broker",
-   "before_ms_median": 513.9,
-   "after_ms_median": 513.1
+   "before_ms_median": 511.2,
+   "after_ms_median": 511.4
   },
   {
    "step": "claim_open",
    "what": "the broker has paired it with the offer",
-   "before_ms_median": 514.7,
-   "after_ms_median": 513.6
+   "before_ms_median": 511.8,
+   "after_ms_median": 511.9
   },
   {
    "step": "caller_room_asked",
    "what": "the Caller's first room request reaches the broker",
-   "before_ms_median": 1961.2,
-   "after_ms_median": 1134.7
+   "before_ms_median": 1944.4,
+   "after_ms_median": 1134.0
   },
   {
    "step": "host_room_asked",
    "what": "the Host's first room request reaches the broker",
-   "before_ms_median": 2164.7,
-   "after_ms_median": 1338.0
+   "before_ms_median": 2146.4,
+   "after_ms_median": 1336.5
   },
   {
    "step": "room_open",
    "what": "all six room sockets are open",
-   "before_ms_median": 2165.6,
-   "after_ms_median": 1338.8
+   "before_ms_median": 2147.2,
+   "after_ms_median": 1337.2
   },
   {
    "step": "ready",
    "what": "`borrow claim` prints the lease",
-   "before_ms_median": 2885.8,
-   "after_ms_median": 2069.8
+   "before_ms_median": 2873.2,
+   "after_ms_median": 2047.2
   }
  ],
  "calm": [
@@ -55,18 +56,18 @@
    "before": {
     "runs": 20,
     "failed": 0,
-    "setup_ms_median": 199.2,
-    "setup_ms_p95": 241.6,
-    "setup_ms_max": 243.0,
+    "setup_ms_median": 193.9,
+    "setup_ms_p95": 228.4,
+    "setup_ms_max": 228.6,
     "requests_median": 7.0,
     "requests_max": 7
    },
    "after": {
     "runs": 20,
     "failed": 0,
-    "setup_ms_median": 144.3,
-    "setup_ms_p95": 178.6,
-    "setup_ms_max": 182.7,
+    "setup_ms_median": 145.3,
+    "setup_ms_p95": 149.6,
+    "setup_ms_max": 159.7,
     "requests_median": 7.0,
     "requests_max": 7
    }
@@ -76,18 +77,18 @@
    "before": {
     "runs": 20,
     "failed": 0,
-    "setup_ms_median": 782.2,
-    "setup_ms_p95": 796.3,
-    "setup_ms_max": 797.2,
+    "setup_ms_median": 759.8,
+    "setup_ms_p95": 787.7,
+    "setup_ms_max": 796.9,
     "requests_median": 7.0,
     "requests_max": 7
    },
    "after": {
     "runs": 20,
     "failed": 0,
-    "setup_ms_median": 556.4,
-    "setup_ms_p95": 576.4,
-    "setup_ms_max": 578.9,
+    "setup_ms_median": 548.1,
+    "setup_ms_p95": 550.5,
+    "setup_ms_max": 552.0,
     "requests_median": 7.0,
     "requests_max": 7
    }
@@ -97,23 +98,49 @@
    "before": {
     "runs": 20,
     "failed": 0,
-    "setup_ms_median": 2885.8,
-    "setup_ms_p95": 2939.9,
-    "setup_ms_max": 2949.7,
+    "setup_ms_median": 2873.2,
+    "setup_ms_p95": 2881.1,
+    "setup_ms_max": 2885.4,
     "requests_median": 7.0,
     "requests_max": 7
    },
    "after": {
     "runs": 20,
     "failed": 0,
-    "setup_ms_median": 2069.8,
-    "setup_ms_p95": 2090.3,
-    "setup_ms_max": 2090.7,
+    "setup_ms_median": 2047.2,
+    "setup_ms_p95": 2050.3,
+    "setup_ms_max": 2072.7,
     "requests_median": 7.0,
     "requests_max": 7
    }
   }
  ],
+ "slow_broker": {
+  "answer_ms": 11000,
+  "rtt_ms": 100,
+  "runs": 12,
+  "failed": 0,
+  "setup_ms_median": 24659.1,
+  "setup_ms_p95": 25446.3,
+  "setup_ms_max": 25446.3,
+  "requests_median": 13.0,
+  "requests_max": 13,
+  "before": {
+   "runs": 4,
+   "failed": 4,
+   "setup_ms_median": null,
+   "setup_ms_p95": "failed",
+   "setup_ms_max": null,
+   "requests_median": 15.0,
+   "requests_max": 15,
+   "errors": [
+    "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+    "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+    "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+    "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}"
+   ]
+  }
+ },
  "mixed": [
   {
    "owner": "v2.4.0",
@@ -121,9 +148,9 @@
    "rtt_ms": 100,
    "runs": 10,
    "failed": 0,
-   "setup_ms_median": 854.2,
-   "setup_ms_p95": 901.9,
-   "setup_ms_max": 901.9,
+   "setup_ms_median": 783.8,
+   "setup_ms_p95": 797.1,
+   "setup_ms_max": 797.1,
    "requests_median": 7.0,
    "requests_max": 7
   },
@@ -133,9 +160,9 @@
    "rtt_ms": 100,
    "runs": 10,
    "failed": 0,
-   "setup_ms_median": 855.0,
-   "setup_ms_p95": 903.1,
-   "setup_ms_max": 903.1,
+   "setup_ms_median": 768.2,
+   "setup_ms_p95": 797.5,
+   "setup_ms_max": 797.5,
    "requests_median": 7.0,
    "requests_max": 7
   },
@@ -145,9 +172,9 @@
    "rtt_ms": 100,
    "runs": 10,
    "failed": 0,
-   "setup_ms_median": 901.0,
-   "setup_ms_p95": 968.2,
-   "setup_ms_max": 968.2,
+   "setup_ms_median": 816.2,
+   "setup_ms_p95": 826.1,
+   "setup_ms_max": 826.1,
    "requests_median": 7.0,
    "requests_max": 7
   },
@@ -157,36 +184,155 @@
    "rtt_ms": 100,
    "runs": 10,
    "failed": 0,
-   "setup_ms_median": 1030.7,
-   "setup_ms_p95": 1063.7,
-   "setup_ms_max": 1063.7,
+   "setup_ms_median": 899.2,
+   "setup_ms_p95": 924.7,
+   "setup_ms_max": 924.7,
    "requests_median": 7.0,
    "requests_max": 7
   }
  ],
- "slow_broker": {
-  "answer_ms": 11000,
-  "rtt_ms": 100,
-  "runs": 12,
-  "failed": 0,
-  "setup_ms_median": 25455.0,
-  "setup_ms_p95": 25500.6,
-  "setup_ms_max": 25500.6,
-  "requests_median": 13.0,
-  "requests_max": 13,
-  "before": {
-   "runs": 4,
-   "failed": 3,
-   "setup_ms_median": 28061.9,
-   "setup_ms_p95": 28061.9,
-   "setup_ms_max": 28061.9,
-   "requests_median": 15.0,
-   "requests_max": 15,
-   "errors": [
-    "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
-    "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
-    "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}"
-   ]
+ "bad": [
+  {
+   "id": "no-answer",
+   "covers": [
+    "claim",
+    "room"
+   ],
+   "one_in": 8,
+   "rtt_ms": 400,
+   "calm_ms_median": 2054.1,
+   "calm_requests_median": 7.0,
+   "disturbed_connections": {
+    "claim": 30,
+    "offer": 1,
+    "room-caller": 79,
+    "room-host": 89
+   },
+   "after": {
+    "runs": 200,
+    "failed": 0,
+    "setup_ms_median": 2661.9,
+    "setup_ms_p95": 4077.0,
+    "setup_ms_max": 31601.1,
+    "requests_median": 8.0,
+    "requests_max": 14
+   },
+   "before": {
+    "runs": 30,
+    "failed": 7,
+    "setup_ms_median": 8520.3,
+    "setup_ms_p95": "failed",
+    "setup_ms_max": 19905.2,
+    "requests_median": 8.0,
+    "requests_max": 11,
+    "errors": [
+     "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "no envelope",
+     "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "no envelope",
+     "no envelope",
+     "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}"
+    ],
+    "links_burnt": 4,
+    "leases_per_link_max": 1
+   }
+  },
+  {
+   "id": "silent",
+   "covers": [
+    "claim",
+    "room"
+   ],
+   "one_in": 8,
+   "rtt_ms": 400,
+   "calm_ms_median": 2054.1,
+   "calm_requests_median": 7.0,
+   "disturbed_connections": {
+    "room-caller": 84,
+    "room-host": 94,
+    "claim": 29,
+    "offer": 4
+   },
+   "after": {
+    "runs": 200,
+    "failed": 0,
+    "setup_ms_median": 2880.9,
+    "setup_ms_p95": 4409.8,
+    "setup_ms_max": 13948.4,
+    "requests_median": 8.0,
+    "requests_max": 20
+   },
+   "before": {
+    "runs": 30,
+    "failed": 7,
+    "setup_ms_median": 2917.9,
+    "setup_ms_p95": "failed",
+    "setup_ms_max": 15476.2,
+    "requests_median": 9.0,
+    "requests_max": 15,
+    "errors": [
+     "{'code': 'approval_binding_failed', 'message': 'claim TLS handshake failed', 'retryable': False, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'approval_binding_failed', 'message': 'claim TLS handshake failed', 'retryable': False, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'relay did not connect in time', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}"
+    ],
+    "links_burnt": 5,
+    "leases_per_link_max": 1
+   }
+  },
+  {
+   "id": "cut",
+   "covers": [
+    "claim",
+    "room"
+   ],
+   "one_in": 8,
+   "rtt_ms": 400,
+   "calm_ms_median": 2054.1,
+   "calm_requests_median": 7.0,
+   "disturbed_connections": {
+    "unpaired": 187,
+    "paired": 151
+   },
+   "after": {
+    "runs": 200,
+    "failed": 0,
+    "setup_ms_median": 2074.4,
+    "setup_ms_p95": 3026.2,
+    "setup_ms_max": 3334.3,
+    "requests_median": 7.0,
+    "requests_max": 7
+   },
+   "before": {
+    "runs": 30,
+    "failed": 8,
+    "setup_ms_median": 3517.6,
+    "setup_ms_p95": "failed",
+    "setup_ms_max": 4840.9,
+    "requests_median": 7.0,
+    "requests_max": 7,
+    "errors": [
+     "{'code': 'broker_unreachable', 'message': 'dial lend claim: broker unreachable', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'dial lend claim: broker unreachable', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'dial lend claim: broker unreachable', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'dial lend claim: broker unreachable', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'dial lend claim: broker unreachable', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'dial lend claim: broker unreachable', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'dial lend claim: broker unreachable', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}",
+     "{'code': 'broker_unreachable', 'message': 'dial lend claim: broker unreachable', 'retryable': True, 'next_action': 'device-slot borrow claim --help'}"
+    ],
+    "links_burnt": 0,
+    "leases_per_link_max": 1
+   }
   }
+ ],
+ "claim": {
+  "runs": 600,
+  "links_burnt": 0,
+  "leases_per_link_max": 1
  }
 }
