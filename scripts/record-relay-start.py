@@ -519,8 +519,6 @@ async def field_start(binary, sides, base, url, serial, limit=200):
         offered = json.loads((await until(ends, offer.communicate(), 60))[0])
         if not offered["ok"]:
             raise RuntimeError("offer: " + str(offered["error"]))
-        with open(own + "/leases/" + serial + ".json") as f:
-            worker = json.load(f).get("pid")
         out["line"], _ = await until(ends, asyncio.gather(probe_line(url), asyncio.sleep(1)), 12)
         t0 = time.monotonic()
         claim = await asyncio.create_subprocess_exec(binary, "borrow", "claim", "--transport", "relay", "--", "adb", "shell", "getprop", "ro.build.version.sdk",
@@ -557,6 +555,12 @@ async def field_start(binary, sides, base, url, serial, limit=200):
             if p and p.returncode is None:
                 p.kill()
                 await p.wait()
+        # The worker holds the phone, also when the offer was not made in time.
+        try:
+            with open(own + "/leases/" + serial + ".json") as f:
+                worker = json.load(f).get("pid")
+        except (OSError, ValueError):
+            pass
         for i in range(200):
             if not worker:
                 break
