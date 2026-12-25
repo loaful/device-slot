@@ -556,6 +556,7 @@ func TestAnEndedSocketIsNoSuccessor(t *testing.T) {
 		return s
 	}
 	first, second := open(), open()
+	d.live = 1 // the third
 	d.wait(first)
 	if !d.seat() || d.current.Load() != first {
 		t.Fatal("the first socket was not taken")
@@ -575,5 +576,50 @@ func TestAnEndedSocketIsNoSuccessor(t *testing.T) {
 	if !d.seat() || d.current.Load() != third {
 		t.Fatal("the dial did not go on with the third socket")
 	}
-	_ = third.Close()
+	// With no other request under way that is the end of a socket and of its
+	// dial, not a dial that failed.
+	d.live = 0
+	third.ended.Store(true)
+	if d.seat() {
+		t.Fatal("the dial went on after its only socket had ended")
+	}
+}
+
+// The Host sends a large packet of nothing after its first frame, once on every
+// socket, so that its answer to the Caller's flight is not the first to be lost
+// on a way that loses large ones. The Caller sends its own flight then.
+func TestTheHostsSocketsArePadded(t *testing.T) {
+	t.Parallel()
+	_, url := startBroker(t)
+	secret := bytes.Repeat([]byte{6}, 32)
+	open := func(caller bool) *socket {
+		room, err := New(url, relayproto.NewRoomTransport(nil, nil), secret, caller)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws, _, err := websocket.Dial(t.Context(), room.endpoint+"&lane="+lanes[route.Bulk], &websocket.DialOptions{HTTPClient: room.client, HTTPHeader: room.header})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ws.CloseNow() })
+		return &socket{ws: ws, ctx: t.Context(), padded: !room.pad}
+	}
+	caller, host := open(true), open(false)
+	for _, side := range []struct {
+		name     string
+		from, to *socket
+		want     []int
+	}{
+		{"Host", host, caller, []int{3, relayproto.LargePacket, 4}},
+		{"Caller", caller, host, []int{3, 4}},
+	} {
+		_ = side.from.Send(make([]byte, 3))
+		_ = side.from.Send(make([]byte, 4))
+		for i, want := range side.want {
+			_, b, err := side.to.ws.Read(t.Context())
+			if err != nil || len(b) != want {
+				t.Fatalf("message %d from the %s has %d bytes (%v), want %d", i+1, side.name, len(b), err, want)
+			}
+		}
+	}
 }

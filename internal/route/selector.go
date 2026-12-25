@@ -950,8 +950,11 @@ func (s *Selector) dialRoom(now time.Duration) {
 			continue
 		}
 		silent := p.link != nil && p.silent(now)
-		if silent && !p.answered && now-p.opened < freshDial {
-			silent = false // just opened; the peer may not be there yet
+		if silent && (!p.answered || !s.begun) && now-p.opened < freshDial {
+			// Just opened: the peer may not be there yet, or its first large
+			// packet, or this side's, is on its way for the fourth time
+			// (relayproto.LargePacket). On another socket that would begin anew.
+			silent = false
 		}
 		if wanted && silent && p.suspect == never {
 			s.observe(now, "suspect", p.slot, p.silence(now) <= p.limit())

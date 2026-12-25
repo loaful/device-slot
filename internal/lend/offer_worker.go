@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -295,7 +296,9 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		}
 	}
 
-	ws, err := DialClaimOffer(waitCtx, sec, wc.now(), wc.HTTPClient)
+	// The answer to a claimer is a large packet. No claimer waits yet.
+	padding := http.Header{"X-Padding": {strings.Repeat("0", relayproto.LargePacket)}}
+	ws, err := dialClaimOffer(waitCtx, sec, wc.now(), wc.HTTPClient, padding)
 	if err != nil {
 		return WorkerResult{}, offerEnd(err)
 	}

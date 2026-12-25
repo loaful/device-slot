@@ -92,14 +92,31 @@ func OverdueAfter(took time.Duration) time.Duration {
 }
 
 // Prove pings ws, which somebody must read, and calls proven once the broker's
-// end answers.
+// end answers. It returns pingAlone after the ping has gone out, so that it does
+// not share a packet with what is written next: that may be a large one, which
+// gets lost and says nothing about the socket (LargePacket).
 func Prove(ctx context.Context, ws *websocket.Conn, proven func()) {
+	began := make(chan struct{})
 	go func() {
+		close(began)
 		if ws.Ping(ctx) == nil {
 			proven()
 		}
 	}()
+	<-began
+	time.Sleep(pingAlone)
 }
+
+// pingAlone is enough for whoever passes the ping on to take it by itself.
+const pingAlone = 3 * time.Millisecond
+
+// LargePacket is more than one TCP segment carries. Some ways to the broker lose
+// every full segment without a word (a tunnel with a smaller MTU). TCP finds
+// out after it has sent the first one again three times, 1.4 s, and sends
+// smaller ones on that connection from then on. So a side that knows that it
+// will have to send much on a connection sends this much of nothing as soon as
+// it can, while it has nothing else to wait for.
+const LargePacket = 1500
 
 // WithAsked returns a context whose request calls asked when it goes out on its
 // connection: from then on the broker may have it.

@@ -1,8 +1,15 @@
 package relayproto
 
 import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 // When a request without an answer is made again depends on what the broker
@@ -62,5 +69,51 @@ func TestAnAnswerIsNewsToWhoeverWaits(t *testing.T) {
 	case <-news:
 	case <-time.After(time.Second):
 		t.Fatal("an answer was no news")
+	}
+}
+
+type writeTimes struct {
+	net.Conn
+	last *atomic.Int64
+}
+
+func (c writeTimes) Write(b []byte) (int, error) {
+	c.last.Store(time.Now().UnixNano())
+	return c.Conn.Write(b)
+}
+
+// Whoever passes a new socket's ping on must have taken it before the next
+// packet comes: a large one that is lost would take the ping with it, and the
+// socket would count as quiet.
+func TestTheProofGoesAheadByItself(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		_, _, _ = ws.Read(r.Context())
+		_ = ws.CloseNow()
+	}))
+	defer srv.Close()
+	var last atomic.Int64
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := new(net.Dialer).DialContext(ctx, network, addr)
+		return writeTimes{c, &last}, err
+	}}}
+	var ahead time.Duration
+	for range 5 { // a busy machine may hold the ping up
+		ws, _, err := websocket.Dial(t.Context(), srv.URL, &websocket.DialOptions{HTTPClient: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		last.Store(0)
+		Prove(t.Context(), ws, func() {})
+		if at := last.Load(); at != 0 {
+			ahead = max(ahead, time.Since(time.Unix(0, at)))
+		}
+		_ = ws.CloseNow()
+	}
+	if ahead < pingAlone/2 {
+		t.Errorf("the ping was %v ahead of what follows, want about %v", ahead, pingAlone)
 	}
 }

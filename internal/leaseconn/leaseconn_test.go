@@ -117,12 +117,15 @@ func startBroker(t *testing.T) (string, *stallable) {
 // stallable is the TCP path to the broker. While stall is set nothing passes.
 // delay is one way of one side, connect what a new connection costs beside the
 // round trips on it. Bytes in flight are not limited: the delay is no window.
+// large is how late the first large packet of a connection to the broker comes,
+// with all that follows it: TCP sends it four times before it is small enough.
 type stallable struct {
 	net.Listener
 	to             string
 	stall          atomic.Bool
 	cut            atomic.Bool // connections end, new ones are refused
 	delay, connect atomic.Int64
+	large          atomic.Int64
 }
 
 func (s *stallable) serve() {
@@ -138,8 +141,8 @@ func (s *stallable) serve() {
 				_ = in.Close()
 				return
 			}
-			go s.pipe(out, in)
-			s.pipe(in, out)
+			go s.pipe(out, in, true)
+			s.pipe(in, out, false)
 		}()
 	}
 }
@@ -149,7 +152,7 @@ type late struct {
 	b  []byte
 }
 
-func (s *stallable) pipe(dst, src net.Conn) {
+func (s *stallable) pipe(dst, src net.Conn, up bool) {
 	defer src.Close()
 	q := make(chan late, 64)
 	go func() {
@@ -172,7 +175,12 @@ func (s *stallable) pipe(dst, src net.Conn) {
 		buf := make([]byte, 16<<10)
 		n, err := src.Read(buf)
 		if n > 0 {
-			q <- late{time.Now().Add(time.Duration(s.delay.Load())), buf[:n]}
+			at := time.Now().Add(time.Duration(s.delay.Load()))
+			if up && n > 1350 {
+				up = false // the next ones are smaller
+				at = at.Add(time.Duration(s.large.Load()))
+			}
+			q <- late{at, buf[:n]}
 		}
 		if err != nil {
 			return

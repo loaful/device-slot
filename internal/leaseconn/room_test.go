@@ -319,3 +319,25 @@ func TestALateInteractiveSocketHoldsUpNoOtherConnection(t *testing.T) {
 		t.Errorf("the lease was made %v after the Host's interactive socket", took-after)
 	}
 }
+
+// On a way that loses full TCP segments, the first large packet of every
+// connection comes 1.4 s late, and all behind it. Both sides go through that at
+// the same time, not one after the other.
+func TestAStartWaitsOnceForLostLargePackets(t *testing.T) {
+	t.Parallel()
+	const held = 1400 * time.Millisecond
+	var took time.Duration
+	for range 3 { // a busy machine may pass a ping on together with a large packet
+		p := newPair(t, lend.TransportRelay, nil)
+		p.net.delay.Store(int64(40 * time.Millisecond))
+		p.net.large.Store(int64(held))
+		start := time.Now()
+		p.caller.UseRoom()
+		p.host.UseRoom()
+		p.connect(t)
+		if took = time.Since(start); took < 2*held {
+			return
+		}
+	}
+	t.Errorf("the lease took %v: it waited for %v more than once", took, held)
+}

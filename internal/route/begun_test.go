@@ -190,3 +190,41 @@ func TestTheHandshakeOutlivesTheRoomThatIsLeft(t *testing.T) {
 		}
 	}
 }
+
+// While a lease is being made, the first large packet on a room socket may come
+// 1.4 s late, and all behind it (relayproto.LargePacket). A socket that answered
+// before is not replaced for that: on the next one it would begin anew. One that
+// stays silent is, and so is a silent one of a lease that was made.
+func TestAStallInTheHandshakeReplacesNoRoomSocket(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		begun bool
+		stall time.Duration
+		again bool
+	}{
+		{"a stall in the handshake", false, 1400 * ms, false},
+		{"a dead way in the handshake", false, 10 * time.Second, true},
+		{"a stall in the lease", true, 1400 * ms, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newSim(t, 1, RelayOnly, 2*ms, 200*ms)
+			for _, e := range s.side {
+				e.sel.begun = c.begun
+				e.sel.UseRoom()
+			}
+			s.command(time.Hour) // somebody waits for answers, as a handshake does
+			s.run(s.dialTime + 400*ms)
+			for _, e := range s.side {
+				if !e.sel.probes[laneSlot(Interactive)].answered {
+					t.Fatalf("no answer before the stall\n%s", s.trace())
+				}
+			}
+			dials := s.dials
+			s.stalled = s.now + c.stall
+			s.run(6 * time.Second)
+			if again := s.dials > dials; again != c.again {
+				t.Errorf("dialed again: %v, want %v\n%s", again, c.again, s.trace())
+			}
+		})
+	}
+}

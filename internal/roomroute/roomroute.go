@@ -35,6 +35,7 @@ type Room struct {
 	client   *http.Client
 	endpoint string // without the lane
 	header   http.Header
+	pad      bool               // send padding on every new socket
 	answers  relayproto.Answers // to the requests of all classes
 }
 
@@ -69,6 +70,9 @@ func New(broker string, transport http.RoundTripper, secret []byte, caller bool)
 	}
 	q := url.Values{"name": {relayproto.RoomName(callerHash, hostHash)}, "role": {role}}
 	return &Room{
+		// The Caller's first flight is large itself. The Host's answer to it is,
+		// too, and would be lost only after that one has come through.
+		pad:      !caller,
 		client:   &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		endpoint: base + "/v1/room?" + q.Encode(),
 		header: http.Header{
@@ -108,6 +112,7 @@ type dial struct {
 	c       route.Class
 	n       uint64
 	deliver func(route.Class, []byte)
+	live    int // requests under way
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -137,12 +142,12 @@ func (d *dial) run() {
 	defer d.cancel()
 	defer func() { d.wait(nil) }()
 	var (
-		tries, live int
-		again       = time.NewTimer(time.Hour) // the next request, or the end of current's proof
+		tries int
+		again = time.NewTimer(time.Hour) // the next request, or the end of current's proof
 	)
 	defer again.Stop()
 	start := func() {
-		tries, live = tries+1, live+1
+		tries, d.live = tries+1, d.live+1
 		d.lastAsked.Store(0)
 		go d.request()
 	}
@@ -152,7 +157,7 @@ func (d *dial) run() {
 			return
 		}
 		cur := d.current.Load()
-		if live == 0 && d.waiting == nil && (cur == nil || cur.proven.Load()) {
+		if d.live == 0 && d.waiting == nil && (cur == nil || cur.proven.Load()) {
 			if cur == nil {
 				d.sel.RoomFailed(d.c, d.n)
 			}
@@ -188,10 +193,10 @@ func (d *dial) run() {
 				start()
 			}
 		case o := <-d.outcomes:
-			live--
+			d.live--
 			if o.ws != nil {
 				d.open(o, tries)
-			} else if cur := d.current.Load(); !o.refused && tries < maxTries && (live > 0 || cur != nil && !cur.proven.Load()) {
+			} else if cur := d.current.Load(); !o.refused && tries < maxTries && (d.live > 0 || cur != nil && !cur.proven.Load()) {
 				start() // the others may be lost as well
 			}
 		}
@@ -215,6 +220,11 @@ func (d *dial) seat() bool {
 			_ = cur.Close()
 		}
 		return true
+	}
+	if over && d.live == 0 {
+		d.sel.RoomClosed(d.c, cur)
+		_ = cur.Close()
+		return false
 	}
 	if over {
 		// Most likely the room gave the seat to a later request of this dial.
@@ -275,18 +285,18 @@ func (d *dial) request() {
 // faster. Then the room closes it now, and no ping is answered.
 func (d *dial) open(o outcome, try int) {
 	o.ws.SetReadLimit(readLimit)
-	s := &socket{ws: o.ws, dial: d, try: try, until: time.Now().Add(relayproto.OverdueAfter(o.took))}
+	s := &socket{ws: o.ws, dial: d, try: try, padded: !d.room.pad, until: time.Now().Add(relayproto.OverdueAfter(o.took))}
 	s.ctx, s.end = context.WithCancel(context.Background())
+	relayproto.Prove(s.ctx, s.ws, func() {
+		s.proven.Store(true)
+		s.tell()
+	})
 	d.wait(s)
 	if !d.seat() { // before anything is read: the selector ignores other sockets
 		return
 	}
 	time.AfterFunc(time.Until(s.until), s.tell)
 	go s.read()
-	relayproto.Prove(s.ctx, s.ws, func() {
-		s.proven.Store(true)
-		s.tell()
-	})
 }
 
 // socket is one open room socket.
@@ -299,6 +309,7 @@ type socket struct {
 	once sync.Once
 
 	until  time.Time   // when it counts as quiet
+	padded bool        // or needs no padding; only Send knows it
 	proven atomic.Bool // the broker answers on it
 	ended  atomic.Bool // its reader is gone
 }
@@ -328,8 +339,15 @@ func (s *socket) tell() {
 
 // Send leaves it to read to say that the socket ended: only read learns whether
 // the room gave the seat away, and a write may fail before it did.
+//
+// The padding follows the first frame, which is small and which the peer waits
+// for. No key made it, so every peer drops it.
 func (s *socket) Send(frame []byte) error {
 	_ = s.ws.Write(s.ctx, websocket.MessageBinary, frame)
+	if !s.padded {
+		s.padded = true
+		_ = s.ws.Write(s.ctx, websocket.MessageBinary, make([]byte, relayproto.LargePacket))
+	}
 	return nil
 }
 

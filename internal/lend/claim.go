@@ -650,6 +650,10 @@ func claimDialError(role string, resp *http.Response, err error, now time.Time) 
 // only after the broker's ready frame proves the wait is registered, so a
 // published claim link always finds its waiter. It never sends the seed.
 func DialClaimOffer(ctx context.Context, sec *OfferSecret, now time.Time, httpClient *http.Client) (*websocket.Conn, error) {
+	return dialClaimOffer(ctx, sec, now, httpClient, nil)
+}
+
+func dialClaimOffer(ctx context.Context, sec *OfferSecret, now time.Time, httpClient *http.Client, header http.Header) (*websocket.Conn, error) {
 	if sec == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "nil claim offer secret")
 	}
@@ -666,6 +670,7 @@ func DialClaimOffer(ctx context.Context, sec *OfferSecret, now time.Time, httpCl
 	endpoint := wsBase + "/v1/lend?id=" + sec.Offer.RID + "&role=" + relayproto.RoleOffer + "&exp=" + strconv.FormatInt(sec.Offer.ExpiresAtUnix, 10)
 	ws, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
 		HTTPClient:      NoRedirectHTTPClient(httpClient),
+		HTTPHeader:      header,
 		CompressionMode: websocket.CompressionDisabled,
 	})
 	if err != nil {
