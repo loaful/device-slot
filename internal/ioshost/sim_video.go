@@ -85,6 +85,7 @@ type simEncoder struct {
 func (e *simEncoder) Next() (screen.EncodedFrame, error) {
 	f, err := e.frames.next()
 	if err != nil {
+		e.Close() // all that it said is there once it is gone
 		return f, fmt.Errorf("sim-video: %w: %s", err, e.p.Stderr())
 	}
 	e.pace.took()

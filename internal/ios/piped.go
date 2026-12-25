@@ -76,7 +76,8 @@ func StartPiped(t *ProcessTracker, path string, args, env []string) (*Piped, err
 // Done is closed when the process has ended.
 func (p *Piped) Done() <-chan struct{} { return p.proc.done }
 
-// Signal sends sig to the process itself, never to another once it has ended.
+// Signal sends sig to the process itself, and nothing once it is known to have
+// ended (os.Process.Signal, with the instant that go.dev/issue/13987 leaves).
 func (p *Piped) Signal(sig os.Signal) { _ = p.cmd.Process.Signal(sig) }
 
 // Close kills the process with its group and returns when it is gone. A read of
@@ -95,7 +96,8 @@ func (p *Piped) Close() {
 	<-p.proc.done
 }
 
-// Stderr is the end of what the process said, for the Host's audit log.
+// Stderr is the end of what the process said, for the Host's audit log. It may
+// miss the last words before Done.
 func (p *Piped) Stderr() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
