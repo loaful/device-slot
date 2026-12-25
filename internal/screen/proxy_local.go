@@ -577,6 +577,15 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					// owed by it.
 					l.offered, l.consumed, l.awaitKey, l.progressAt = p.rxSeq, p.rxSeq, false, p.nowFn()
 					l.discards, l.reported, l.silent = nil, 0, false
+					// Nor was it told of a geometry that came after its hello.
+					l.mu.Lock()
+					missed := l.epoch != p.hello.Epoch
+					l.epoch = p.hello.Epoch
+					l.mu.Unlock()
+					if missed {
+						raw, _ := json.Marshal(p.hello)
+						l.enqueueLocked(RawRecord{Type: RecordHello, Body: raw})
+					}
 				}
 				p.streamSubs[l] = struct{}{}
 				p.muxMu.Unlock()

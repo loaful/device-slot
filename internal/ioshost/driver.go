@@ -55,7 +55,7 @@ type WDAStartRequest struct {
 type WDAHandle struct {
 	// Source serves MJPEG frames and typed input commands (typically *wda.Client).
 	Source screen.WDA
-	// Video makes H.264 of the device's screen, nil: the picture is Source's.
+	// Video makes H.264 of the device's screen, nil: there is no encoder for it.
 	Video screen.VideoSource
 	// SessionID is the host-created WDA session ID.
 	SessionID string

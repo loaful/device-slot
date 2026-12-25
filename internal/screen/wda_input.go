@@ -138,6 +138,10 @@ func (in *wdaInput) submit(ctx context.Context, client, lastID uint64, msg Input
 	if win.Width <= 0 || win.Height <= 0 {
 		win = wda.WindowSize{Width: int(at.w), Height: int(at.h)}
 	}
+	if (win.Width-win.Height)*(int(at.w)-int(at.h)) < 0 {
+		// The device was turned, and WebDriverAgent has not told the new size yet.
+		win.Width, win.Height = win.Height, win.Width
+	}
 	if win.Width <= 0 || win.Height <= 0 {
 		return reply(AckMessage{ID: msg.ID, OK: false, Code: envelope.CodeSlotOffline, Message: "WDA window dimensions unavailable"})
 	}

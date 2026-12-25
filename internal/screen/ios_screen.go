@@ -153,6 +153,9 @@ func NewIOSHostScreen(cfg IOSScreenConfig) (*HostScreen, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &iosSource{cfg: cfg, ctx: ctx, cancel: cancel, input: newWDAInput(ctx, cfg)}
 	s.cfg.Window, s.cfg.onTurn = s.input.win, s.input.refresh
+	if cfg.Video == nil {
+		s.giveUp(&VideoError{Reason: FallbackVideoMissing})
+	}
 	return &HostScreen{src: s}, nil
 }
 
@@ -160,7 +163,7 @@ func NewIOSHostScreen(cfg IOSScreenConfig) (*HostScreen, error) {
 func (s *iosSource) h264() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cfg.Video != nil && s.fallback == nil
+	return s.fallback == nil
 }
 
 // giveUp makes every later capture MJPEG.

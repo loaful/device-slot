@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -138,7 +139,6 @@ func TestIOSScreenIsH264WithInputOverWDA(t *testing.T) {
 	}
 	src.mu.Lock()
 	tap := src.actions[0][0]
-	src.win = wda.WindowSize{Width: 650, Height: 390}
 	src.mu.Unlock()
 	if tap.X != 195 || tap.Y != 325 {
 		t.Fatalf("the tap in the middle went to %v,%v", tap.X, tap.Y)
@@ -151,6 +151,16 @@ func TestIOSScreenIsH264WithInputOverWDA(t *testing.T) {
 	}
 	if ack := lc.input(screen.InputMessage{ID: 2, Op: "tap", X: 60, Y: 100, Width: 120, Height: 200, Epoch: h.Epoch, StreamGen: "1"}); ack.Code != envelope.CodeSuperseded {
 		t.Fatalf("a tap on the picture before the turn: %+v", ack)
+	}
+	// WebDriverAgent still tells the size from before the turn.
+	if ack := lc.input(screen.InputMessage{ID: 3, Op: "tap", X: 100, Y: 60, Width: 200, Height: 120, Epoch: gh.Epoch, StreamGen: "1"}); !ack.OK {
+		t.Fatalf("a tap after the turn: %+v", ack)
+	}
+	src.mu.Lock()
+	tap = src.actions[1][0]
+	src.mu.Unlock()
+	if tap.X != 325 || tap.Y != 195 {
+		t.Fatalf("after the turn the tap in the middle went to %v,%v", tap.X, tap.Y)
 	}
 	_ = lc.end()
 	src.mu.Lock()
@@ -199,12 +209,18 @@ func TestIOSFallsBackToMJPEG(t *testing.T) {
 		want string
 	}{
 		{"missing", &fakeVideo{fail: &screen.VideoError{Reason: screen.FallbackVideoMissing}}, screen.FallbackVideoMissing},
+		{"none", nil, screen.FallbackVideoMissing},
 		{"start", &fakeVideo{fail: errors.New("exec failed")}, screen.FallbackVideoFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			said := make(chan *screen.VideoError, 4)
-			host := newVideoScreen(t, newFakeMJPEGSource(390, 650), tc.v, func(e *screen.VideoError) { said <- e })
+			var video screen.VideoSource
+			starts := func() int { return 1 }
+			if tc.v != nil {
+				video, starts = tc.v, func() int { return len(tc.v.opts) }
+			}
+			host := newVideoScreen(t, newFakeMJPEGSource(390, 650), video, func(e *screen.VideoError) { said <- e })
 			for _, gen := range []string{"1", "2"} { // it is not tried again
 				lc := serveMJPEGLane(t, host, tunnel.PathDirectLAN)
 				if h := lc.hello(gen); h.Codec != screen.CodecMJPEG || h.Fallback != tc.want {
@@ -218,8 +234,8 @@ func TestIOSFallsBackToMJPEG(t *testing.T) {
 				}
 				_ = lc.end()
 			}
-			if len(said) != 1 || (<-said).Reason != tc.want || len(tc.v.opts) != 1 {
-				t.Fatalf("%d starts, %d words to the Host", len(tc.v.opts), len(said))
+			if len(said) != 1 || (<-said).Reason != tc.want || starts() != 1 {
+				t.Fatalf("%d starts, %d words to the Host", starts(), len(said))
 			}
 		})
 	}
@@ -368,20 +384,36 @@ func TestIOSLocalScreenGoesOnInMJPEG(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() { _, _ = io.Copy(io.Discard, rawOut) }()
-	framed, _ := watch(false)
+	framed, framedDone := watch(false)
+	if rec, err := screen.ReadRawRecord(framed); err != nil || rec.Type != screen.RecordHello {
+		t.Fatalf("the framed watch begins with a record of type %#x, %v", rec.Type, err)
+	}
+	codecs := []string{screen.CodecH264}
 
 	pic := makeTestJPEG(t, 120, 200, 5)
 	close(v.encoder(t, 0).broken)
 	close(v.encoder(t, 1).broken)
-	host.IngestForTest(wda.JPEGFrame{Data: pic})
+	// WebDriverAgent sends its screenshot at the rate it was asked for, also
+	// when nothing has changed.
+	still := make(chan struct{})
+	defer close(still)
+	go func() {
+		for {
+			select {
+			case src.streamCh <- wda.JPEGFrame{Data: pic}:
+				time.Sleep(20 * time.Millisecond)
+			case <-still:
+				return
+			}
+		}
+	}()
 	if err := <-rawDone; envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
 		t.Errorf("the raw watch ended with %v", err)
 	}
-	var codecs []string
 	for jpeg := false; !jpeg; {
 		rec, err := screen.ReadRawRecord(framed)
 		if err != nil {
-			t.Fatalf("the framed watch ended after %v: %v", codecs, err)
+			t.Fatalf("the framed watch ended after %v: %v", codecs, <-framedDone)
 		}
 		switch rec.Type {
 		case screen.RecordHello:
@@ -389,7 +421,7 @@ func TestIOSLocalScreenGoesOnInMJPEG(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if n := len(codecs); n == 0 || codecs[n-1] != h.Codec {
+			if codecs[len(codecs)-1] != h.Codec {
 				codecs = append(codecs, h.Codec)
 			}
 		case screen.RecordVideo:
@@ -424,5 +456,78 @@ func TestIOSLocalScreenGoesOnInMJPEG(t *testing.T) {
 	case <-lanes.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("the lanes outlived the screen")
+	}
+}
+
+// A connection that asks for the picture after the device was turned is told of
+// the new geometry before the first frame of it, also when its own hello is
+// older.
+func TestIOSLocalViewerThatJoinsAfterATurn(t *testing.T) {
+	t.Parallel()
+	v := &fakeVideo{}
+	_, srv := localScreen(t, newVideoScreen(t, newFakeMJPEGSource(390, 650), v, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first, err := screen.Dial(ctx, srv.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	late, err := net.Dial("unix", srv.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer late.Close()
+	_ = late.SetDeadline(time.Now().Add(10 * time.Second))
+	if rec, err := screen.ReadRawRecord(late); err != nil || rec.Type != screen.RecordHello {
+		t.Fatalf("record of type %#x, %v", rec.Type, err)
+	}
+	r, w := io.Pipe()
+	defer r.Close()
+	go func() { _, _ = first.Watch(ctx, w, false, 0) }()
+	enc := v.encoder(t, 0)
+	enc.frames <- keyFrame(200, 120, turnSPS, 2)
+	go func() { // an encoder makes the keyframes that it is asked for
+		for {
+			select {
+			case <-enc.asked:
+				enc.frames <- keyFrame(200, 120, turnSPS, 3)
+			case <-enc.closed:
+				return
+			}
+		}
+	}()
+	for turned := false; !turned; {
+		rec, err := screen.ReadRawRecord(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Type == screen.RecordHello {
+			h, err := screen.DecodeHelloRecord(rec.Body)
+			turned = err == nil && h.Width == 200
+		}
+	}
+	go func() { _, _ = io.Copy(io.Discard, r) }()
+	if err := screen.WriteJSONRecord(late, screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	for width := uint32(120); ; {
+		rec, err := screen.ReadRawRecord(late)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch rec.Type {
+		case screen.RecordHello:
+			h, err := screen.DecodeHelloRecord(rec.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			width = h.Width
+		case screen.RecordVideo:
+			if width != 200 {
+				t.Fatalf("a frame came to a viewer that knows a picture %d wide", width)
+			}
+			return
+		}
 	}
 }
