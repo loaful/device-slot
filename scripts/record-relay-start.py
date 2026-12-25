@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Records how fast a lease starts over the relay, also on a bad line:
-docs/evidence/relay-start.json.
+"""Records how fast a lease starts over the relay, also on a bad line: `startup`
+of docs/evidence/perf-five.json, and with a phone its `field.relay_start`.
 
 Every start is the shipped commands from outside, as in record-relay-setup.py,
 whose bench this uses: `lend offer`, then `borrow claim --hold --transport
 relay`. setup_ms runs from the start of `borrow claim` to its hold envelope.
-All versions share one `broker serve` of v2.4.0. Between a side and the broker
+before is the code this one started from, and after is this one; both sides of a
+lease are of one version. All leases share one `broker serve` of before. Between
+a side and the broker
 is a TCP path with a delay: a round trip between the two sides crosses it four
 times, and a new connection takes two round trips to the broker more, for TCP
 and TLS, before its request goes out.
@@ -29,11 +31,19 @@ After a start that failed, a second `borrow claim` of the same link from another
 state root shows whether the link was burnt: it gave no lease and gives none any
 more. leases_per_link counts the grants in the owner's audit log. requests are
 those that reached the end of the path, of both sides, from `borrow claim` to
-the lease. Medians and maxima are of the starts that did not fail; the time that
-95 of 100 stay within is of all of them, a failed one being over every time.
+the lease, and their median and maximum are of all runs. Medians and maxima of
+times are of the starts that did not fail; the time that 95 of 100 stay within is
+of all of them, a failed one being over every time.
+
+lazy_on_demand is what a lease over the relay does after it began with one
+connection: TestLazyConnections in internal/cli, whole leases over a simulated
+relay of 400 ms. direct_breakdown is a start with `--transport auto --no-stun`
+whose two sides are both on this Mac and meet over its local addresses, with a
+broker 400 ms away. The steps up to claim_open are those that the broker sees,
+and the others those of the Caller's close report, each from the one before.
 
 The part `field` goes through the deployed broker with the phone on this machine,
-the versions in random order. There start_ms runs from the start of `borrow
+v2.4.0 against after in random order. There start_ms runs from the start of `borrow
 claim` to the output of the one read-only adb command it is given, and the steps
 are those of the close report. Just before each start two requests on connections
 of their own, a small and a large one, say what the line does then.
@@ -209,9 +219,9 @@ class Line:
 
 
 class Bench(setup.Bench):
-    async def start(self, binaries, broker, tls):
+    async def start(self, binaries, broker, tls, transport="relay"):
         await super().start({"broker": broker})
-        self.binaries = binaries
+        self.binaries, self.transport = binaries, transport
         self.tls = None
         if tls:
             self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -225,12 +235,12 @@ class Bench(setup.Bench):
         shutil.rmtree(d)
         os.makedirs(d + "/lend", 0o700)
         with open(os.open(d + "/lend/config.json", os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
-            json.dump({"version": 1, "brokers": [url], "transport": "relay"}, f)
+            json.dump({"version": 1, "brokers": [url], "transport": self.transport} | ({"stun": False} if self.transport != "relay" else {}), f)
         return env
 
     async def claim(self, binary, env, link, limit):
         """Runs `borrow claim`; returns the process and its envelope, or None."""
-        p = await asyncio.create_subprocess_exec(binary, "--json", "borrow", "claim", "--hold", "--transport", "relay", env=env, stdin=PIPE, stdout=PIPE,
+        p = await asyncio.create_subprocess_exec(binary, "--json", "borrow", "claim", "--hold", "--transport", self.transport, env=env, stdin=PIPE, stdout=PIPE,
                                                  stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
         p.stdin.write((link + "\n").encode())
         p.stdin.close()
@@ -243,6 +253,17 @@ class Bench(setup.Bench):
         if p and p.returncode is None:
             p.kill()
             await p.wait()
+
+    @staticmethod
+    async def report(own):
+        """What the Caller said of its start, from the Host's history."""
+        for _ in range(100):
+            if os.path.exists(own + "/lend/history.jsonl"):
+                with open(own + "/lend/history.jsonl") as f:
+                    a = json.loads(f.read().splitlines()[-1])["caller_attribution"]
+                return {"negotiate_ms": a["negotiate_ms"]} | a["phases"]
+            await asyncio.sleep(0.05)
+        raise ValueError("no history")
 
     async def lease(self, version, rtt_ms, fault):
         """One start, both sides of the same build."""
@@ -265,12 +286,14 @@ class Bench(setup.Bench):
             took = time.monotonic() - line.t0
             out |= {"requests": sum(line.requests.values()), "faults": line.faults, "asked": line.requests, "steps": line.seen}
             line.bad = False
-            if held and held["ok"] and held["data"].get("path") == "relay":
+            if held and held["ok"] and (held["data"].get("path") == "relay") == (self.transport == "relay"):
                 out["setup_ms"] = round(took * 1000, 1)
                 rel = await asyncio.create_subprocess_exec(binary, "--json", "borrow", "release", "--lease", held["data"]["device_slot_lease"], env=envs[1],
                                                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                 await asyncio.wait_for(rel.wait(), 20)
                 await asyncio.wait_for(claim.wait(), 20)
+                if self.transport != "relay":
+                    out["report"] = await self.report(own)
             else:
                 out["failed"] = str((held or {}).get("error", "no envelope")).replace(line.url, "<broker>")[:300]
                 out["failed_ms"] = round(took * 1000, 1)
@@ -298,7 +321,7 @@ class Bench(setup.Bench):
 
 
 async def starts(a):
-    bench = await Bench().start(dict(b.split("=", 1) for b in a.bin), a.broker, a.tls)
+    bench = await Bench().start(dict(b.split("=", 1) for b in a.bin), a.broker, a.tls, a.transport)
     names = list(bench.binaries)
     try:
         for i in range(a.runs):
@@ -308,14 +331,14 @@ async def starts(a):
         await bench.close()
 
 
-FILE = ROOT + "/docs/evidence/relay-start.json"
-REVS = {"before": "v2.4.0"}
+FILE = ROOT + "/docs/evidence/perf-five.json"
+REVS = {"before": "4b666399c9db3d6a60510664013140e80c94aea7", "released": "v2.4.0"}
 STEPS = [  # of one start at a round trip of 400 ms, as the broker's end of the path sees it
     ("claim_asked", "the claim's request reaches the broker", lambda r: r["claim_asked"][0]),
     ("claim_open", "the broker has paired it with the offer", lambda r: r["claim_open"][0]),
     ("caller_room_asked", "the Caller's first room request reaches the broker", lambda r: r["room-caller_asked"][0]),
     ("host_room_asked", "the Host's first room request reaches the broker", lambda r: r["room-host_asked"][0]),
-    ("room_open", "all six room sockets are open", lambda r: max(r["room-caller_open"] + r["room-host_open"])),
+    ("room_open", "both sides have a room socket", lambda r: max(r["room-caller_open"][0], r["room-host_open"][0])),
 ]
 COVERS = {"claim": ("claim", "unpaired"), "room": ("room-caller", "room-host", "paired")}
 median = lambda v: round(statistics.median(v), 1) if v else None
@@ -343,20 +366,25 @@ def git(*args):
     return subprocess.run(["git", "-C", ROOT, *args], check=True, stdout=subprocess.PIPE).stdout
 
 
-def save(change):
-    """Writes the record with change, without the parts of other code."""
+def save(change, key="startup"):
+    """Writes key of the record with change, without its parts of other code."""
     after = git("log", "-1", "--format=%H", "--", *setup.CODE).decode().strip()
     commits = {v: git("rev-parse", r + "^{commit}").decode().strip() for v, r in REVS.items()} | {"after": after}
-    out = {}
+    whole = {}
     if os.path.exists(FILE):
         with open(FILE) as f:
-            out = json.load(f)
+            whole = json.load(f)
+    out = whole.get(key, {})
     if out.get("commits") != commits:
         out = {"recorder": "python3 -I scripts/record-relay-start.py record", "definitions": " ".join(__doc__.split("\n\n", 1)[1].split("\n\n`rehearse`")[0].split()),
                "commits": commits, "recorded_at": {}}
     change(out)
+    write(whole | {key: out})
+
+
+def write(whole):
     with open(FILE + ".new", "w") as f:
-        f.write(json.dumps(out, indent=1) + "\n")
+        f.write(json.dumps(whole, indent=1) + "\n")
     os.replace(FILE + ".new", FILE)
 
 
@@ -394,9 +422,9 @@ class Built:
             json.dump({"Replace": {file: new}}, f)
         return new + ".json"
 
-    def begin(self, names, runs, benches, rtt, fault="", tls=False):
+    def begin(self, names, runs, benches, rtt, fault="", tls=False, transport="relay"):
         """Runs that many starts of each in turn; the result has them all."""
-        cmd = [sys.executable, "-I", os.path.abspath(__file__), "starts", "--broker", self.dir + "/before", "--rtt", str(rtt), "--fault", fault]
+        cmd = [sys.executable, "-I", os.path.abspath(__file__), "starts", "--broker", self.dir + "/before", "--rtt", str(rtt), "--fault", fault, "--transport", transport]
         for v in names:
             cmd += ["--bin", "%s=%s/%s" % (v, self.dir, v + "-tls" if tls else v)]
         if tls:
@@ -436,8 +464,8 @@ def record_calm(built, a):
             ok = [r for r in rs if "setup_ms" in r]
             step[v + "_ms_median"] = median([of(r["steps"]) if of else r["setup_ms"] for r in ok])
         steps.append(step)
-    calm = [{"rtt_ms": rtt} | {v: summary(rs) for v, rs in vs.items()} for rtt, vs in rows.items()]
-    return lambda out: out.update(steps=steps, calm=calm)
+    calm = {"calm_%dms" % rtt: {v: summary(rs) for v, rs in vs.items()} for rtt, vs in rows.items()}
+    return lambda out: out.update(calm, steps=steps)
 
 
 def record_bad(built, a):
@@ -463,6 +491,36 @@ def record_slow(built, a):
     waits = [built.begin([v], n, n, 100, "slow") for v, n in (("after", 12), ("before", 4))]
     after, before = waits[0]()["after"], waits[1]()["before"]
     return lambda out: out.update(slow_broker={"answer_ms": SLOW_S * 1000, "rtt_ms": 100} | summary(after) | {"before": summary(before)})
+
+
+def record_lazy(built, a):
+    """Whole leases that open the screen, or push a file, after they began."""
+    with tempfile.TemporaryDirectory(prefix="ds-lazy-") as d:
+        subprocess.run(["go", "test", "-count=1", "-run", "^TestLazyConnections$", "./internal/cli"], cwd=ROOT, env=os.environ | {"DEVICE_SLOT_EVIDENCE_DIR": d}, check=True)
+        with open(d + "/lazy.json") as f:
+            got = json.load(f)
+    return lambda out: out.update(lazy_on_demand=got)
+
+
+DIRECT_STEPS = [  # each from the one before, for the Caller
+    ("claim_asked", "the claim's request reaches the broker", lambda r: r["steps"]["claim_asked"][0]),
+    ("claim_open", "the broker has paired it with the offer", lambda r: r["steps"]["claim_open"][0] - r["steps"]["claim_asked"][0]),
+    ("granted", "the claim's TLS session, the request and the Grant", lambda r: r["setup_ms"] - r["report"]["negotiate_ms"] - r["steps"]["claim_open"][0]),
+    ("gathered", "the Caller has its local addresses", lambda r: r["report"].get("gather_ms", 0)),
+    ("candidates", "the Host's addresses arrive through the claim's channel", lambda r: r["report"]["first_remote_wave_ms"] - r["report"].get("gather_ms", 0)),
+    ("pair", "a pair of addresses answers", lambda r: r["report"]["ice_selected_ms"] - r["report"]["first_remote_wave_ms"]),
+    ("quic", "the lease's first connection", lambda r: r["report"].get("quic_ms", 0)),
+    ("commit", "Hello and its answer", lambda r: r["report"].get("commit_ms", 0)),
+]
+
+
+def record_direct(built, a):
+    rows = built.begin(["before", "after"], 20, 2, 400, transport="auto")()
+    steps = []
+    for name, what, of in DIRECT_STEPS:
+        steps.append({"step": name, "what": what} | {v + "_ms_median": median([of(r) for r in rs if "report" in r]) for v, rs in rows.items()})
+    got = {v: summary(rs) for v, rs in rows.items()}
+    return lambda out: out.update(direct_breakdown={"runs": len(rows["after"]), "broker_rtt_ms": 400} | got | {"steps": steps})
 
 
 async def probe_line(url):
@@ -550,17 +608,31 @@ async def field_start(binary, sides, base, url, serial, limit=200):
         try:
             with open(own + "/leases/" + serial + ".json") as f:
                 worker = json.load(f).get("pid")
-        except (OSError, ValueError):
-            pass
-        for i in range(200):
-            if not worker:
-                break
-            try:
-                os.kill(worker, 0 if i % 100 else (signal.SIGTERM if i == 0 else signal.SIGKILL))
-            except OSError:
-                break
-            await asyncio.sleep(0.05)
+        except FileNotFoundError:
+            pass  # no lease: nothing holds the phone
+        except (OSError, ValueError) as err:
+            raise Held("the lease cannot be read: " + type(err).__name__) from None
+        if worker:
+            await end_worker(worker)
     return out
+
+
+class Held(Exception):
+    """A lease may still hold the phone, so no other start may begin."""
+
+
+async def end_worker(pid):
+    """Ends the lease's worker: 5 s after it was asked to, it is killed."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for i in range(100):
+            try:
+                os.kill(pid, 0 if i else sig)
+            except ProcessLookupError:
+                return
+            except OSError as err:
+                raise Held("the worker cannot be ended: " + type(err).__name__) from None
+            await asyncio.sleep(0.05)
+    raise Held("the worker outlives SIGKILL")
 
 
 async def rehearse(a):
@@ -585,23 +657,27 @@ def record_field(built, a):
     missing then is not recorded."""
     with open(os.path.expanduser("~/.device-slot/lend/config.json")) as f:
         url = json.load(f)["brokers"][0]
-    phones = [l.split()[0] for l in subprocess.run(["adb", "devices"], check=True, stdout=subprocess.PIPE, text=True).stdout.splitlines()[1:]
-              if l.endswith("\tdevice") and not l.startswith("emulator-")]
+    devices = subprocess.run([sys.executable, "-I", ROOT + "/scripts/adb-socket.py", "devices", "-l"], check=True, stdout=subprocess.PIPE, text=True).stdout
+    phones = [l.split()[0] for l in devices.splitlines()[1:] if l.split()[1:2] == ["device"] and not l.startswith("emulator-")]
     if len(phones) != 1:
         sys.exit("%d phones are connected, want one" % len(phones))
-    order = ["before", "after"] * a.field_runs
+    builds = {"before": "released", "after": "after"}
+    order = list(builds) * a.field_runs
     random.SystemRandom().shuffle(order)
-    rows, end = [], time.monotonic() + a.minutes * 60
+    rows, end, held = [], time.monotonic() + a.minutes * 60, None
     base = tempfile.mkdtemp(prefix="ds-field-", dir="/tmp")
     try:
         for v in order:
             if time.monotonic() > end:
                 break
-            rows.append({"version": v, "at_s": round(time.monotonic() - end + a.minutes * 60, 1)} | asyncio.run(field_start(built.dir + "/" + v, {"owner": dict(os.environ), "caller": dict(os.environ)}, base, url, phones[0], end + 120 - time.monotonic())))
+            rows.append({"version": v, "at_s": round(time.monotonic() - end + a.minutes * 60, 1)} | asyncio.run(field_start(built.dir + "/" + builds[v], {"owner": dict(os.environ), "caller": dict(os.environ)}, base, url, phones[0], end + 120 - time.monotonic())))
             print(json.dumps(rows[-1]), file=sys.stderr, flush=True)
-    finally:
+    except Held as err:  # its state stays: it says who holds the phone
+        held = str(err)
+        print("STOP: %s; the lease's state is in %s" % (held, base), file=sys.stderr)
+    else:
         shutil.rmtree(base, ignore_errors=True)
-    field = {"broker": "deployed", "command": "adb shell getprop ro.build.version.sdk"}
+    field = {"broker": "deployed", "command": "adb shell getprop ro.build.version.sdk"} | ({"stopped_because": held} if held else {})
     for v in ("before", "after"):
         mine = [r for r in rows if r["version"] == v]
         steps = [r["steps"] for r in mine if "steps" in r and "start_ms" in r]
@@ -610,10 +686,10 @@ def record_field(built, a):
     field["line"] = {"what": "one round trip on a fresh connection just before each start, with a request of 1000 and one of 2000 bytes; null is none within 10 s"}
     field["line"] |= {k + "_median": median([l[k] for l in asked if l[k] is not None]) for k in ("small_ms", "large_ms")}
     field["line"]["large_1_s_later"] = sum(None not in l.values() and l["large_ms"] - l["small_ms"] > 1000 for l in asked)
-    return lambda out: out.update(field=field | {"starts": rows})
+    return lambda out: out.update(field | {"starts": rows})
 
 
-PARTS = {"calm": record_calm, "bad": record_bad, "slow": record_slow, "field": record_field}
+PARTS = {"calm": record_calm, "bad": record_bad, "slow": record_slow, "lazy": record_lazy, "direct": record_direct, "field": record_field}
 
 
 def record(a):
@@ -625,10 +701,22 @@ def record(a):
             def both(out):
                 change(out)
                 out["recorded_at"][part] = now()
-            save(both)
+            if part == "field":
+                save_field(both)
+            else:
+                save(both)
             print(part, "is recorded", file=sys.stderr)
     finally:
         built.close()
+
+
+def save_field(change):
+    """The phone's part lies beside those of the same session."""
+    with open(FILE) as f:
+        whole = json.load(f)
+    row = {"commits": {"before": git("rev-parse", "v2.4.0^{commit}").decode().strip(), "after": git("rev-parse", "HEAD").decode().strip()}, "recorded_at": {}}
+    change(row)
+    write(whole | {"field": whole.get("field", {}) | {"baseline": "v2.4.0", "relay_start": row}})
 
 
 def gate(a):
@@ -636,7 +724,9 @@ def gate(a):
         sys.exit("the gate runs on a commit: the tree is not clean")
     commit, start = git("rev-parse", "HEAD").decode().strip(), time.monotonic()
     code = subprocess.run(["make", "gate"], cwd=ROOT).returncode
-    save(lambda out: out.update(gate={"command": "make gate", "commit": commit, "exit": code, "took_s": round(time.monotonic() - start), "at": now()}))
+    with open(FILE) as f:
+        whole = json.load(f)
+    write(whole | {"gate": {"command": "make gate", "commit": commit, "exit": code, "took_s": round(time.monotonic() - start), "at": now()}})
     sys.exit(code)
 
 
@@ -657,6 +747,7 @@ def main():
     s.add_argument("--bin", action="append", required=True, help="version=path")
     s.add_argument("--broker", required=True, help="the binary that serves the broker")
     s.add_argument("--rtt", type=int, default=400)
+    s.add_argument("--transport", default="relay", choices=["relay", "auto"])
     s.add_argument("--runs", type=int, default=5)
     s.add_argument("--fault", default="", choices=["", "no-answer", "silent", "cut", "slow"])
     s.add_argument("--tls", default="", help="a directory with tls.crt and tls.key, made if they are missing")
