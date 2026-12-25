@@ -137,19 +137,27 @@ func TestBrokerTransportKeepsNoConnection(t *testing.T) {
 // certificate that does not hold is no accident.
 func TestBrokerDialMakesACutConnectionAgain(t *testing.T) {
 	addr, cfg := tlsServer(t)
+	cutter, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cutter.Close()
+	go func() {
+		for {
+			c, err := cutter.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Read(make([]byte, 1))
+			_ = c.Close()
+		}
+	}()
 	var dials atomic.Int32
 	cut := func(ctx context.Context, network, a string) (net.Conn, error) {
-		conn, err := realDial(ctx, network, a)
-		if err == nil && dials.Add(1) <= 2 {
-			c, far := net.Pipe()
-			_ = conn.Close()
-			go func() {
-				_, _ = far.Read(make([]byte, 1))
-				_ = far.Close()
-			}()
-			return c, nil
+		if dials.Add(1) <= 2 {
+			a = cutter.Addr().String()
 		}
-		return conn, err
+		return realDial(ctx, network, a)
 	}
 	start := time.Now()
 	conn, err := (&brokerDialer{cfg: cfg, hedgeDelay: brokerHedgeDelay, dial: cut}).dialTLS(t.Context(), "tcp", addr)
