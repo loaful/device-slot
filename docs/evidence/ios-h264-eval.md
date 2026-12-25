@@ -71,9 +71,10 @@ What the streams contain:
 - None has B-frames, and ffmpeg decoded every picture of every run without an
   error.
 
-DeviceKit sent 2.2 Mbit/s where 4 were asked, and 0.6 where 1 was, because it stamps
-the pictures as if all 60 a second came. Each picture has the size that the asked
-bitrate allows at the asked rate (8.1 and 2.0 KiB), and only 33 to 35 come.
+DeviceKit sent 2.2 Mbit/s where 4 were asked, and 0.6 where 1 was. In its source it
+stamps the pictures as if all 60 a second came. The sizes fit that: 4 Mbit/s are
+8.1 KiB a picture at 60 a second and 16.3 at the 30 of its defaults, 1 Mbit/s is
+2.0, and only 33 to 35 pictures come.
 
 What holds DeviceKit back is the work in the runner, not the screenshots. Its own
 `/mjpeg` sent 53.3 pictures a second (median of 3 runs) at full size, where 0.0.18
@@ -93,7 +94,9 @@ with ffmpeg's `h264_videotoolbox` (hardware only, no B-frames, medians of 4 runs
 
 The work is the time of the whole ffmpeg run, with its start and the decoding of
 the JPEGs, divided by the pictures. It is throughput on files. What a live encoder
-adds in latency was not measured.
+adds in latency was not measured. ffmpeg only stood in for an encoder here.
+device-slot is built without cgo, so it cannot call VideoToolbox itself and would
+need a helper process. Which one was not looked at.
 
 ## How the frames are made
 
@@ -192,6 +195,9 @@ be settled before anything is bundled.
 
 - No phone was touched. What is said about phones comes from the source, and a
   phone's screenshots may come at another rate than a simulator's.
+- While `/h264` ran, the DeviceKit runner logged an error for its pictures,
+  `CVPixelBufferCreate returned err -6680`. What it costs was not determined, so
+  0.0.18 may be faster on an older iOS than on 27.0.
 - No H.264 source was put behind device-slot's screen session, relay or page. The
   gain on a lease is therefore not measured.
 - On a Mac under very heavy load, before the rounds, the first `/h264` request once
