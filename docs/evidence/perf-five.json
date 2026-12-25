@@ -852,5 +852,11 @@
   "devicekit_h264_commit": "015f93b937af1f6def794f602ed2c569555bab53",
   "environment": "Apple M5 Pro, macOS (Darwin 27.3), Xcode 27.0 (27A5209h), iPhone 17 simulator with iOS 27.0 (24A5370g), throwaway device set, shared Mac, each round begun at 55 percent idle or more",
   "document": "docs/evidence/ios-h264-eval.md"
+ },
+ "field": {
+  "measured": false,
+  "baseline": "v2.4.0",
+  "deferred_reason": "Amendment r2 of 2026-12-25: one phone session and one full make gate run at the end of OWL-135 (ds-ios-h264), before v3.0.0. Nothing here was measured on a phone.",
+  "recorder": "python3 -I scripts/record-phone.py record"
  }
 }
