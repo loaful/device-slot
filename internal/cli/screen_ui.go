@@ -39,9 +39,9 @@ func screenUIVerb(program string) *registry.Verb {
 			registry.Flag{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "one-command local launch: lease TTL (1s..4h)"},
 			registry.Flag{Name: "wait", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxWait, Help: "one-command local launch: bounded wait for a free slot"},
 			registry.Flag{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: string(screen.RightsInteract), Help: "one-command local launch: rights (view, interact, or debug)"},
-			registry.Flag{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "one-command local launch: Android H.264 max video dimension (<= 1920)"},
-			registry.Flag{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "one-command local launch: Android H.264 max video FPS (<= 60)"},
-			registry.Flag{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "one-command local launch: Android H.264 video bit rate bps (<= 8000000)"},
+			registry.Flag{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "one-command local launch: H.264 max video dimension (<= 1920)"},
+			registry.Flag{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "one-command local launch: H.264 max video FPS (<= 60)"},
+			registry.Flag{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "one-command local launch: H.264 video bit rate bps (<= 8000000)"},
 		),
 		Guardrails: []string{
 			"binds only tcp4 127.0.0.1:0 for this process; a single-use #boot= fragment (never in argv) becomes an in-memory session token",

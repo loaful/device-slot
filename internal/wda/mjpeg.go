@@ -2,6 +2,7 @@ package wda
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -297,56 +298,109 @@ func IsValidJPEG(data []byte) bool {
 }
 
 // ParseJPEGDimensions extracts pixel (width, height) from a baseline (SOF0) or
-// progressive (SOF2) JPEG header in pure Go with zero allocations (spec §6).
+// progressive (SOF2) JPEG header in pure Go with zero allocations (spec §6), of
+// the picture as it is shown: iOS stores every screenshot as on an upright device
+// and says in the EXIF segment how to turn it.
 func ParseJPEGDimensions(data []byte) (width, height uint32, ok bool) {
+	width, height, orientation, ok := parseJPEG(data)
+	if orientation > 4 {
+		width, height = height, width
+	}
+	return width, height, ok
+}
+
+// JPEGOrientation is the EXIF orientation of a JPEG, 1 (as it is stored) to 8.
+func JPEGOrientation(data []byte) int {
+	_, _, orientation, _ := parseJPEG(data)
+	return orientation
+}
+
+func parseJPEG(data []byte) (width, height uint32, orientation int, ok bool) {
+	orientation = 1
 	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-		return 0, 0, false
+		return 0, 0, orientation, false
 	}
 	i := 2
 	for i < len(data) {
 		// Find marker prefix 0xFF (skip padding 0xFF bytes).
 		if data[i] != 0xFF {
-			return 0, 0, false
+			return 0, 0, orientation, false
 		}
 		for i < len(data) && data[i] == 0xFF {
 			i++
 		}
 		if i >= len(data) {
-			return 0, 0, false
+			return 0, 0, orientation, false
 		}
 		marker := data[i]
 		i++
 		// Standalone markers without length: SOI, EOI, RST0..RST7, TEM.
 		if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
 			if marker == 0xD9 {
-				return 0, 0, false
+				return 0, 0, orientation, false
 			}
 			continue
 		}
 		// Start of scan: compressed data follows, no more SOF markers.
 		if marker == 0xDA {
-			return 0, 0, false
+			return 0, 0, orientation, false
 		}
 		if i+2 > len(data) {
-			return 0, 0, false
+			return 0, 0, orientation, false
 		}
 		segLen := int(binary.BigEndian.Uint16(data[i : i+2]))
 		if segLen < 2 || i+segLen > len(data) {
-			return 0, 0, false
+			return 0, 0, orientation, false
 		}
 		// SOF0 (0xC0) baseline DCT, SOF1 (0xC1) extended sequential, SOF2 (0xC2) progressive DCT.
 		if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 {
 			if segLen < 7 {
-				return 0, 0, false
+				return 0, 0, orientation, false
 			}
 			h := uint32(binary.BigEndian.Uint16(data[i+3 : i+5]))
 			w := uint32(binary.BigEndian.Uint16(data[i+5 : i+7]))
 			if w == 0 || h == 0 {
-				return 0, 0, false
+				return 0, 0, orientation, false
 			}
-			return w, h, true
+			return w, h, orientation, true
+		}
+		if marker == 0xE1 {
+			if o := exifOrientation(data[i+2 : i+segLen]); o != 0 {
+				orientation = o
+			}
 		}
 		i += segLen
 	}
-	return 0, 0, false
+	return 0, 0, orientation, false
+}
+
+// exifOrientation reads tag 0x0112 of the first directory of an EXIF segment, 0
+// when there is none.
+func exifOrientation(seg []byte) int {
+	tiff, isEXIF := bytes.CutPrefix(seg, []byte("Exif\x00\x00"))
+	if !isEXIF || len(tiff) < 8 {
+		return 0
+	}
+	var order binary.ByteOrder = binary.BigEndian
+	if tiff[0] == 'I' {
+		order = binary.LittleEndian
+	}
+	at := uint64(order.Uint32(tiff[4:]))
+	if at+2 > uint64(len(tiff)) {
+		return 0
+	}
+	entries := tiff[at+2:]
+	for range order.Uint16(tiff[at:]) {
+		if len(entries) < 12 {
+			return 0
+		}
+		if order.Uint16(entries) == 0x0112 {
+			if o := int(order.Uint16(entries[8:])); o >= 1 && o <= 8 {
+				return o
+			}
+			return 0
+		}
+		entries = entries[12:]
+	}
+	return 0
 }

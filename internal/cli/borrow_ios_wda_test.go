@@ -26,6 +26,7 @@ import (
 	"github.com/loaful/device-slot/internal/ioshost"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/registry"
+	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/tunnel"
 	"github.com/loaful/device-slot/internal/wda"
 )
@@ -55,6 +56,18 @@ func (b *syncBuf) String() string {
 //   - Case 2 (require_screen=false, e.g. `--rights debug --hold`): post-Commit
 //     WDA verification failure ends ONLY the screen; `ios info` stays alive and
 //     succeeds until `borrow release`.
+//
+// askedVideo is an encoder that only says what it was asked for, so the screen
+// goes on in MJPEG.
+type askedVideo chan screen.EncoderOptions
+
+func (askedVideo) Pairs() bool { return true }
+
+func (v askedVideo) Start(_ context.Context, opt screen.EncoderOptions) (screen.VideoEncoder, error) {
+	v <- opt
+	return nil, &screen.VideoError{Reason: screen.FallbackVideoMissing}
+}
+
 func TestBorrowIOSPostCommitWDAFailureRequireScreenVsDebug(t *testing.T) {
 	t.Parallel()
 
@@ -608,13 +621,14 @@ exit 0
 		devSet := filepath.Join(hostState, "simset")
 		_ = os.MkdirAll(devSet, 0o700)
 		marker := filepath.Join(t.TempDir(), "child-ok")
+		asked := make(askedVideo, 4)
 
 		var outBuf, errBuf syncBuf
 		borrowDone := make(chan int, 1)
 		go func() {
 			code := Execute(BuildFor(registry.DefaultProgram), Process{
 				Argv0:   "device-slot",
-				Args:    []string{"--json", "borrow", "--broker", brokerURL, "--platform", "ios", "--kind", "simulator", "--rights", "view", "--transport", "relay", "--", "/bin/sh", "-c", "test -n \"$DEVICE_SLOT_SCREEN_SOCKET\" && echo OK > '" + marker + "'"},
+				Args:    []string{"--json", "borrow", "--broker", brokerURL, "--platform", "ios", "--kind", "simulator", "--rights", "view", "--transport", "relay", "--relay-max-fps", "60", "--relay-bit-rate", "2000000", "--", "/bin/sh", "-c", "test -n \"$DEVICE_SLOT_SCREEN_SOCKET\" && echo OK > '" + marker + "'"},
 				Streams: envelope.Streams{In: strings.NewReader(""), Out: &outBuf, Err: &errBuf},
 				Getenv: func(k string) string {
 					switch k {
@@ -696,6 +710,7 @@ exit 0
 						}
 						return ioshost.WDAHandle{
 							Source:    cl,
+							Video:     asked,
 							SessionID: sid,
 							Window:    win,
 							DeleteSession: func(dctx context.Context) error {
@@ -750,6 +765,14 @@ exit 0
 		}
 		if werr := <-workerDone; werr != nil {
 			t.Fatalf("worker err: %v", werr)
+		}
+		select {
+		case opt := <-asked:
+			if opt.MaxFPS != 60 || opt.VideoBitRate != 2_000_000 {
+				t.Errorf("the encoder was asked for %+v", opt)
+			}
+		default:
+			t.Error("no encoder was asked")
 		}
 	})
 

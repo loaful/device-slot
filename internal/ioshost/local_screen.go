@@ -27,6 +27,7 @@ type LocalScreenConfig struct {
 	LeaseID        string
 	Fence          uint64
 	Rights         screen.Rights
+	Asked          tunnel.ScreenOpenRequest // of the H.264 picture
 	DeviceName     string
 	ExpiresAt      time.Time
 	WDA            WDAConfig
@@ -243,7 +244,7 @@ func StartLocalScreen(ctx context.Context, cfg LocalScreenConfig) (*LocalScreen,
 	}
 
 	lanes := screen.NewLocalLanes(scr, cfg.Rights)
-	sockSrv, err := screen.StartRemoteProxy(screen.RemoteProxyConfig{Session: lanes, StateDir: cfg.StateDir, LeaseID: cfg.LeaseID})
+	sockSrv, err := screen.StartRemoteProxy(screen.RemoteProxyConfig{Session: lanes, OpenRequest: cfg.Asked, StateDir: cfg.StateDir, LeaseID: cfg.LeaseID})
 	if err == nil {
 		if err = sockSrv.EnsureReady(ctx); err != nil {
 			_ = sockSrv.Close()

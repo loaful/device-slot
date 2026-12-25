@@ -137,7 +137,7 @@ Common borrow flags:
   - `interact`: screen preview plus touch, key, and text input.
   - `debug`: `interact` plus scoped ADB on Android or `device-slot ios` commands on iOS.
 - `--ttl` sets the requested lend duration (`10s` to `2h`, default `15m`; remote lends are never renewed).
-- `--relay-max-fps` (default `20`, at most `60`) and `--relay-bit-rate` (default `1000000`, at most `2000000`) set the Android picture while the lease runs over the relay or TURN; a direct path keeps its own 60 fps. `--relay-max-fps 60 --relay-bit-rate 2000000` makes swiping smooth and costs the broker about 155 messages a second instead of 90 while something moves: on Cloudflare's free plan 3.6 instead of 6.2 hours a day. A link that does not carry it goes back to the default. `borrow claim` takes both flags too.
+- `--relay-max-fps` (default `20`, at most `60`) and `--relay-bit-rate` (default `1000000`, at most `2000000`) set the H.264 picture while the lease runs over the relay or TURN; a direct path keeps its own 60 fps. `--relay-max-fps 60 --relay-bit-rate 2000000` makes swiping smooth and costs the broker about 155 messages a second instead of 90 while something moves: on Cloudflare's free plan 3.6 instead of 6.2 hours a day. A link that does not carry it goes back to the default. `borrow claim` takes both flags too.
 - `--no-open` with `--ui` prints the loopback preview URL instead of opening a browser.
 
 `borrow` prints one JSON `lend_link` event on stderr with `web_url` (`https://<broker>/slot/open#v=2&...`, where invitation secrets stay in the URL fragment), `direct_url` (`device-slot://lend?v=2&...`), `caller_fingerprint`, and `offer_expires_at`. Send `web_url` and `caller_fingerprint` 1:1 to the device Owner, never in a shared channel.

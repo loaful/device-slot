@@ -426,7 +426,7 @@ func TestLocalIOSScreenOfSimVideo(t *testing.T) {
 				t.Fatal(err)
 			}
 			pids := filepath.Join(e.root, "sim-video.pids")
-			script := fmt.Sprintf("#!/bin/sh\necho $$ >> %q\ncat %q\nwhile read -r l; do cat %q; done\n", pids, sample, sample)
+			script := fmt.Sprintf("#!/bin/sh\necho $$ >> %[1]q\necho \"$@\" >> %[1]q.args\ncat %[2]q\nwhile read -r l; do cat %[2]q; done\n", pids, sample)
 			if err := os.WriteFile(filepath.Join(e.binDir, "sim-video"), []byte(script), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -439,7 +439,7 @@ func TestLocalIOSScreenOfSimVideo(t *testing.T) {
 			served := make(chan int, 1)
 			go func() {
 				code := Execute(BuildFor(registry.DefaultProgram), Process{
-					Argv0: "device-slot", Args: []string{"--json", "screen", "serve", "--platform", "ios", "--simulator", "--owner", "ios-local-dev"},
+					Argv0: "device-slot", Args: []string{"--json", "screen", "serve", "--platform", "ios", "--simulator", "--owner", "ios-local-dev", "--bit-rate", "3456789"},
 					Getenv: func(k string) string { return m[k] }, Environ: e.environ, Home: e.homeDir, Cwd: e.homeDir, Now: time.Now,
 					Streams: envelope.Streams{In: bytes.NewReader(nil), Out: pw, Err: io.Discard}, ADB: fakeADBClient{}, Proc: proc.OS{PathEnv: m["PATH"]},
 				})
@@ -464,6 +464,9 @@ func TestLocalIOSScreenOfSimVideo(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer cl.Close()
+			if b, _ := os.ReadFile(pids + ".args"); !bytes.Contains(b, []byte("3456789")) {
+				t.Errorf("sim-video was asked for %q", b)
+			}
 			if shot, err := cl.Shot(ctx, true); err != nil || shot.Codec != screen.CodecH264 || !bytes.Contains(shot.AnnexB, []byte{0, 0, 0, 1, 0x25, 0xb8}) {
 				t.Fatalf("shot: %s of %d bytes, %v", shot.Codec, len(shot.AnnexB), err)
 			}

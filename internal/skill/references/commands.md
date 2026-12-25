@@ -108,9 +108,9 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--ttl`: lease TTL (1s..4h)
   - `--wait`: bounded wait for a free slot
   - `--rights`: rights: view, interact, or debug
-  - `--max-size`: Android H.264 max video dimension (<= 1920)
-  - `--max-fps`: Android H.264 max video FPS (<= 60)
-  - `--bit-rate`: Android H.264 video bit rate bps (<= 8000000)
+  - `--max-size`: H.264 max video dimension (<= 1920)
+  - `--max-fps`: H.264 max video FPS (<= 60)
+  - `--bit-rate`: H.264 video bit rate bps (<= 8000000)
   - `--ui`: also serve the loopback screen WebUI for this lease and open it in the default browser
   - `--no-open`: with --ui: put the single-use screen_ui_url in the output instead of opening a browser
   - `--detach`: exit 0 once a detached worker holds the lease and serves screen.sock (and the WebUI with --ui)
@@ -184,9 +184,9 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--ttl`: one-command local launch: lease TTL (1s..4h)
   - `--wait`: one-command local launch: bounded wait for a free slot
   - `--rights`: one-command local launch: rights (view, interact, or debug)
-  - `--max-size`: one-command local launch: Android H.264 max video dimension (<= 1920)
-  - `--max-fps`: one-command local launch: Android H.264 max video FPS (<= 60)
-  - `--bit-rate`: one-command local launch: Android H.264 video bit rate bps (<= 8000000)
+  - `--max-size`: one-command local launch: H.264 max video dimension (<= 1920)
+  - `--max-fps`: one-command local launch: H.264 max video FPS (<= 60)
+  - `--bit-rate`: one-command local launch: H.264 video bit rate bps (<= 8000000)
   - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
   - `--serial`: resolve screen.sock from the active lease for this serial
   - `--slot`: alias for --serial
@@ -344,8 +344,8 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--direct-timeout`: budget for post-Accept ICE/QUIC direct setup before auto fallback or direct failure (1s..30s, default 5s)
   - `--stun`: local STUN server URI (stun:host[:port]) for bounded post-Accept srflx gathering; never sent to or accepted from peer
   - `--no-stun`: disable STUN gathering and use host candidates only (cannot be combined with --stun)
-  - `--relay-max-fps`: Android H.264 max video FPS while the lease runs over the relay or TURN (<= 60, default 20); more is smoother and costs the broker more messages; a direct path keeps its own 60
-  - `--relay-bit-rate`: Android H.264 video bit rate bps while the lease runs over the relay or TURN (<= 2000000, default 1000000); a direct path keeps its own 8000000
+  - `--relay-max-fps`: H.264 max video FPS while the lease runs over the relay or TURN (<= 60, default 20); more is smoother and costs the broker more messages; a direct path keeps its own 60
+  - `--relay-bit-rate`: H.264 video bit rate bps while the lease runs over the relay or TURN (<= 2000000, default 1000000); a direct path keeps its own 8000000
   - `--hold`: task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
   - `--ui`: open the loopback screen WebUI immediately (waiting for provider grant, then streaming live) and hold the session; implies --hold
   - `--no-open`: with --ui: include single-use screen_ui_url in lend_link / output instead of opening the default browser
@@ -361,8 +361,8 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--direct-timeout`: budget for direct ICE/QUIC setup before auto fallback or direct failure (1s..30s, default 5s)
   - `--stun`: local STUN server URI (stun:host[:port]) for bounded srflx gathering; never sent to or accepted from peer
   - `--no-stun`: disable STUN gathering and use host candidates only (cannot be combined with --stun)
-  - `--relay-max-fps`: Android H.264 max video FPS while the lease runs over the relay or TURN (<= 60, default 20); more is smoother and costs the broker more messages; a direct path keeps its own 60
-  - `--relay-bit-rate`: Android H.264 video bit rate bps while the lease runs over the relay or TURN (<= 2000000, default 1000000); a direct path keeps its own 8000000
+  - `--relay-max-fps`: H.264 max video FPS while the lease runs over the relay or TURN (<= 60, default 20); more is smoother and costs the broker more messages; a direct path keeps its own 60
+  - `--relay-bit-rate`: H.264 video bit rate bps while the lease runs over the relay or TURN (<= 2000000, default 1000000); a direct path keeps its own 8000000
   - `--dry-run`: read and check the link (grammar, clock, trusted broker) and print its terms without contacting the broker
 - `device-slot borrow wait [--request <id>] [--timeout <duration>]` — wait for a `borrow --detach` request to go live and print its endpoints (read-only)
   - `--request`: request id printed by borrow --detach (br-...)
