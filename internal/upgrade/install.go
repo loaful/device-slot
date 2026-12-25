@@ -188,7 +188,13 @@ func (s *Source) fetchTo(ctx context.Context, u, dst string) (string, error) {
 // tarball into dst (mode 0755). Every entry name must stay inside <pkg>/; an
 // absolute, parent-relative, or foreign entry fails the whole archive, and a
 // failed archive leaves no dst behind.
-func extractBinary(tarball, pkg, dst string) (err error) {
+func extractBinary(tarball, pkg, dst string) error {
+	return extractFile(tarball, pkg+"/"+BinaryName, dst, func(name string) error { return safeEntry(name, pkg) })
+}
+
+// extractFile copies the one regular file want out of the tarball into dst (mode
+// 0755). Every entry name goes through check, and none is ever used as a path.
+func extractFile(tarball, want, dst string, check func(name string) error) (err error) {
 	defer func() {
 		if err != nil {
 			_ = os.Remove(dst)
@@ -205,7 +211,6 @@ func extractBinary(tarball, pkg, dst string) (err error) {
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
-	want := pkg + "/" + BinaryName
 	extracted := false
 	for {
 		hdr, err := tr.Next()
@@ -215,7 +220,7 @@ func extractBinary(tarball, pkg, dst string) (err error) {
 		if err != nil {
 			return verification("reading %s: %v", filepath.Base(tarball), err)
 		}
-		if err := safeEntry(hdr.Name, pkg); err != nil {
+		if err := check(hdr.Name); err != nil {
 			return err
 		}
 		if path.Clean(hdr.Name) != want {
@@ -263,7 +268,7 @@ func writeExecutable(dst string, r io.Reader) error {
 	}
 	if _, err := io.Copy(out, r); err != nil {
 		out.Close()
-		return verification("extracting %s: %v", BinaryName, err)
+		return verification("extracting %s: %v", filepath.Base(dst), err)
 	}
 	if err := out.Sync(); err != nil {
 		out.Close()

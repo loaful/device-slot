@@ -81,7 +81,7 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 	projDir := strings.TrimSpace(os.Getenv("DEVICE_SLOT_TEST_WDA_PROJECT"))
 	if projDir == "" {
 		fetchDir := ios.WDASourceDir(stateDir, ver)
-		projDir, err = upgrade.FetchAndExtractWDAArchive(context.Background(), upgrade.WDAFetchConfig{
+		projDir, err = upgrade.FetchAndExtractWDAArchive(context.Background(), upgrade.PinnedFetchConfig{
 			URL:            upgrade.PinnedWDAURL,
 			ExpectedSHA256: upgrade.PinnedWDASHA256,
 			DestDir:        fetchDir,

@@ -665,7 +665,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				}
 			default:
 				if needFetch {
-					fetchCfg := upgrade.WDAFetchConfig{
+					fetchCfg := upgrade.PinnedFetchConfig{
 						URL:            upgrade.PinnedWDAURL,
 						ExpectedSHA256: upgrade.PinnedWDASHA256,
 						DestDir:        srcDir,

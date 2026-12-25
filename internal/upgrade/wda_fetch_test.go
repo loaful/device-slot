@@ -86,7 +86,7 @@ func TestFetchAndExtractWDAArchiveVerifiedAndHardened(t *testing.T) {
 		defer srv.Close()
 
 		dest := filepath.Join(t.TempDir(), "ios", "wda", "v16.15.3", "src")
-		gotDir, err := FetchAndExtractWDAArchive(context.Background(), WDAFetchConfig{
+		gotDir, err := FetchAndExtractWDAArchive(context.Background(), PinnedFetchConfig{
 			URL:            srv.URL + "/v16.15.3.tar.gz",
 			ExpectedSHA256: goodSHA,
 			DestDir:        dest,
@@ -111,7 +111,7 @@ func TestFetchAndExtractWDAArchiveVerifiedAndHardened(t *testing.T) {
 		defer srv.Close()
 
 		dest := filepath.Join(t.TempDir(), "ios", "wda", "v16.15.3", "src")
-		_, err := FetchAndExtractWDAArchive(context.Background(), WDAFetchConfig{
+		_, err := FetchAndExtractWDAArchive(context.Background(), PinnedFetchConfig{
 			URL:            srv.URL + "/v16.15.3.tar.gz",
 			ExpectedSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
 			DestDir:        dest,
@@ -136,7 +136,7 @@ func TestFetchAndExtractWDAArchiveVerifiedAndHardened(t *testing.T) {
 		defer httpsSrv.Close()
 
 		dest := filepath.Join(t.TempDir(), "src")
-		_, err := FetchAndExtractWDAArchive(context.Background(), WDAFetchConfig{
+		_, err := FetchAndExtractWDAArchive(context.Background(), PinnedFetchConfig{
 			URL:            httpsSrv.URL + "/redirect",
 			ExpectedSHA256: goodSHA,
 			DestDir:        dest,
@@ -148,7 +148,7 @@ func TestFetchAndExtractWDAArchiveVerifiedAndHardened(t *testing.T) {
 	})
 
 	t.Run("non_https_remote_url_refused", func(t *testing.T) {
-		_, err := FetchAndExtractWDAArchive(context.Background(), WDAFetchConfig{
+		_, err := FetchAndExtractWDAArchive(context.Background(), PinnedFetchConfig{
 			URL:            "http://example.com/v16.15.3.tar.gz",
 			ExpectedSHA256: goodSHA,
 			DestDir:        filepath.Join(t.TempDir(), "src"),

@@ -162,6 +162,7 @@ type device struct {
 	xcodebuildPath string
 	lsofPath       string
 	usbmuxSock     string
+	getenv         func(string) string
 	wdaCfg         WDAConfig
 	startWDA       func(ctx context.Context, req WDAStartRequest) (WDAHandle, error)
 	ticket         *tunnel.Ticket
@@ -322,6 +323,7 @@ func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 		xcodebuildPath: d.XcodebuildPath,
 		lsofPath:       d.LsofPath,
 		usbmuxSock:     d.UsbmuxSockPath,
+		getenv:         d.Getenv,
 		wdaCfg:         d.WDA,
 		startWDA:       d.StartWDA,
 		ticket:         tk,
@@ -656,6 +658,7 @@ type wdaLaunchParams struct {
 	fence            uint64
 	gate             *session.Gate
 	cfg              WDAConfig
+	getenv           func(string) string
 	environ          []string
 	xcrunPath        string
 	xcodebuildPath   string
@@ -781,8 +784,20 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "query WDA window size"}
 	}
 
+	var video screen.VideoSource
+	videoProcs := ios.NewProcessTracker()
+	if p.target.IsSimulator {
+		video = &simVideo{
+			path: ios.FindSimVideo(p.stateDir, p.getenv), target: p.target, tracker: videoProcs, alive: runner.Alive,
+			display: func(ctx context.Context) (w, h int, err error) {
+				return ios.Runner{Environ: p.environ}.SimulatorDisplay(ctx, videoProcs, p.xcrunPath, p.target)
+			},
+		}
+	}
+
 	return WDAHandle{
 		Source:    client,
+		Video:     video,
 		SessionID: sid,
 		Window:    win,
 		DeleteSession: func(dctx context.Context) error {
@@ -792,7 +807,7 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 		Abort: func(reason envelope.Code) error {
 			err1 := client.Abort(reason)
 			err2 := runner.Abort(reason)
-			return errors.Join(err1, err2)
+			return errors.Join(err1, err2, videoProcs.Abort(reason))
 		},
 		WaitCleanup: runner.WaitCleanup,
 	}, nil
@@ -807,6 +822,7 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 		fence:            req.Ticket.Fence,
 		gate:             req.Gate,
 		cfg:              req.Config,
+		getenv:           d.getenv,
 		xcrunPath:        d.xcrunPath,
 		xcodebuildPath:   d.xcodebuildPath,
 		lsofPath:         d.lsofPath,

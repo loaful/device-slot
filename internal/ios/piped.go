@@ -22,7 +22,7 @@ type Piped struct {
 	Stdin  io.WriteCloser
 	Stdout *os.File // a deadline ends a read
 
-	tracker *ProcessTracker
+	cmd     *exec.Cmd
 	proc    *trackedProc
 	closing sync.Once
 
@@ -45,7 +45,7 @@ func StartPiped(t *ProcessTracker, path string, args, env []string) (*Piped, err
 		_ = stdin.Close()
 		return nil, err
 	}
-	p := &Piped{Stdin: stdin, Stdout: out, tracker: t, proc: &trackedProc{done: make(chan struct{})}}
+	p := &Piped{Stdin: stdin, Stdout: out, cmd: cmd, proc: &trackedProc{done: make(chan struct{})}}
 	cmd.Stdout, cmd.Stderr = outW, (*pipedTail)(p)
 	cmd.WaitDelay = 100 * time.Millisecond // a child may hold its stderr
 
@@ -75,6 +75,9 @@ func StartPiped(t *ProcessTracker, path string, args, env []string) (*Piped, err
 
 // Done is closed when the process has ended.
 func (p *Piped) Done() <-chan struct{} { return p.proc.done }
+
+// Signal sends sig to the process itself, never to another once it has ended.
+func (p *Piped) Signal(sig os.Signal) { _ = p.cmd.Process.Signal(sig) }
 
 // Close kills the process with its group and returns when it is gone. A read of
 // Stdout that waits ends. It may be called again.

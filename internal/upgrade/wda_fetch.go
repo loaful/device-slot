@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"archive/tar"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -42,11 +43,11 @@ const (
 	// masquerade as a verified pinned cache hit (S3-2).
 	WDAProvenanceFilename = ".device-slot-wda-provenance.json"
 
-	maxWDAArchiveBytes   = 128 << 20 // 128 MiB compressed archive cap
-	maxWDAExtractedBytes = 512 << 20 // 512 MiB extracted tree cap
-	maxWDAArchiveEntries = 20000
-	maxWDASymlinkHops    = 32
-	wdaDownloadTimeout   = 5 * time.Minute
+	maxPinnedArchiveBytes = 128 << 20 // 128 MiB compressed archive cap
+	maxWDAExtractedBytes  = 512 << 20 // 512 MiB extracted tree cap
+	maxWDAArchiveEntries  = 20000
+	maxWDASymlinkHops     = 32
+	pinnedDownloadTimeout = 5 * time.Minute
 )
 
 type wdaSourceProvenance struct {
@@ -55,12 +56,13 @@ type wdaSourceProvenance struct {
 	TreeSHA256 string `json:"tree_sha256"`
 }
 
-// WDAFetchConfig controls opt-in download and SHA-256 verification of the
-// pinned WebDriverAgent source archive (v1.0.0 spec §5).
-type WDAFetchConfig struct {
-	URL            string       // defaults to PinnedWDAURL
-	ExpectedSHA256 string       // defaults to PinnedWDASHA256
-	DestDir        string       // target directory for extracted WDA source tree
+// PinnedFetchConfig is the opt-in download of one third-party archive that is
+// pinned by its SHA-256 (v1.0.0 spec §5): WebDriverAgent's source, or idb's
+// release with sim-video.
+type PinnedFetchConfig struct {
+	URL            string       // defaults to the pinned URL
+	ExpectedSHA256 string       // defaults to the pinned digest
+	DestDir        string       // where the source tree, or sim-video, goes
 	Client         *http.Client // optional HTTP client (tests inject TLS/loopback client)
 	UserAgent      string
 	// AllowLoopbackHTTP permits plain http:// ONLY for literal loopback hosts
@@ -68,60 +70,67 @@ type WDAFetchConfig struct {
 	AllowLoopbackHTTP bool
 }
 
-// FetchAndExtractWDAArchive downloads a third-party WebDriverAgent .tar.gz
-// archive over https (with https-only redirects), verifies its SHA-256 against
-// the compiled-in digest, and extracts it root-confined via os.OpenRoot into
-// cfg.DestDir. Returns the path to the directory containing
-// WebDriverAgent.xcodeproj.
-func FetchAndExtractWDAArchive(ctx context.Context, cfg WDAFetchConfig) (string, error) {
-	if strings.TrimSpace(cfg.DestDir) == "" {
-		return "", envelope.New(envelope.CodeInvalidInput, "WDA destination directory is required")
-	}
-	rawURL := strings.TrimSpace(cfg.URL)
-	if rawURL == "" {
-		rawURL = PinnedWDAURL
-	}
-	wantDigest := strings.ToLower(strings.TrimSpace(cfg.ExpectedSHA256))
-	if wantDigest == "" {
-		wantDigest = PinnedWDASHA256
-	}
-	if b, err := hex.DecodeString(wantDigest); err != nil || len(b) != sha256.Size {
-		return "", verification("compiled WDA SHA-256 digest is malformed")
-	}
+// FetchAndExtractWDAArchive downloads the pinned WebDriverAgent .tar.gz archive
+// (fetchPinned) and extracts it root-confined via os.OpenRoot into cfg.DestDir.
+// Returns the path to the directory containing WebDriverAgent.xcodeproj.
+func FetchAndExtractWDAArchive(ctx context.Context, cfg PinnedFetchConfig) (string, error) {
+	cfg.URL = cmp.Or(strings.TrimSpace(cfg.URL), PinnedWDAURL)
+	cfg.ExpectedSHA256 = cmp.Or(strings.TrimSpace(cfg.ExpectedSHA256), PinnedWDASHA256)
+	var dir string
+	err := fetchPinned(ctx, cfg, "WDA", "pass --wda-project <local-dir-or-tar.gz> for zero-network WDA preparation", func(tarball string) (err error) {
+		dir, err = extractWDATarGzToDir(tarball, cfg.DestDir, &wdaSourceProvenance{
+			URL:        cfg.URL,
+			ArchiveSHA: strings.ToLower(cfg.ExpectedSHA256),
+		})
+		return err
+	})
+	return dir, err
+}
 
-	u, err := url.Parse(rawURL)
+// fetchPinned downloads the archive of cfg over https (with https-only
+// redirects) beside cfg.DestDir, verifies its SHA-256 and hands it to use, after
+// which it is gone. what names it in errors.
+func fetchPinned(ctx context.Context, cfg PinnedFetchConfig, what, hint string, use func(tarball string) error) error {
+	if strings.TrimSpace(cfg.DestDir) == "" {
+		return envelope.New(envelope.CodeInvalidInput, "%s destination directory is required", what)
+	}
+	wantDigest := strings.ToLower(cfg.ExpectedSHA256)
+	if b, err := hex.DecodeString(wantDigest); err != nil || len(b) != sha256.Size {
+		return verification("compiled %s SHA-256 digest is malformed", what)
+	}
+	u, err := url.Parse(cfg.URL)
 	if err != nil || u.Host == "" {
-		return "", envelope.New(envelope.CodeInvalidInput, "invalid WDA archive URL")
+		return envelope.New(envelope.CodeInvalidInput, "invalid %s archive URL", what)
 	}
 	switch u.Scheme {
 	case "https":
 	case "http":
 		if !cfg.AllowLoopbackHTTP || !isLoopbackHost(u.Hostname()) {
-			return "", verification("refusing non-https WDA archive URL scheme %q", u.Scheme)
+			return verification("refusing non-https %s archive URL scheme %q", what, u.Scheme)
 		}
 	default:
-		return "", verification("refusing unsupported WDA archive URL scheme %q", u.Scheme)
+		return verification("refusing unsupported %s archive URL scheme %q", what, u.Scheme)
 	}
 
 	parentDir := filepath.Dir(filepath.Clean(cfg.DestDir))
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
-		return "", envelope.New(envelope.CodeInternal, "create WDA parent dir: %v", err)
+		return envelope.New(envelope.CodeInternal, "create %s parent dir: %v", what, err)
 	}
 
-	workDir, err := os.MkdirTemp(parentDir, ".wda-fetch-*")
+	workDir, err := os.MkdirTemp(parentDir, ".fetch-*")
 	if err != nil {
-		return "", envelope.New(envelope.CodeInternal, "create WDA fetch scratch dir: %v", err)
+		return envelope.New(envelope.CodeInternal, "create %s fetch scratch dir: %v", what, err)
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 	if err := os.Chmod(workDir, 0o700); err != nil {
-		return "", envelope.New(envelope.CodeInternal, "chmod WDA fetch scratch dir: %v", err)
+		return envelope.New(envelope.CodeInternal, "chmod %s fetch scratch dir: %v", what, err)
 	}
 
-	dlCtx, cancel := context.WithTimeout(ctx, wdaDownloadTimeout)
+	dlCtx, cancel := context.WithTimeout(ctx, pinnedDownloadTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return "", unreachable("build WDA archive request: %v", err)
+		return unreachable("build %s archive request: %v", what, err)
 	}
 	req.Header.Set("Accept", "application/octet-stream")
 	if cfg.UserAgent != "" {
@@ -134,44 +143,41 @@ func FetchAndExtractWDAArchive(ctx context.Context, cfg WDAFetchConfig) (string,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", envelope.New(envelope.CodeReleaseUnreachable, "download WDA archive: %v", err).
+		return envelope.New(envelope.CodeReleaseUnreachable, "download %s archive: %v", what, err).
 			WithHint("pass --wda-project <local-dir-or-tar.gz> for zero-network WDA preparation")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", envelope.New(envelope.CodeReleaseUnreachable, "download WDA archive: HTTP %d", resp.StatusCode).
+		return envelope.New(envelope.CodeReleaseUnreachable, "download %s archive: HTTP %d", what, resp.StatusCode).
 			WithHint("pass --wda-project <local-dir-or-tar.gz> for zero-network WDA preparation")
 	}
 
-	tarballPath := filepath.Join(workDir, "wda.tar.gz")
+	tarballPath := filepath.Join(workDir, "archive.tar.gz")
 	tf, err := os.OpenFile(tarballPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return "", envelope.New(envelope.CodeInternal, "create WDA archive temp file: %v", err)
+		return envelope.New(envelope.CodeInternal, "create %s archive temp file: %v", what, err)
 	}
 	hasher := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(tf, hasher), io.LimitReader(resp.Body, maxWDAArchiveBytes+1))
+	n, copyErr := io.Copy(io.MultiWriter(tf, hasher), io.LimitReader(resp.Body, maxPinnedArchiveBytes+1))
 	closeErr := tf.Close()
 	if copyErr != nil {
-		return "", envelope.New(envelope.CodeReleaseUnreachable, "read WDA archive: %v", copyErr)
+		return envelope.New(envelope.CodeReleaseUnreachable, "read %s archive: %v", what, copyErr)
 	}
 	if closeErr != nil {
-		return "", envelope.New(envelope.CodeInternal, "close WDA archive temp file: %v", closeErr)
+		return envelope.New(envelope.CodeInternal, "close %s archive temp file: %v", what, closeErr)
 	}
-	if n > maxWDAArchiveBytes {
-		return "", verification("WDA archive exceeds %d-byte size limit", maxWDAArchiveBytes)
+	if n > maxPinnedArchiveBytes {
+		return verification("%s archive exceeds %d-byte size limit", what, maxPinnedArchiveBytes)
 	}
 	gotDigest := hex.EncodeToString(hasher.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(gotDigest), []byte(wantDigest)) != 1 {
-		return "", envelope.New(
+		return envelope.New(
 			envelope.CodeReleaseVerificationFailed,
-			"WDA archive SHA-256 %s does not match pinned digest %s", gotDigest, wantDigest,
-		).WithHint("nothing was extracted; pass --wda-project <path> or update the pinned WDA version")
+			"%s archive SHA-256 %s does not match pinned digest %s", what, gotDigest, wantDigest,
+		).WithHint("nothing was extracted; " + hint)
 	}
 
-	return extractWDATarGzToDir(tarballPath, cfg.DestDir, &wdaSourceProvenance{
-		URL:        u.String(),
-		ArchiveSHA: wantDigest,
-	})
+	return use(tarballPath)
 }
 
 // IsVerifiedWDASource reports whether dir holds an intact WebDriverAgent source

@@ -78,7 +78,7 @@ type Process struct {
 	LendUILongPollMaxWait time.Duration
 	// WDAFetch optionally overrides the third-party pinned WDA archive source
 	// (URL/SHA-256/HTTP client) in Go tests. Completely separate from Releases.
-	WDAFetch *upgrade.WDAFetchConfig
+	WDAFetch *upgrade.PinnedFetchConfig
 	// ScreenInitialHelloTimeout and RequiredScreenReadyTimeout optionally
 	// override remote screen readiness budgets in Go tests. Main never sets them.
 	ScreenInitialHelloTimeout  time.Duration
@@ -117,7 +117,7 @@ type cliServices struct {
 	brokerHTTPClient           *http.Client
 	lendUIUnattendedPicker     *lendui.UnattendedPickerPolicy
 	lendUILongPollMaxWait      time.Duration
-	wdaFetch                   *upgrade.WDAFetchConfig
+	wdaFetch                   *upgrade.PinnedFetchConfig
 	screenInitialHelloTimeout  time.Duration
 	screenAsk                  tunnel.ScreenOpenRequest
 	requiredScreenReadyTimeout time.Duration
