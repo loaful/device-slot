@@ -367,7 +367,8 @@ class Built:
     def __init__(self):
         if git("status", "--porcelain", "--", *setup.CODE):
             sys.exit("commit the code first: the record names its commit")
-        self.dir, self.procs = tempfile.mkdtemp(prefix="ds-relay-start-"), []
+        # The real path: an overlay that names a file through a link is ignored.
+        self.dir, self.procs = os.path.realpath(tempfile.mkdtemp(prefix="ds-relay-start-")), []
         for v, rev in {**REVS, "after": "HEAD"}.items():
             src = self.dir + "/src-" + v
             os.mkdir(src)
