@@ -10,8 +10,7 @@ const (
 	// HostQueueFrames and HostQueueBytes bound the per-subscriber host video
 	// queue, kept strictly separate from the wire credit window (v0.9.0 spec
 	// §12): at most 16 unsent frames (more on the relay, QueueFrames) and
-	// 512 KiB (behind the head keyframe
-	// when that keyframe alone exceeds 512 KiB: a valid oversized IDR is
+	// 512 KiB (behind the head keyframe when that keyframe alone exceeds 512 KiB: a valid oversized IDR is
 	// queued alone instead of evicted by its first delta). On overflow the host jumps
 	// to the freshest complete SPS/PPS+IDR (or drops every queued frame and
 	// waits for the next keyframe), never dropping an arbitrary P-frame
@@ -302,16 +301,21 @@ func (c *CreditWindow) OnCredit(seq uint64) (advanced bool) {
 	return true
 }
 
-// standstill is the time without a frame from which on a path that owes some
-// does not carry the picture slowly but stands still. Frames that wait for credit
-// leave with every credit, which on the relay is one CreditCadenceRelay apart.
-const standstill = 300 * time.Millisecond
+const (
+	// A path that lets no frame go for as long as standstill stands still.
+	// Frames that wait for credit leave with every credit, which on the relay is
+	// one CreditCadenceRelay apart.
+	standstill = 300 * time.Millisecond
+	// standstillLag is what a standstill counts for at most. It is a little and
+	// not nothing for the sake of a path that needs as long for every frame.
+	standstillLag = 100 * time.Millisecond
+)
 
 // lagMeter measures how far a path falls behind the picture while it carries
 // it: by how much longer each frame waited in the host queue than the one that
 // left just before. On a path that is too slow that adds up. One that stands
-// still lets no frame leave, and catches up when it goes on, so what frames
-// waited then does not count, however often it happens.
+// still and catches up takes back more than its standstill counted for, however
+// often that happens.
 type lagMeter struct {
 	at     time.Time // when the last frame left
 	waited time.Duration
@@ -321,8 +325,12 @@ type lagMeter struct {
 // left notes a frame that leaves at now after waiting in the queue. A keyframe
 // may have replaced what waited before it, so it is compared with nothing.
 func (m *lagMeter) left(now time.Time, waited time.Duration, key bool) {
-	if !key && now.Sub(m.at) < standstill {
-		m.lag = max(m.lag+waited-m.waited, 0)
+	if !key {
+		more := waited - m.waited
+		if now.Sub(m.at) >= standstill {
+			more = min(more, standstillLag)
+		}
+		m.lag = max(m.lag+more, 0)
 	}
 	m.at, m.waited = now, waited
 }

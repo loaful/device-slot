@@ -10,21 +10,22 @@ import (
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
-// pathSim plays a picture of 60 frames a second into a host queue, and out of it
+// pathSim plays a picture of fps frames a second into a host queue, and out of it
 // over a path of the relay's round trip. The path takes perFrame for each frame
 // and carries nothing while stands says so.
 type pathSim struct {
 	sub      *Subscriber
 	s        *Session
 	now      time.Time
+	fps      time.Duration
 	perFrame time.Duration
 	stands   func(at time.Duration) bool
 }
 
-func newPathSim() *pathSim {
-	p := &pathSim{now: time.Now()}
+func newPathSim(fps int) *pathSim {
+	p := &pathSim{now: time.Now(), fps: time.Duration(fps)}
 	p.s = &Session{nowFn: func() time.Time { return p.now }, barrierClosed: true}
-	p.sub = &Subscriber{session: p.s, credits: NewCreditWindow(0, 60), notify: make(chan struct{}, 1)}
+	p.sub = &Subscriber{session: p.s, credits: NewCreditWindow(0, fps), notify: make(chan struct{}, 1)}
 	p.sub.SetCadence(CreditCadenceRelay)
 	p.sub.UpdateRTT(400 * time.Millisecond)
 	return p
@@ -48,7 +49,7 @@ func (p *pathSim) run(d time.Duration) (fell time.Duration, dropped int) {
 	p.sub.admitLiveLocked(&VideoFrame{Seq: seq, Flags: FlagVideoKeyFrame}, p.now)
 	for at := time.Duration(0); at < d; at += step {
 		p.now = begin.Add(at)
-		if at/(time.Second/60) != (at+step)/(time.Second/60) {
+		if at/(time.Second/p.fps) != (at+step)/(time.Second/p.fps) {
 			seq++
 			f := &VideoFrame{Seq: seq}
 			if p.sub.awaitingKeyframe {
@@ -102,7 +103,7 @@ func TestAStallIsNoOverload(t *testing.T) {
 		{"1.5 s every 4 s", every(4*time.Second, 1500*time.Millisecond), true},
 		{"5 s every 15 s", every(15*time.Second, 5*time.Second), true},
 	} {
-		p := newPathSim()
+		p := newPathSim(60)
 		p.perFrame, p.stands = 5*time.Millisecond, c.stands
 		fell, dropped := p.run(5 * time.Minute)
 		if fell > 0 {
@@ -116,12 +117,15 @@ func TestAStallIsNoOverload(t *testing.T) {
 
 // A path that never catches up is one, also when it stands still at times.
 func TestASlowPathIsAnOverload(t *testing.T) {
-	for _, perFrame := range []time.Duration{19 * time.Millisecond, 21 * time.Millisecond, 42 * time.Millisecond, 84 * time.Millisecond} {
+	for _, c := range []struct {
+		fps      int
+		perFrame time.Duration
+	}{{60, 19 * time.Millisecond}, {60, 21 * time.Millisecond}, {60, 42 * time.Millisecond}, {60, 84 * time.Millisecond}, {10, 500 * time.Millisecond}} {
 		for _, stands := range []func(time.Duration) bool{nil, func(at time.Duration) bool { return at%(4*time.Second) < 500*time.Millisecond }} {
-			p := newPathSim()
-			p.perFrame, p.stands = perFrame, stands
+			p := newPathSim(c.fps)
+			p.perFrame, p.stands = c.perFrame, stands
 			if fell, _ := p.run(20 * time.Second); fell == 0 {
-				t.Errorf("no overload within 20 s when a frame takes %v (with stalls: %t)", perFrame, stands != nil)
+				t.Errorf("no overload within 20 s when each of %d frames a second takes %v (with stalls: %t)", c.fps, c.perFrame, stands != nil)
 			}
 		}
 	}
