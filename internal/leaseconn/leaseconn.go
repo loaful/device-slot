@@ -217,8 +217,8 @@ func (c *Conn) Grant(t lend.LeaseTerms) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.ctx.Err(); err != nil {
-		return err
+	if c.dataClosed || c.ctx.Err() != nil {
+		return envelope.New(envelope.CodeInternal, "the lease has ended")
 	}
 	if c.cfg.Ticket != nil {
 		return envelope.New(envelope.CodeInternal, "the lease has its terms already")

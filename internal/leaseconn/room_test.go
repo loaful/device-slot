@@ -279,6 +279,12 @@ func TestALeaseWithoutTermsEnds(t *testing.T) {
 		t.Fatal("a handshake without terms succeeded")
 	}
 	p.host.Begin()
+	if err := p.host.CloseDataLane(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.host.Grant(lend.LeaseTerms{Ticket: ticket}); err == nil {
+		t.Fatal("a lease whose access is over took terms")
+	}
 	if err := p.host.Close(); err != nil {
 		t.Fatal(err)
 	}
