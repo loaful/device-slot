@@ -293,3 +293,51 @@ func TestALeaseWithoutTermsEnds(t *testing.T) {
 		t.Fatal("an ended lease took terms")
 	}
 }
+
+// The relay serves a side once its interactive socket is open. If the Host's
+// comes last, the other connections are made meanwhile all the same: a Host
+// that dropped their answers would repeat them on QUIC's own clock, seconds
+// later.
+func TestALateInteractiveSocketHoldsUpNoOtherConnection(t *testing.T) {
+	t.Parallel()
+	// A start takes three round trips of 0.4 s. What was lost before 1.3 s QUIC
+	// repeats three seconds later.
+	const after = 1300 * time.Millisecond
+	until := make(chan struct{})
+	p := newPair(t, lend.TransportRelay, func(cfg *Config) {
+		if !cfg.Caller {
+			cfg.Room = &lateRoom{cfg.Room, route.Interactive, until, func([]byte) {}}
+		}
+	})
+	p.net.delay.Store(int64(100 * time.Millisecond))
+	start := time.Now()
+	p.caller.UseRoom()
+	p.host.UseRoom()
+	time.AfterFunc(after, func() { close(until) })
+	p.connect(t)
+	if took := time.Since(start); took > after+2*time.Second {
+		t.Errorf("the lease was made %v after the Host's interactive socket", took-after)
+	}
+}
+
+// On a way that loses full TCP segments, the first large packet of every
+// connection comes 1.4 s late, and all behind it. Both sides go through that at
+// the same time, not one after the other.
+func TestAStartWaitsOnceForLostLargePackets(t *testing.T) {
+	t.Parallel()
+	const held = 1400 * time.Millisecond
+	var took time.Duration
+	for range 3 { // a busy machine may pass a ping on together with a large packet
+		p := newPair(t, lend.TransportRelay, nil)
+		p.net.delay.Store(int64(40 * time.Millisecond))
+		p.net.large.Store(int64(held))
+		start := time.Now()
+		p.caller.UseRoom()
+		p.host.UseRoom()
+		p.connect(t)
+		if took = time.Since(start); took < 2*held {
+			return
+		}
+	}
+	t.Errorf("the lease took %v: it waited for %v more than once", took, held)
+}

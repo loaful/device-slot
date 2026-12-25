@@ -329,12 +329,12 @@ func (s *Selector) UseRoom() {
 	}
 }
 
-// RoomOpened installs the room socket of dial n. false: it is not wanted any more
-// and the dialer closes it.
+// RoomOpened installs a room socket of dial n, in place of an earlier one of
+// the same dial. false: it is not wanted any more and the dialer closes it.
 func (s *Selector) RoomOpened(c Class, n uint64, l Link) bool {
 	s.mu.Lock()
 	ln := &s.lanes[c]
-	if s.closed || ln.dialing == nil || ln.dial != n {
+	if s.closed || ln.dial != n {
 		s.mu.Unlock()
 		return false
 	}
@@ -377,11 +377,28 @@ func (s *Selector) RoomFailed(c Class, n uint64) {
 func (s *Selector) RoomClosed(c Class, l Link) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := &s.probes[laneSlot(c)]
-	if p.link != l {
-		return
+	if s.probes[laneSlot(c)].link == l {
+		s.roomGone(c)
 	}
+}
+
+// RoomLost reports that socket l of dial n ended while other requests of that
+// dial are under way: the dial, which is d, goes on. false: it is not wanted.
+func (s *Selector) RoomLost(c Class, n uint64, l Link, d Dialing) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ln := &s.lanes[c]
+	if s.closed || ln.dial != n || s.probes[laneSlot(c)].link != l {
+		return false
+	}
+	ln.dialing = &d
+	s.roomGone(c)
+	return true
+}
+
+func (s *Selector) roomGone(c Class) {
 	now := s.cfg.Now()
+	p := &s.probes[laneSlot(c)]
 	p.link = nil
 	p.asking = false
 	s.lanes[c].retryAt = now + redialAfter
@@ -817,6 +834,12 @@ func (s *Selector) assign(now time.Duration) {
 		ln := int(laneSlot(c))
 		switch {
 		case s.choice == None:
+			// The relay serves once the interactive socket is open. Another that
+			// is there before carries its own class already: what that drops now,
+			// QUIC sends again only after a second or three.
+			if s.probes[ln].link != nil && s.cfg.Mode != DirectOnly {
+				v = ln
+			}
 		case s.choice != Relay:
 			if s.probes[s.choice].link != nil {
 				v = int(s.choice)
@@ -927,8 +950,11 @@ func (s *Selector) dialRoom(now time.Duration) {
 			continue
 		}
 		silent := p.link != nil && p.silent(now)
-		if silent && !p.answered && now-p.opened < freshDial {
-			silent = false // just opened; the peer may not be there yet
+		if silent && (!p.answered || !s.begun) && now-p.opened < freshDial {
+			// Just opened: the peer may not be there yet, or its first large
+			// packet, or this side's, is on its way for the fourth time
+			// (relayproto.LargePacket). On another socket that would begin anew.
+			silent = false
 		}
 		if wanted && silent && p.suspect == never {
 			s.observe(now, "suspect", p.slot, p.silence(now) <= p.limit())
@@ -946,13 +972,14 @@ func (s *Selector) dialRoom(now time.Duration) {
 		case ln.dialing != nil && (!wanted || !dead && (ln.dialing.Asked == nil || !ln.dialing.Asked())):
 			s.observe(now, "dial_given_up", p.slot, false)
 			d := ln.dialing
-			ln.dialing, ln.retryAt = nil, never
+			ln.dialing, ln.dial, ln.retryAt = nil, 0, never
 			d.Cancel()
 		}
 		if !wanted && p.link != nil && peerLeft {
 			s.observe(now, "room_left", p.slot, false)
 			l := p.link
 			p.link, p.asking = nil, false
+			ln.dial = 0
 			s.dropQueue(c)
 			_ = l.Close()
 		}
@@ -1385,6 +1412,7 @@ func (s *Selector) hear(p *probe, w Way, st ping, now time.Duration) {
 		}
 		if q.slot.relay() && st.joins[i] != q.peerJoin {
 			q.peerJoin = st.joins[i]
+			q.kick = true // the peer's new socket has not heard anything yet
 			s.reset(q.slot)
 		}
 	}

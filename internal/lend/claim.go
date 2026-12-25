@@ -650,6 +650,10 @@ func claimDialError(role string, resp *http.Response, err error, now time.Time) 
 // only after the broker's ready frame proves the wait is registered, so a
 // published claim link always finds its waiter. It never sends the seed.
 func DialClaimOffer(ctx context.Context, sec *OfferSecret, now time.Time, httpClient *http.Client) (*websocket.Conn, error) {
+	return dialClaimOffer(ctx, sec, now, httpClient, nil)
+}
+
+func dialClaimOffer(ctx context.Context, sec *OfferSecret, now time.Time, httpClient *http.Client, header http.Header) (*websocket.Conn, error) {
 	if sec == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "nil claim offer secret")
 	}
@@ -666,6 +670,7 @@ func DialClaimOffer(ctx context.Context, sec *OfferSecret, now time.Time, httpCl
 	endpoint := wsBase + "/v1/lend?id=" + sec.Offer.RID + "&role=" + relayproto.RoleOffer + "&exp=" + strconv.FormatInt(sec.Offer.ExpiresAtUnix, 10)
 	ws, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
 		HTTPClient:      NoRedirectHTTPClient(httpClient),
+		HTTPHeader:      header,
 		CompressionMode: websocket.CompressionDisabled,
 	})
 	if err != nil {
@@ -689,27 +694,37 @@ func DialClaimOffer(ctx context.Context, sec *OfferSecret, now time.Time, httpCl
 	return ws, nil
 }
 
-// DialClaim checks the link's broker against configuredBrokers BEFORE any
-// DNS lookup or dial, then joins the offer as role=claim.
-func DialClaim(ctx context.Context, o ClaimOffer, configuredBrokers []string, now time.Time, httpClient *http.Client) (*websocket.Conn, error) {
+// claimEndpoint checks the link, and its broker against configuredBrokers, and
+// returns where to ask for its offer.
+func claimEndpoint(o ClaimOffer, configuredBrokers []string, now time.Time) (string, error) {
 	if err := o.validate(); err != nil {
-		return nil, err
-	}
-	if now.IsZero() {
-		now = time.Now()
+		return "", err
 	}
 	matched, err := MatchConfiguredBroker(o.BrokerURL, configuredBrokers)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if now.Unix() >= o.ExpiresAtUnix {
-		return nil, envelope.New(envelope.CodeDeviceCodeExpired, "claim link expired")
+		return "", envelope.New(envelope.CodeDeviceCodeExpired, "claim link expired")
 	}
 	wsBase, err := relayproto.NormalizeWSURL(matched)
 	if err != nil {
+		return "", err
+	}
+	return wsBase + "/v1/lend?id=" + o.RID + "&role=" + relayproto.RoleClaim, nil
+}
+
+// DialClaim checks the link's broker against configuredBrokers BEFORE any
+// DNS lookup or dial, then joins the offer as role=claim, with one request.
+func DialClaim(ctx context.Context, o ClaimOffer, configuredBrokers []string, now time.Time, httpClient *http.Client) (*websocket.Conn, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	endpoint, err := claimEndpoint(o, configuredBrokers, now)
+	if err != nil {
 		return nil, err
 	}
-	ws, resp, err := websocket.Dial(ctx, wsBase+"/v1/lend?id="+o.RID+"&role="+relayproto.RoleClaim, &websocket.DialOptions{
+	ws, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
 		HTTPClient:      NoRedirectHTTPClient(httpClient),
 		CompressionMode: websocket.CompressionDisabled,
 	})
@@ -798,8 +813,13 @@ func RunOfferBootstrap(
 		return nil, err
 	}
 	var openRelay LeaseOpener
+	keepOpen := false
 	dropRelay := func() {}
-	defer func() { dropRelay() }()
+	defer func() {
+		if !keepOpen { // or the lease may still ask the broker again
+			dropRelay()
+		}
+	}()
 	if opts.OpenRelay != nil {
 		tlsCfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			if openRelay == nil && slices.Contains(hello.SupportedProtos, ClaimRelayALPN) {
@@ -815,7 +835,6 @@ func RunOfferBootstrap(
 		return nil, fresh(wrapBootstrapErr("await claimer", err))
 	}
 	tlsConn := tls.Server(conn, tlsCfg)
-	keepOpen := false
 	defer func() {
 		if !keepOpen {
 			closeTLSConn(tlsConn)
@@ -959,6 +978,10 @@ type ClaimBootstrapOptions struct {
 	OpenLease  LeaseOpener
 	Key        ed25519.PrivateKey
 	HTTPClient *http.Client
+
+	// met runs once the offerer has answered, before the ClaimRequest is sent.
+	// false: the connection was given up in that moment.
+	met func() bool
 }
 
 // RunClaimBootstrap runs the claimer (TLS 1.3 client, key Psk) side of
@@ -1004,7 +1027,14 @@ func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr Clai
 	err = tlsConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
-		return nil, wrapBootstrapErr("claim TLS handshake failed", err)
+		err = wrapBootstrapErr("claim TLS handshake failed", err)
+		if envelope.As(err).Code == envelope.CodeBrokerUnreachable {
+			err = &ClaimBootstrapError{Err: err, Fresh: true}
+		}
+		return nil, err
+	}
+	if opts.met != nil && !opts.met() {
+		return nil, context.Cause(ctx)
 	}
 	stopWatch := context.AfterFunc(ctx, func() { _ = tlsConn.SetDeadline(time.Now()) })
 	defer stopWatch()

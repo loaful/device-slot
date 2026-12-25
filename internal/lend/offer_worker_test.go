@@ -35,6 +35,7 @@ type offerHarness struct {
 	revokeMu  sync.Mutex
 	revoke    func(envelope.Code) error
 	devices   func() []lend.DeviceOption
+	line      atomic.Pointer[badLine] // what is wrong with the way to the broker
 }
 
 func newOfferHarness(t *testing.T) *offerHarness {
@@ -42,7 +43,12 @@ func newOfferHarness(t *testing.T) *offerHarness {
 	h := &offerHarness{t: t, stateDir: t.TempDir(), monoBase: time.Now()}
 	h.restartBroker()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h.broker.Load().h.ServeHTTP(w, r)
+		next := h.broker.Load().h
+		if l := h.line.Load(); l != nil {
+			l.serve(w, r, next)
+			return
+		}
+		next.ServeHTTP(w, r)
 	}))
 	t.Cleanup(func() {
 		_ = h.broker.Load().srv.Close(context.Background())

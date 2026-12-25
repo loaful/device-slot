@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/lock"
+	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -37,7 +39,13 @@ const (
 	CauseOfferUnserved = "offer_unserved"
 )
 
-const offerRedialBudget = 3 * time.Second
+const (
+	// offerPatience is how long the offer's request to wait at the broker again
+	// may go without an answer before another one replaces it: four times as
+	// long each time, so that a slow broker gets one through.
+	offerPatience    = time.Second
+	offerPatienceMax = 20 * time.Second
+)
 
 // OfferWorkerConfig configures one `lend offer` worker: the shared lend
 // worker policy, the device selector, and the terms the offer freezes.
@@ -288,7 +296,9 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		}
 	}
 
-	ws, err := DialClaimOffer(waitCtx, sec, wc.now(), wc.HTTPClient)
+	// The answer to a claimer is a large packet. No claimer waits yet.
+	padding := http.Header{"X-Padding": {strings.Repeat("0", relayproto.LargePacket)}}
+	ws, err := dialClaimOffer(waitCtx, sec, wc.now(), wc.HTTPClient, padding)
 	if err != nil {
 		return WorkerResult{}, offerEnd(err)
 	}
@@ -424,17 +434,24 @@ func offerEndDetail(err error) string {
 }
 
 // redialClaimOffer re-enters the broker wait on the same rid after an attempt
-// that left the offer claimable. The broker frees the route once the old
-// pairing tears down, so a brief 409 is retried.
+// that left the offer claimable. The broker may still count the old pairing (a
+// brief 409), and a request or its answer may get lost: none of that ends the
+// offer, which goes on until its window does.
 func redialClaimOffer(ctx context.Context, sec *OfferSecret, wc WorkerConfig) (*websocket.Conn, error) {
-	deadline := time.Now().Add(offerRedialBudget)
-	backoff := 25 * time.Millisecond
+	patience, backoff := offerPatience, 25*time.Millisecond
 	for {
-		ws, err := DialClaimOffer(ctx, sec, wc.now(), wc.HTTPClient)
+		// The time counts from the request on, not for its connection.
+		actx, cancel := context.WithTimeout(ctx, offerPatienceMax)
+		ws, err := DialClaimOffer(relayproto.WithAsked(actx, func() { time.AfterFunc(patience, cancel) }), sec, wc.now(), wc.HTTPClient)
 		if err == nil {
+			cancel()
 			return ws, nil
 		}
-		if envelope.As(err).Code != envelope.CodeLendRouteOccupied || time.Now().After(deadline) {
+		if actx.Err() != nil { // no answer: it may also be slow
+			patience = min(4*patience, offerPatienceMax)
+		}
+		cancel()
+		if sec.Remaining(wc.now()) <= 0 {
 			return nil, err
 		}
 		t := time.NewTimer(backoff)
@@ -444,7 +461,7 @@ func redialClaimOffer(ctx context.Context, sec *OfferSecret, wc WorkerConfig) (*
 			return nil, ctx.Err()
 		case <-t.C:
 		}
-		backoff = min(backoff*2, 400*time.Millisecond)
+		backoff = min(backoff*2, 2*time.Second)
 	}
 }
 

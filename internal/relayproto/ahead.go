@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 )
@@ -15,9 +16,11 @@ const aheadFor = 5 * time.Second
 
 // ConnectAhead begins n connections to the broker at brokerURL, which take two
 // round trips each, and returns a transport like base whose first requests go
-// out on them. Nothing is asked on them before. drop closes those that no
-// request took; one that waited too long, or failed, is replaced by a new one
-// when its request comes.
+// out on them. Nothing is asked on them before. The request that takes the last
+// one begins another, so who needs more requests than it thought, needs no more
+// round trips for them. One that waited too long is
+// closed, and drop closes what no request took at once. A request that finds
+// none has a new one made.
 func ConnectAhead(base *http.Transport, brokerURL string, n int) (tr *http.Transport, drop func()) {
 	tr = base.Clone()
 	u, err := url.Parse(brokerURL)
@@ -31,9 +34,9 @@ func ConnectAhead(base *http.Transport, brokerURL string, n int) (tr *http.Trans
 	if p := u.Port(); p != "" {
 		port = p
 	}
-	a := &ahead{addr: net.JoinHostPort(u.Hostname(), port)}
+	a := &ahead{addr: net.JoinHostPort(u.Hostname(), port), dial: dial}
 	for range n {
-		a.start(dial)
+		a.start()
 	}
 	use := func(fresh DialFunc) DialFunc {
 		return func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -49,8 +52,11 @@ func ConnectAhead(base *http.Transport, brokerURL string, n int) (tr *http.Trans
 
 type ahead struct {
 	addr string
-	mu   sync.Mutex
-	free []*early
+	dial DialFunc
+
+	mu      sync.Mutex
+	free    []*early
+	dropped bool
 }
 
 // early is one connection under way or made.
@@ -61,14 +67,20 @@ type early struct {
 	since  time.Time
 }
 
-func (a *ahead) start(dial DialFunc) {
+func (a *ahead) start() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.dropped {
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &early{cancel: cancel, done: make(chan struct{})}
 	a.free = append(a.free, e)
 	go func() {
 		defer close(e.done)
-		e.conn, _ = dial(ctx, "tcp", a.addr)
+		e.conn, _ = a.dial(ctx, "tcp", a.addr)
 		e.since = time.Now()
+		time.AfterFunc(aheadFor, func() { a.expire(e) })
 	}()
 }
 
@@ -86,10 +98,14 @@ func (a *ahead) take(ctx context.Context, addr string) net.Conn {
 		}
 		e := a.free[0]
 		a.free = a.free[1:]
+		last := len(a.free) == 0
 		a.mu.Unlock()
 		select {
 		case <-e.done:
 			if e.conn != nil && time.Since(e.since) < aheadFor {
+				if last {
+					a.start()
+				}
 				return e.conn
 			}
 			e.close()
@@ -100,10 +116,23 @@ func (a *ahead) take(ctx context.Context, addr string) net.Conn {
 	}
 }
 
+// expire closes e if no request took it.
+func (a *ahead) expire(e *early) {
+	a.mu.Lock()
+	i := slices.Index(a.free, e)
+	if i >= 0 {
+		a.free = slices.Delete(a.free, i, i+1)
+	}
+	a.mu.Unlock()
+	if i >= 0 {
+		e.close()
+	}
+}
+
 func (a *ahead) drop() {
 	a.mu.Lock()
 	free := a.free
-	a.free = nil
+	a.free, a.dropped = nil, true
 	a.mu.Unlock()
 	for _, e := range free {
 		e.close()
