@@ -8,8 +8,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/loaful/device-slot/internal/sanitize"
 )
 
@@ -17,7 +15,9 @@ import (
 const pipedStderr = 2 << 10
 
 // Piped is a process that runs beside a screen and is talked to over its stdin
-// and stdout, in a process group of its own.
+// and stdout, in a process group of its own. What it starts ends with it only
+// when Close or the tracker ends it: once it is reaped, its group's number may be
+// another's.
 type Piped struct {
 	Stdin  io.WriteCloser
 	Stdout *os.File // a deadline ends a read
@@ -65,7 +65,6 @@ func StartPiped(t *ProcessTracker, path string, args, env []string) (*Piped, err
 	}
 	go func() {
 		_ = cmd.Wait()
-		_ = unix.Kill(-p.proc.pgid, unix.SIGKILL) // what it left behind
 		t.mu.Lock()
 		delete(t.active, p.proc)
 		t.mu.Unlock()
