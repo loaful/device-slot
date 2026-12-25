@@ -250,22 +250,16 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (_ registry.Result, ru
 		open, drop = svc.relayOpener()(o.BrokerURL)
 		defer drop()
 	}
-	ws, err := lend.DialClaim(ctx, o, cfg.Brokers, env.Now(), svc.brokerHTTPClient)
-	if err != nil {
-		return registry.Result{}, err
-	}
-	bootRes, err := lend.RunClaimBootstrap(ctx, lend.WSToNetConn(ctx, ws), o, cr, lend.ClaimBootstrapOptions{
+	bootRes, err := lend.Claim(ctx, o, cr, cfg.Brokers, lend.ClaimBootstrapOptions{
 		Now: env.Now, OpenLease: open, Key: sec.CallerPriv, HTTPClient: svc.brokerHTTPClient,
 	})
 	if err != nil {
-		_ = ws.CloseNow()
 		if ctx.Err() != nil {
 			return registry.Result{}, envelope.New(envelope.CodeLeaseNotApproved, "borrow claim cancelled")
 		}
 		return registry.Result{}, err
 	}
 	defer bootRes.Close()
-	defer ws.CloseNow()
 	run := callerGrantedRun{
 		command:       "borrow.claim",
 		boot:          bootRes,

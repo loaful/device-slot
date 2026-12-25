@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -23,14 +22,10 @@ import (
 )
 
 const (
-	// dialBound ends a dial that neither opens nor fails.
+	// dialBound ends the requests of a dial that the broker has not answered.
 	dialBound = 20 * time.Second
-	// answerBound ends one whose connection is there while the broker does not
-	// answer the request on it: the selector dials again. A lease has 20 s to
-	// start and needs every socket of the room, so that one lost answer must not
-	// take them all. Only the first dial of a socket ends so soon: the answer may
-	// also be slow, and the next one waits for it.
-	answerBound = 5 * time.Second
+	// maxTries is how many requests one dial makes.
+	maxTries = 6
 	// readLimit is above the largest message a peer composes.
 	readLimit = 64 << 10
 )
@@ -40,7 +35,7 @@ type Room struct {
 	client   *http.Client
 	endpoint string // without the lane
 	header   http.Header
-	silent   [route.Classes]atomic.Bool // the last dial got no answer in time
+	answers  relayproto.Answers // to the requests of all classes
 }
 
 // New derives this side's role token and the room's name from the lease
@@ -91,78 +86,279 @@ var lanes = [route.Classes]string{
 
 // Dial serves route.Config.Dial: it opens the socket of c as dial n of sel
 // and hands every packet that arrives on it to deliver.
+//
+// One dial may make several requests (relayproto.Answers): the next when the
+// last has no answer in time, or when its socket is quiet. The room gives the
+// seat to the request that reached it last, so a dial goes on until all of its
+// requests are answered: what opens later replaces what opened before, if the
+// room says so too.
 func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) route.Dialing {
-	ctx, cancel := context.WithTimeout(context.Background(), dialBound)
-	var asked atomic.Pointer[time.Timer] // ends the dial if no answer comes
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
-		bound := answerBound
-		if r.silent[c].Load() {
-			bound = dialBound
+	d := &dial{
+		room: r, sel: sel, c: c, n: n, deliver: deliver,
+		asked: make(chan struct{}, 1), outcomes: make(chan outcome), news: make(chan *socket),
+	}
+	d.ctx, d.cancel = context.WithTimeout(context.Background(), dialBound)
+	go d.run()
+	return route.Dialing{Cancel: d.cancel, Asked: d.everAsked.Load}
+}
+
+type dial struct {
+	room    *Room
+	sel     *route.Selector
+	c       route.Class
+	n       uint64
+	deliver func(route.Class, []byte)
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	everAsked atomic.Bool
+	lastAsked atomic.Int64  // Unix nanoseconds; 0 while the last request waits for its connection
+	asked     chan struct{} // lastAsked changed
+	outcomes  chan outcome
+	news      chan *socket // one was proven, or lost its seat
+	current   atomic.Pointer[socket]
+	waiting   atomic.Pointer[socket] // open, and to prove that it has the seat
+}
+
+// outcome is how one request ended.
+type outcome struct {
+	ws      *websocket.Conn
+	took    time.Duration
+	refused bool
+}
+
+func (d *dial) run() {
+	defer d.cancel()
+	var (
+		tries, live int
+		again       = time.NewTimer(time.Hour) // the next request, or the end of current's proof
+		unseated    *socket                    // lost its seat, most likely to a request still under way
+		handover    <-chan time.Time           // the end of the wait for that one
+	)
+	defer func() {
+		if unseated != nil {
+			d.sel.RoomClosed(d.c, unseated)
+			_ = unseated.Close()
 		}
-		asked.Store(time.AfterFunc(bound, cancel))
-	}})
-	go func() {
-		defer cancel()
-		ws, resp, err := websocket.Dial(ctx, r.endpoint+"&lane="+lanes[c], &websocket.DialOptions{
-			HTTPClient: r.client, HTTPHeader: r.header, CompressionMode: websocket.CompressionDisabled,
-		})
-		t := asked.Load()
-		unanswered := t != nil && !t.Stop()
-		if err != nil {
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
-			}
-			if unanswered {
-				r.silent[c].Store(true)
-			}
-			sel.RoomFailed(c, n)
-			return
-		}
-		r.silent[c].Store(false)
-		ws.SetReadLimit(readLimit)
-		s := &socket{ws: ws}
-		s.ctx, s.end = context.WithCancel(context.Background())
-		if !sel.RoomOpened(c, n, s) {
-			_ = s.Close()
-			return
-		}
-		go sel.RunRoom(c, s)
-		s.read(sel, c, deliver)
 	}()
-	return route.Dialing{Cancel: cancel, Asked: func() bool { return asked.Load() != nil }}
+	defer again.Stop()
+	start := func() {
+		tries, live = tries+1, live+1
+		d.lastAsked.Store(0)
+		go d.request()
+	}
+	start()
+	for {
+		cur := d.current.Load()
+		if cur != nil {
+			unseated, handover = nil, nil
+		}
+		if live == 0 && cur == nil {
+			d.sel.RoomFailed(d.c, d.n)
+			return
+		}
+		if live == 0 && cur.proven.Load() {
+			return
+		}
+		var (
+			at      time.Time
+			answers <-chan struct{}
+		)
+		switch asked := d.lastAsked.Load(); {
+		case tries == maxTries || cur != nil && cur.proven.Load():
+		case cur != nil && cur.try == tries:
+			at = cur.until
+		case asked != 0:
+			at, answers = d.room.answers.Again(time.Unix(0, asked), tries, d.c == route.Interactive)
+		}
+		if at.IsZero() {
+			again.Reset(time.Hour)
+		} else {
+			again.Reset(time.Until(at))
+		}
+		select {
+		case <-d.ctx.Done():
+			if d.current.Load() == nil {
+				d.sel.RoomFailed(d.c, d.n)
+			}
+			return
+		case <-d.asked:
+		case <-answers:
+		case s := <-d.news:
+			if s.unseated.Load() && d.current.CompareAndSwap(s, nil) {
+				if w := d.waiting.Load(); w != nil && w.use() {
+					continue
+				}
+				unseated, handover = s, time.After(relayproto.ProofWithin(s.took))
+			}
+		case <-handover:
+			return
+		case <-again.C:
+			if !at.IsZero() {
+				start()
+			}
+		case o := <-d.outcomes:
+			live--
+			if o.ws != nil {
+				if !d.open(o, tries) {
+					return
+				}
+			} else if cur := d.current.Load(); !o.refused && tries < maxTries && (live > 0 || cur != nil && !cur.proven.Load()) {
+				start() // the others may be lost as well
+			}
+		}
+	}
+}
+
+// request makes one request and reports how it ended.
+func (d *dial) request() {
+	var asked atomic.Int64
+	ctx := relayproto.WithAsked(d.ctx, func() {
+		now := time.Now().UnixNano()
+		asked.Store(now)
+		d.lastAsked.Store(now)
+		d.everAsked.Store(true)
+		select {
+		case d.asked <- struct{}{}:
+		default:
+		}
+	})
+	ws, resp, err := websocket.Dial(ctx, d.room.endpoint+"&lane="+lanes[d.c], &websocket.DialOptions{
+		HTTPClient: d.room.client, HTTPHeader: d.room.header, CompressionMode: websocket.CompressionDisabled,
+	})
+	o := outcome{ws: ws, refused: resp != nil}
+	if err != nil {
+		o.ws = nil
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	} else {
+		at := time.Unix(0, asked.Load())
+		o.took = time.Since(at)
+		d.room.answers.Answered(at)
+	}
+	select {
+	case d.outcomes <- o:
+	case <-d.ctx.Done():
+		if o.ws != nil {
+			_ = o.ws.CloseNow()
+		}
+	}
+}
+
+// open puts a new socket to use. false: nobody wants one any more.
+func (d *dial) open(o outcome, try int) bool {
+	o.ws.SetReadLimit(readLimit)
+	s := &socket{ws: o.ws, dial: d, try: try, took: o.took, until: time.Now().Add(relayproto.ProofWithin(o.took))}
+	s.ctx, s.end = context.WithCancel(context.Background())
+	if cur := d.current.Load(); cur != nil && cur.proven.Load() {
+		// The room may have seated this one before the current one, whose answer
+		// was faster. Then it closes it now, and no ping is answered.
+		if older := d.waiting.Swap(s); older != nil {
+			_ = older.Close()
+		}
+		time.AfterFunc(time.Until(s.until), func() {
+			if d.waiting.CompareAndSwap(s, nil) {
+				_ = s.Close()
+			}
+		})
+	} else if !s.use() {
+		return false
+	}
+	go s.read()
+	relayproto.Prove(s.ctx, s.ws, func() {
+		s.proven.Store(true)
+		if d.waiting.Load() == s {
+			s.use()
+		}
+		s.tell()
+	})
+	return true
 }
 
 // socket is one open room socket.
 type socket struct {
 	ws   *websocket.Conn
+	dial *dial
+	try  int // how many requests there had been when it opened
 	ctx  context.Context
 	end  context.CancelFunc
 	once sync.Once
+
+	took     time.Duration // of the answer that opened it
+	until    time.Time     // when it counts as quiet
+	proven   atomic.Bool   // the broker answers on it
+	used     atomic.Bool   // it is, or was, the socket of its class
+	unseated atomic.Bool   // the room gave the seat to a later request
+}
+
+// use makes s the socket of its class. false: it is not wanted any more, and
+// neither is another one of this dial.
+func (s *socket) use() bool {
+	d := s.dial
+	if s.used.Swap(true) {
+		return true
+	}
+	old := d.current.Swap(s)
+	d.waiting.CompareAndSwap(s, nil)
+	if !d.sel.RoomOpened(d.c, d.n, s) {
+		d.current.CompareAndSwap(s, old)
+		_ = s.Close()
+		d.cancel()
+		return false
+	}
+	go d.sel.RunRoom(d.c, s)
+	return true
+}
+
+// tell wakes the dial, if it still runs.
+func (s *socket) tell() bool {
+	select {
+	case s.dial.news <- s:
+		return true
+	case <-s.dial.ctx.Done():
+		return false
+	}
 }
 
 func (s *socket) Send(frame []byte) error {
+	if s.unseated.Load() {
+		return nil // lost like all else until the next socket is there
+	}
 	return s.ws.Write(s.ctx, websocket.MessageBinary, frame)
 }
 
-// Close returns at once; a blocked Send or read ends with the context.
+// Close returns at once; a blocked Send or read ends with the context. With the
+// socket in use its whole dial ends.
 func (s *socket) Close() error {
 	s.once.Do(func() {
+		if s.dial.current.Load() == s {
+			s.dial.cancel()
+		}
 		s.end()
 		go func() { _ = s.ws.CloseNow() }()
 	})
 	return nil
 }
 
-func (s *socket) read(sel *route.Selector, c route.Class, deliver func(route.Class, []byte)) {
+func (s *socket) read() {
 	for {
 		typ, msg, err := s.ws.Read(s.ctx)
 		if err != nil {
-			sel.RoomClosed(c, s)
+			if websocket.CloseStatus(err) == relayproto.RoomCloseReplaced && s.dial.current.Load() == s {
+				s.unseated.Store(true)
+				if s.tell() {
+					return
+				}
+			}
+			s.dial.current.CompareAndSwap(s, nil)
+			s.dial.sel.RoomClosed(s.dial.c, s)
 			_ = s.Close()
 			return
 		}
 		if typ == websocket.MessageBinary {
-			sel.ReceiveRoom(c, s, msg, deliver)
+			s.dial.sel.ReceiveRoom(s.dial.c, s, msg, s.dial.deliver)
 		}
 	}
 }

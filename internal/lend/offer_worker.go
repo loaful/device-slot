@@ -37,7 +37,10 @@ const (
 	CauseOfferUnserved = "offer_unserved"
 )
 
-const offerRedialBudget = 3 * time.Second
+const (
+	offerPatience    = 2 * time.Second
+	offerPatienceMax = 20 * time.Second
+)
 
 // OfferWorkerConfig configures one `lend offer` worker: the shared lend
 // worker policy, the device selector, and the terms the offer freezes.
@@ -424,17 +427,23 @@ func offerEndDetail(err error) string {
 }
 
 // redialClaimOffer re-enters the broker wait on the same rid after an attempt
-// that left the offer claimable. The broker frees the route once the old
-// pairing tears down, so a brief 409 is retried.
+// that left the offer claimable. The broker may still count the old pairing (a
+// brief 409), and a request or its answer may get lost: none of that ends the
+// offer, which goes on until its window does.
 func redialClaimOffer(ctx context.Context, sec *OfferSecret, wc WorkerConfig) (*websocket.Conn, error) {
-	deadline := time.Now().Add(offerRedialBudget)
-	backoff := 25 * time.Millisecond
+	patience, backoff := offerPatience, 25*time.Millisecond
 	for {
-		ws, err := DialClaimOffer(ctx, sec, wc.now(), wc.HTTPClient)
+		actx, cancel := context.WithTimeout(ctx, patience)
+		ws, err := DialClaimOffer(actx, sec, wc.now(), wc.HTTPClient)
 		if err == nil {
+			cancel()
 			return ws, nil
 		}
-		if envelope.As(err).Code != envelope.CodeLendRouteOccupied || time.Now().After(deadline) {
+		if actx.Err() != nil { // no answer: it may also be slow
+			patience = min(4*patience, offerPatienceMax)
+		}
+		cancel()
+		if sec.Remaining(wc.now()) <= 0 {
 			return nil, err
 		}
 		t := time.NewTimer(backoff)
@@ -444,7 +453,7 @@ func redialClaimOffer(ctx context.Context, sec *OfferSecret, wc WorkerConfig) (*
 			return nil, ctx.Err()
 		case <-t.C:
 		}
-		backoff = min(backoff*2, 400*time.Millisecond)
+		backoff = min(backoff*2, 2*time.Second)
 	}
 }
 

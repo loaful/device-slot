@@ -1,6 +1,7 @@
 package roomroute
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"net"
@@ -27,6 +28,8 @@ type watched struct {
 	hold           chan struct{} // non-nil: requests wait for it
 	mute           int           // so many requests from now on are never answered
 	slow           time.Duration // how late a request is answered
+	quiet          int           // so many sockets from now on open and carry nothing
+	late           int           // so many requests are met at once and answered after 2.5 s
 }
 
 func (w *watched) Accept() (net.Conn, error) {
@@ -57,6 +60,80 @@ func (c *watchedConn) Close() error {
 	return c.Conn.Close()
 }
 
+// takeover wraps the connection that the broker takes over for a WebSocket.
+type takeover struct {
+	http.ResponseWriter
+	wrap func(net.Conn) net.Conn
+	hold bool // the answer too, which is written before
+}
+
+func (t takeover) WriteHeader(code int) {
+	if !t.hold {
+		t.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (t takeover) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, _, err := t.ResponseWriter.(http.Hijacker).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	c = t.wrap(c)
+	if t.hold {
+		h := &bytes.Buffer{}
+		h.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+		_ = t.Header().Write(h)
+		h.WriteString("\r\n")
+		_, _ = c.Write(h.Bytes())
+	}
+	return c, bufio.NewReadWriter(bufio.NewReader(c), bufio.NewWriter(c)), nil
+}
+
+// quietConn carries nothing either way, once the upgrade is answered.
+type quietConn struct{ net.Conn }
+
+func (c *quietConn) Write(b []byte) (int, error) { return len(b), nil }
+
+func (c *quietConn) Read(b []byte) (int, error) {
+	for {
+		if _, err := c.Conn.Read(b); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// lateConn holds back what the broker writes, but not the broker.
+type lateConn struct {
+	net.Conn
+	from time.Time
+	mu   sync.Mutex
+	held []byte
+}
+
+func (c *lateConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if time.Now().After(c.from) && len(c.held) == 0 {
+		return c.Conn.Write(b)
+	}
+	if len(c.held) == 0 {
+		time.AfterFunc(time.Until(c.from), func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			_, _ = c.Conn.Write(c.held)
+			c.held = nil
+		})
+	}
+	c.held = append(c.held, b...)
+	return len(b), nil
+}
+
+// Close leaves what is held its time.
+func (c *lateConn) Close() error {
+	time.AfterFunc(time.Until(c.from)+50*time.Millisecond, func() { _ = c.Conn.Close() })
+	return nil
+}
+
 func startBroker(t *testing.T) (*watched, string) {
 	t.Helper()
 	srv, err := broker.NewServer(broker.Config{})
@@ -71,8 +148,21 @@ func startBroker(t *testing.T) (*watched, string) {
 			w.mute--
 			hold = make(chan struct{})
 		}
-		slow := w.slow
+		slow, quiet, late := w.slow, w.quiet > 0, w.quiet == 0 && w.late > 0
+		if quiet {
+			w.quiet--
+		}
+		if late {
+			w.late--
+		}
 		w.mu.Unlock()
+		if quiet {
+			rw = takeover{rw, func(c net.Conn) net.Conn { return &quietConn{Conn: c} }, false}
+		}
+		if late {
+			from := time.Now().Add(2500 * time.Millisecond)
+			rw = takeover{rw, func(c net.Conn) net.Conn { return &lateConn{Conn: c, from: from} }, true}
+		}
 		if hold != nil {
 			select {
 			case <-hold:
@@ -208,34 +298,89 @@ func metEverywhere(sides ...*side) func() bool {
 	}
 }
 
-// A lease needs all of its sockets within the 20 s it has to start. One request
-// that is never answered costs a part of them, and the socket that takes its
-// place stays open.
+// One request that is never answered costs a lease about a second. The first
+// one is left waiting, because it may only be slow, and ends with its dial.
 func TestARequestWithoutAnAnswerIsMadeAgain(t *testing.T) {
 	t.Parallel()
 	w, url := startBroker(t)
 	w.mute = 6 // the first of every socket
 	secret := bytes.Repeat([]byte{4}, 32)
 	a, b := startSide(t, url, secret, true, route.RelayOnly), startSide(t, url, secret, false, route.RelayOnly)
-	eventually(t, dialBound/2, "every socket of both sides", metEverywhere(a, b))
-	if opened, live := w.counts(); opened != 12 || live != 6 {
-		t.Errorf("%d connections were made and %d are open, want 12 and 6", opened, live)
+	eventually(t, 2*time.Second, "every socket of both sides", metEverywhere(a, b))
+	time.Sleep(2 * time.Second)
+	if opened, _ := w.counts(); opened != 12 {
+		t.Errorf("%d connections, want 12: one more for each lost request", opened)
 	}
-	time.Sleep(answerBound + 500*time.Millisecond)
-	if opened, live := w.counts(); opened != 12 || live != 6 {
-		t.Errorf("later %d connections were made and %d are open, want 12 and 6", opened, live)
-	}
+	eventually(t, dialBound+time.Second, "the requests without an answer end", func() bool { _, live := w.counts(); return live == 6 })
 }
 
-// A broker behind a slow way answers every request, but later than the first
-// dial waits: the next one waits long enough.
+// Two in a row cost two seconds, once the broker is known to answer others.
+func TestTwoRequestsWithoutAnAnswer(t *testing.T) {
+	t.Parallel()
+	w, url := startBroker(t)
+	secret := bytes.Repeat([]byte{7}, 32)
+	a := startSide(t, url, secret, true, route.RelayOnly)
+	eventually(t, 5*time.Second, "one side in the room", func() bool { opened, _ := w.counts(); return opened == 3 })
+	time.Sleep(100 * time.Millisecond)
+	w.mu.Lock()
+	w.mute = 4 // the first of every socket and one of the next
+	w.mu.Unlock()
+	b := startSide(t, url, secret, false, route.RelayOnly)
+	eventually(t, 3*time.Second, "every socket of both sides", metEverywhere(a, b))
+}
+
+// A broker behind a slow way answers every request, but after 11 s. It is asked
+// little more than a fast one meanwhile.
 func TestASlowAnswerStillOpensTheRoom(t *testing.T) {
 	t.Parallel()
 	w, url := startBroker(t)
-	w.slow = 2*answerBound + time.Second
+	w.slow = 11 * time.Second
 	secret := bytes.Repeat([]byte{5}, 32)
 	a, b := startSide(t, url, secret, true, route.RelayOnly), startSide(t, url, secret, false, route.RelayOnly)
-	eventually(t, dialBound-time.Second, "every socket of both sides", metEverywhere(a, b))
+	eventually(t, 12*time.Second, "every socket of both sides", metEverywhere(a, b))
+	time.Sleep(3 * time.Second) // the other requests of the lead are answered too
+	if !metEverywhere(a, b)() {
+		t.Error("a later answer took a socket away")
+	}
+	if opened, _ := w.counts(); opened > 12 {
+		t.Errorf("%d connections, want at most twice the 6 of a fast broker", opened)
+	}
+}
+
+// A socket that opens and carries nothing is replaced as soon as a ping should
+// have come back.
+func TestAQuietSocketIsReplaced(t *testing.T) {
+	t.Parallel()
+	w, url := startBroker(t)
+	w.quiet = 6
+	secret := bytes.Repeat([]byte{8}, 32)
+	a, b := startSide(t, url, secret, true, route.RelayOnly), startSide(t, url, secret, false, route.RelayOnly)
+	eventually(t, 1500*time.Millisecond, "every socket of both sides", metEverywhere(a, b))
+	eventually(t, 3*time.Second, "the quiet ones closed", func() bool { _, live := w.counts(); return live == 6 })
+	if opened, _ := w.counts(); opened != 12 {
+		t.Errorf("%d connections were made, want 12", opened)
+	}
+}
+
+// The room seats the request that reached it last. The answer to an earlier one
+// may still come later, and its socket has no seat: it must not replace the one
+// in use.
+func TestAnOvertakenAnswerIsNotUsed(t *testing.T) {
+	t.Parallel()
+	w, url := startBroker(t)
+	w.late = 1
+	secret := bytes.Repeat([]byte{9}, 32)
+	a, b := startSide(t, url, secret, true, route.RelayOnly), startSide(t, url, secret, false, route.RelayOnly)
+	eventually(t, 2400*time.Millisecond, "every socket of both sides", metEverywhere(a, b))
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if !metEverywhere(a, b)() {
+			t.Fatal("the late answer took a socket away")
+		}
+	}
+	eventually(t, 3*time.Second, "the late one closed", func() bool { _, live := w.counts(); return live == 6 })
+	if opened, _ := w.counts(); opened != 7 {
+		t.Errorf("%d connections were made, want 7", opened)
+	}
 }
 
 // A request that was given up may still reach the broker, after the one that
@@ -261,7 +406,7 @@ func TestALateJoinDoesNotKeepTheSeat(t *testing.T) {
 	for c := range route.Class(route.Classes) {
 		want := c.String() + " again"
 		var last time.Time
-		eventually(t, answerBound, want, func() bool {
+		eventually(t, 5*time.Second, want, func() bool {
 			if time.Since(last) > 100*time.Millisecond {
 				last = time.Now()
 				_, _ = a.sel.Send(c, []byte("again")), b.sel.Send(c, []byte("again"))

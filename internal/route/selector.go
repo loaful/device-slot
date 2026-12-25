@@ -329,12 +329,12 @@ func (s *Selector) UseRoom() {
 	}
 }
 
-// RoomOpened installs the room socket of dial n. false: it is not wanted any more
-// and the dialer closes it.
+// RoomOpened installs a room socket of dial n, in place of an earlier one of
+// the same dial. false: it is not wanted any more and the dialer closes it.
 func (s *Selector) RoomOpened(c Class, n uint64, l Link) bool {
 	s.mu.Lock()
 	ln := &s.lanes[c]
-	if s.closed || ln.dialing == nil || ln.dial != n {
+	if s.closed || ln.dial != n {
 		s.mu.Unlock()
 		return false
 	}
@@ -946,13 +946,14 @@ func (s *Selector) dialRoom(now time.Duration) {
 		case ln.dialing != nil && (!wanted || !dead && (ln.dialing.Asked == nil || !ln.dialing.Asked())):
 			s.observe(now, "dial_given_up", p.slot, false)
 			d := ln.dialing
-			ln.dialing, ln.retryAt = nil, never
+			ln.dialing, ln.dial, ln.retryAt = nil, 0, never
 			d.Cancel()
 		}
 		if !wanted && p.link != nil && peerLeft {
 			s.observe(now, "room_left", p.slot, false)
 			l := p.link
 			p.link, p.asking = nil, false
+			ln.dial = 0
 			s.dropQueue(c)
 			_ = l.Close()
 		}
@@ -1385,6 +1386,7 @@ func (s *Selector) hear(p *probe, w Way, st ping, now time.Duration) {
 		}
 		if q.slot.relay() && st.joins[i] != q.peerJoin {
 			q.peerJoin = st.joins[i]
+			q.kick = true // the peer's new socket has not heard anything yet
 			s.reset(q.slot)
 		}
 	}

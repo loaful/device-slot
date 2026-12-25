@@ -959,6 +959,10 @@ type ClaimBootstrapOptions struct {
 	OpenLease  LeaseOpener
 	Key        ed25519.PrivateKey
 	HTTPClient *http.Client
+
+	// met runs once the offerer has answered, before the ClaimRequest is sent.
+	// false: the connection was given up in that moment.
+	met func() bool
 }
 
 // RunClaimBootstrap runs the claimer (TLS 1.3 client, key Psk) side of
@@ -1004,7 +1008,14 @@ func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr Clai
 	err = tlsConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
-		return nil, wrapBootstrapErr("claim TLS handshake failed", err)
+		err = wrapBootstrapErr("claim TLS handshake failed", err)
+		if envelope.As(err).Code == envelope.CodeBrokerUnreachable {
+			err = &ClaimBootstrapError{Err: err, Fresh: true}
+		}
+		return nil, err
+	}
+	if opts.met != nil && !opts.met() && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	stopWatch := context.AfterFunc(ctx, func() { _ = tlsConn.SetDeadline(time.Now()) })
 	defer stopWatch()

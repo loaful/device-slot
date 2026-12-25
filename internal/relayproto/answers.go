@@ -1,0 +1,109 @@
+package relayproto
+
+import (
+	"context"
+	"net/http/httptrace"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// A request to the broker, or its answer, may get lost, and then nothing ever
+// comes. Whoever waits for one makes another beside it, and never ends the
+// first: that may only be slow, and what the broker does about a request it
+// has got, it does although nobody waits for it any more. How soon the other
+// one follows is decided by what is known of the broker at that moment:
+//
+//   - It answered a request that was made at about the same time or later: this
+//     one is lost, and the next follows after a second.
+//   - It answered none: either this one is lost or the broker is slow. One
+//     asker for all, the lead, tries it twice, and the rest wait for what comes
+//     of it, so that a broker that takes 11 s is not asked for everything over
+//     and over.
+const (
+	againAfter = time.Second
+	// leadTries is how many requests of the lead, all without any answer, go
+	// out a second apart.
+	leadTries = 3
+	// slowAgain is the distance of the next ones, above the slowest broker that
+	// still gets a lease through.
+	slowAgain = 12 * time.Second
+	// answersFor is how much older than a request an answered one may be and
+	// still tell that the broker answers.
+	answersFor = 5 * time.Second
+	// slowFactor is how much longer than the slowest of the answers one may take
+	// before it counts as lost.
+	slowFactor = 3
+)
+
+// Answers is what some requests to one broker know of each other.
+type Answers struct {
+	mu    sync.Mutex
+	asked time.Time     // the last request that was answered
+	took  time.Duration // the slowest answer to those within answersFor of it
+	news  chan struct{}
+}
+
+// Answered records that the request made at asked has its answer now.
+func (a *Answers) Answered(asked time.Time) {
+	took := time.Since(asked)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.asked.IsZero() || asked.Sub(a.asked) > answersFor {
+		a.took = 0
+	}
+	a.took = max(a.took, took)
+	if asked.After(a.asked) {
+		a.asked = asked
+	}
+	if a.news != nil {
+		close(a.news)
+		a.news = nil
+	}
+}
+
+// Again is when a request made at asked, the last of so many tries, is made
+// once more if it still has no answer. That may change with every answer to
+// another one, which news tells.
+func (a *Answers) Again(asked time.Time, tries int, lead bool) (at time.Time, news <-chan struct{}) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.news == nil {
+		a.news = make(chan struct{})
+	}
+	wait := slowAgain
+	switch {
+	case !a.asked.IsZero() && asked.Sub(a.asked) <= answersFor:
+		wait = max(againAfter, slowFactor*a.took)
+	case lead && tries < leadTries:
+		wait = againAfter
+	}
+	return asked.Add(wait), a.news
+}
+
+// quietAtLeast is how long at least a new socket may stay quiet.
+const quietAtLeast = 500 * time.Millisecond
+
+// ProofWithin is how soon a new socket whose request was answered after took
+// has to show that it carries anything: a ping takes one round trip, and the
+// answer took at least that.
+func ProofWithin(took time.Duration) time.Duration {
+	return max(quietAtLeast, slowFactor*took)
+}
+
+// Prove pings ws, which somebody must read, and calls proven once the broker's
+// end answers.
+func Prove(ctx context.Context, ws *websocket.Conn, proven func()) {
+	go func() {
+		if ws.Ping(ctx) == nil {
+			proven()
+		}
+	}()
+}
+
+// WithAsked returns a context whose request calls asked when it goes out on its
+// connection: from then on the broker may have it.
+func WithAsked(ctx context.Context, asked func()) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { asked() }})
+}

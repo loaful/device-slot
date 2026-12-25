@@ -132,3 +132,40 @@ func TestBrokerTransportKeepsNoConnection(t *testing.T) {
 		}
 	}
 }
+
+// One connection that is cut during TLS costs a new one, not the dial. A
+// certificate that does not hold is no accident.
+func TestBrokerDialMakesACutConnectionAgain(t *testing.T) {
+	addr, cfg := tlsServer(t)
+	var dials atomic.Int32
+	cut := func(ctx context.Context, network, a string) (net.Conn, error) {
+		conn, err := realDial(ctx, network, a)
+		if err == nil && dials.Add(1) <= 2 {
+			c, far := net.Pipe()
+			_ = conn.Close()
+			go func() {
+				_, _ = far.Read(make([]byte, 1))
+				_ = far.Close()
+			}()
+			return c, nil
+		}
+		return conn, err
+	}
+	start := time.Now()
+	conn, err := (&brokerDialer{cfg: cfg, hedgeDelay: brokerHedgeDelay, dial: cut}).dialTLS(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if n, took := dials.Load(), time.Since(start); n != 3 || took > brokerHedgeDelay {
+		t.Errorf("%d connections in %v, want 3 at once", n, took)
+	}
+
+	dials.Store(2)
+	if _, err := (&brokerDialer{cfg: &tls.Config{ServerName: "example.com"}, hedgeDelay: brokerHedgeDelay, dial: cut}).dialTLS(t.Context(), "tcp", addr); err == nil {
+		t.Fatal("a certificate of nobody was taken")
+	}
+	if n := dials.Load(); n != 3 {
+		t.Errorf("%d connections to a server without a good certificate, want 1", n-2)
+	}
+}

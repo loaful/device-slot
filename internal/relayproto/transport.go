@@ -3,9 +3,12 @@ package relayproto
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"slices"
+	"syscall"
 	"time"
 )
 
@@ -95,7 +98,7 @@ func (d *brokerDialer) dialTLS(ctx context.Context, network, addr string) (net.C
 	if err != nil {
 		return nil, err
 	}
-	return hedge(ctx, d.hedgeDelay, func(ctx context.Context) (net.Conn, error) {
+	connect := func(ctx context.Context) (net.Conn, error) {
 		raw, err := d.dial(ctx, network, addr)
 		if err != nil {
 			return nil, err
@@ -108,10 +111,41 @@ func (d *brokerDialer) dialTLS(ctx context.Context, network, addr string) (net.C
 		conn := tls.Client(raw, cfg)
 		if err := conn.HandshakeContext(ctx); err != nil {
 			_ = raw.Close()
-			return nil, err
+			return nil, &handshakeError{err}
 		}
 		return conn, nil
+	}
+	return hedge(ctx, d.hedgeDelay, func(ctx context.Context) (net.Conn, error) {
+		for try := 1; ; try++ {
+			conn, err := connect(ctx)
+			var cut *handshakeError
+			if err == nil || try == cutTries || !errors.As(err, &cut) || !cut.cutOff() {
+				return conn, err
+			}
+			select {
+			case <-time.After(time.Duration(try) * cutAgain):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 	})
+}
+
+// A connection that is cut during its TLS handshake is made again at once: the
+// host is there and takes connections. Nobody is asked twice who refuses one,
+// or the certificate.
+const (
+	cutTries = 4
+	cutAgain = 50 * time.Millisecond
+)
+
+type handshakeError struct{ err error }
+
+func (e *handshakeError) Error() string { return e.err.Error() }
+func (e *handshakeError) Unwrap() error { return e.err }
+
+func (e *handshakeError) cutOff() bool {
+	return errors.Is(e.err, io.EOF) || errors.Is(e.err, io.ErrUnexpectedEOF) || errors.Is(e.err, syscall.ECONNRESET) || errors.Is(e.err, syscall.EPIPE)
 }
 
 // hedge runs attempt, and again after every delay while the earlier runs are
