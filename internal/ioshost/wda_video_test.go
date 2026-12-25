@@ -68,6 +68,7 @@ func (w *feedWDA) StreamMJPEG(ctx context.Context, onFrame func(wda.JPEGFrame) b
 		case <-w.ended:
 			return nil
 		case <-ctx.Done():
+			time.Sleep(30 * time.Millisecond) // who does not wait for it leaves it behind
 			return ctx.Err()
 		}
 	}
