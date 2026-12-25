@@ -1,0 +1,336 @@
+{
+ "line_probe": {
+  "route": "tun",
+  "requests_to_broker": 190,
+  "same_cloudflare_site_on_both_ways": false,
+  "via_proxy": {
+   "small": {
+    "runs": 24,
+    "failed": 0,
+    "first_byte_ms_median": 179.7,
+    "p95": 1559.0,
+    "max": 1727.4,
+    "stalled": 2,
+    "retransmitted_runs": 0,
+    "retransmitted_bytes_max": 0,
+    "segment_bytes": [
+     8948
+    ],
+    "tls_ms_median": 411.8,
+    "connect_ms_median": 0.6
+   },
+   "large": {
+    "runs": 24,
+    "failed": 0,
+    "first_byte_ms_median": 1599.2,
+    "p95": 1856.8,
+    "max": 1859.5,
+    "stalled": 15,
+    "retransmitted_runs": 0,
+    "retransmitted_bytes_max": 0,
+    "segment_bytes": [
+     8948
+    ],
+    "tls_ms_median": 412.8,
+    "connect_ms_median": 0.5
+   },
+   "shipped_hello": {
+    "runs": 24,
+    "failed": 0,
+    "first_byte_ms_median": 1577.8,
+    "p95": 1860.2,
+    "max": 1981.3,
+    "stalled": 15,
+    "retransmitted_runs": 1,
+    "retransmitted_bytes_max": 4118,
+    "segment_bytes": [
+     8948
+    ],
+    "tls_ms_median": 417.1,
+    "connect_ms_median": 0.5,
+    "tls_stalled": 1
+   },
+   "upstream": {
+    "stalled": {
+     "runs": 22,
+     "retransmitted_bytes_median": 7827.0,
+     "retransmitted_bytes_min": 0,
+     "retransmitted_bytes_max": 8408,
+     "unattributed": 10
+    },
+    "not_stalled": {
+     "runs": 30,
+     "retransmitted_bytes_median": 1208.0,
+     "retransmitted_bytes_min": 0,
+     "retransmitted_bytes_max": 2560,
+     "unattributed": 10
+    }
+   },
+   "by_size": [
+    {
+     "request_bytes": 1200,
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 171.7,
+     "p95": 178.3,
+     "max": 178.3,
+     "stalled": 0,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 405.4,
+     "connect_ms_median": 0.5
+    },
+    {
+     "request_bytes": 1300,
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 179.0,
+     "p95": 1773.3,
+     "max": 1773.3,
+     "stalled": 1,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 411.9,
+     "connect_ms_median": 0.5
+    },
+    {
+     "request_bytes": 1400,
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 1584.2,
+     "p95": 1683.0,
+     "max": 1683.0,
+     "stalled": 9,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 410.9,
+     "connect_ms_median": 0.5
+    },
+    {
+     "request_bytes": 1500,
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 1558.3,
+     "p95": 1616.4,
+     "max": 1616.4,
+     "stalled": 7,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 413.3,
+     "connect_ms_median": 0.4
+    },
+    {
+     "request_bytes": 2000,
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 1646.3,
+     "p95": 1795.4,
+     "max": 1795.4,
+     "stalled": 8,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 410.6,
+     "connect_ms_median": 0.5
+    }
+   ],
+   "padded_then_large": {
+    "padding": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 1587.0,
+     "p95": 1675.1,
+     "max": 1675.1,
+     "stalled": 10,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 404.8,
+     "connect_ms_median": 0.4
+    },
+    "then": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 429.6,
+     "p95": 444.5,
+     "max": 444.5,
+     "stalled": 0,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 404.8,
+     "connect_ms_median": 0.4
+    }
+   }
+  },
+  "direct_no_proxy": {
+   "small": {
+    "runs": 24,
+    "failed": 0,
+    "first_byte_ms_median": 398.6,
+    "p95": 1032.1,
+    "max": 1112.8,
+    "stalled": 0,
+    "retransmitted_runs": 0,
+    "retransmitted_bytes_max": 0,
+    "segment_bytes": [
+     1388
+    ],
+    "tls_ms_median": 236.3,
+    "connect_ms_median": 222.7
+   },
+   "large": {
+    "runs": 24,
+    "failed": 0,
+    "first_byte_ms_median": 395.2,
+    "p95": 1140.2,
+    "max": 1636.1,
+    "stalled": 1,
+    "retransmitted_runs": 0,
+    "retransmitted_bytes_max": 0,
+    "segment_bytes": [
+     1388
+    ],
+    "tls_ms_median": 229.2,
+    "connect_ms_median": 223.1
+   }
+  },
+  "recorded_at": {
+   "broker": "2026-12-25T06:05:52Z",
+   "controls": "2026-12-25T06:07:32Z"
+  },
+  "controls": {
+   "proxied_not_cloudflare": {
+    "small": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 134.8,
+     "p95": 137.9,
+     "max": 137.9,
+     "stalled": 0,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 411.8,
+     "connect_ms_median": 0.3,
+     "segment_shrunk_runs": 0
+    },
+    "large_in_small_writes": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 958.4,
+     "p95": 1693.3,
+     "max": 1693.3,
+     "stalled": 5,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 408.2,
+     "connect_ms_median": 0.4,
+     "segment_shrunk_runs": 0
+    },
+    "large": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 1559.3,
+     "p95": 1677.0,
+     "max": 1677.0,
+     "stalled": 8,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      8948
+     ],
+     "tls_ms_median": 411.6,
+     "connect_ms_median": 0.3,
+     "segment_shrunk_runs": 0
+    }
+   },
+   "direct_not_cloudflare": {
+    "small": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 79.5,
+     "p95": 152.8,
+     "max": 152.8,
+     "stalled": 0,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      1424
+     ],
+     "tls_ms_median": 74.3,
+     "connect_ms_median": 73.6,
+     "segment_shrunk_runs": 0
+    },
+    "large_in_small_writes": {
+     "runs": 10,
+     "failed": 0,
+     "first_byte_ms_median": 117.5,
+     "p95": 190.3,
+     "max": 190.3,
+     "stalled": 0,
+     "retransmitted_runs": 0,
+     "retransmitted_bytes_max": 0,
+     "segment_bytes": [
+      1424
+     ],
+     "tls_ms_median": 115.2,
+     "connect_ms_median": 75.8,
+     "segment_shrunk_runs": 0
+    },
+    "large": {
+     "runs": 10,
+     "failed": 1,
+     "first_byte_ms_median": 1091.3,
+     "p95": "failed",
+     "max": 1111.7,
+     "stalled": 5,
+     "retransmitted_runs": 8,
+     "retransmitted_bytes_max": 7836,
+     "segment_bytes": [
+      1424
+     ],
+     "tls_ms_median": 126.1,
+     "connect_ms_median": 69.8,
+     "errors": {
+      "EOFError": 1
+     },
+     "segment_shrunk_runs": 8
+    }
+   }
+  },
+  "gateway": {
+   "packet_bytes": 1500,
+   "sent": 10,
+   "answered": 10
+  },
+  "recorder": "python3 -I scripts/record-line-probe.py record broker controls --proxy-process <name> --proxied-site <host/path> --direct-site <host/path>",
+  "definitions": "Every run is a connection of its own to the deployed broker, which it asks for /healthz with a padding header, so that the whole request is one write of the size that is asked for. small is 1000 bytes and large 4096. tls_ms is the TLS handshake and first_byte_ms runs from the write to the first byte of the answer. A run is stalled when first_byte_ms is 1000 ms or more above the median of the small ones on the same way. p95 is the time that 95 of 100 runs stay within, a failed one being over every time. Without any answer on the direct way there is only its error, and no verdict. The ClientHello has 0.3 KB, so that the request is the first large write; only shipped_hello has one that is as large as that of the shipped binary (about 1.6 KB), before a large request. via_proxy goes where the shipped binary goes: through the proxy of the environment if there is one, or else to the address that the system resolves, which is one of the local proxy's own when it runs as a network device (route: tun, the address is reached through one). direct_no_proxy bypasses it within this process: the socket is bound to the physical interface, and so is the DNS query to the resolver of that interface. by_size are requests of other sizes, and padded_then_large sends 1500 bytes (relayproto.LargePacket) and, after the answer, 8000 on the same connection. retransmitted_bytes are of the probe's own socket, from the write to the first byte. On the way through the proxy that socket ends in the proxy on this machine, so it says nothing about the line. upstream is about the sockets that the proxy itself has on the physical interface, as nettop shows them: it is the one that was new after a run, had sent as much as the run, and was gone once the probe had closed its own. Runs with none or several of those are unattributed. controls ask two well-known sites that are not at Cloudflare, which whoever runs this names: one through the proxy, and one directly, which takes larger segments than the broker does. large_in_small_writes is the large request in writes of 1024 bytes, 3 ms apart: directly no packet of it is full, but the proxy may join them again. segment_shrunk_runs counts those in which the kernel made the segments of the connection smaller before the first byte came. gateway sends full packets to the router of this network. verdict names the ways to the broker that stall, not who is to blame for it: proxy_stall is only the way through the proxy, path_or_cf_stall only the direct one, both_stall both, calm_not_reproduced none. A way stalls when at least one in four large runs does and three times as many as small ones. cause is size_sensitive_loss when the large writes to the broker stall, the proxy's sockets send more again in those runs, and the direct control stalls with full packets and not with small ones. Where on the way the packets get lost, this does not show.",
+  "verdict": "proxy_stall",
+  "cause": "size_sensitive_loss",
+  "reasoning": "Through the proxy 15 of 24 large first writes to the broker stalled and 2 of 24 small ones; directly 1 of 24 and 0 of 24. Through the same proxy 8 of 10 large ones stalled to a site that is not at Cloudflare, and 5 of 10 in small writes. The proxy's own sockets on the physical interface had sent 7827.0 bytes again (median) in the stalled runs and 1208.0 in the others. Without any proxy 5 of 10 large writes stalled to a site that is not at Cloudflare and takes segments of 1424 bytes, and 0 of 10 in small writes; the kernel made the segments smaller in 8 runs of the large ones. Directly the broker takes segments of 1388 bytes at most. The router of this network answered 10 of 10 packets of 1500 bytes. Where the packets are lost is not shown."
+ }
+}
