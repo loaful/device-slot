@@ -285,7 +285,7 @@ func (a *androidSource) beside(ctx context.Context, lane *tunnel.ScreenLane, gen
 		t := time.NewTimer(encoderStart)
 		defer t.Stop()
 		select {
-		case <-s.firstKey:
+		case <-s.feed.firstKey:
 			s.setStreamGen(gen)
 			return androidCapture{s}, nil
 		case <-s.Done():
@@ -447,48 +447,24 @@ func (a *androidSource) close(running []hostCapture, reason envelope.Code) {
 type androidCapture struct{ *Session }
 
 func (c androidCapture) ended() (EndMessage, bool) {
-	c.mu.Lock()
-	end := EndMessage{Code: c.endCode, Message: c.endMsg}
-	lost := c.captureLost
-	c.mu.Unlock()
+	end, _, lost := c.feed.ended()
 	return end, lost && c.bridge.CheckActive() == nil
 }
 
 func (c androidCapture) subscribe(shotOnly, fresh bool, prev hostSub) (hostSub, error) {
-	var (
-		sub *Subscriber
-		err error
-	)
-	if p, ok := prev.(*Subscriber); ok {
-		// A new request keeps what is still in flight charged.
-		sub, err = c.resubscribe(fresh, p)
-	} else {
-		sub, err = c.Subscribe(shotOnly, fresh)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return sub, nil
+	return c.feed.attach(shotOnly, fresh, prev)
 }
 
-func (c androidCapture) unsubscribe(sub hostSub) { c.retireSubscriber(sub.(*Subscriber)) }
+func (c androidCapture) unsubscribe(sub hostSub) { c.feed.retire(sub.(*Subscriber)) }
 
-func (c androidCapture) newClient() uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.nextSubID++
-	return c.nextSubID
-}
+func (c androidCapture) newClient() uint64 { return c.feed.newID() }
 
 func (c androidCapture) submit(_ context.Context, client, lastID uint64, in InputMessage) (<-chan AckMessage, uint64) {
 	return c.SubmitInput(client, lastID, in)
 }
 
 func (c androidCapture) idle() (time.Time, bool) {
-	c.mu.Lock()
-	since := c.lastFrameAt
-	c.mu.Unlock()
-	return since, c.ctrlWriter.pressed()
+	return c.feed.lastFrame(), c.ctrlWriter.pressed()
 }
 
 // clientRetireBound bounds how long the end of a lane waits for a device write

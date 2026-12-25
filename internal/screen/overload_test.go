@@ -16,7 +16,7 @@ import (
 // keyframe comes when the last one was credited, once a second at most.
 type pathSim struct {
 	sub      *Subscriber
-	s        *Session
+	f        *videoFeed
 	now      time.Time
 	fps      time.Duration
 	perFrame time.Duration
@@ -26,8 +26,8 @@ type pathSim struct {
 
 func newPathSim(fps int) *pathSim {
 	p := &pathSim{now: time.Now(), fps: time.Duration(fps)}
-	p.s = &Session{nowFn: func() time.Time { return p.now }, barrierClosed: true}
-	p.sub = &Subscriber{session: p.s, credits: NewCreditWindow(0, fps), notify: make(chan struct{}, 1)}
+	p.f = &videoFeed{nowFn: func() time.Time { return p.now }, over: true}
+	p.sub = &Subscriber{feed: p.f, credits: NewCreditWindow(0, fps), notify: make(chan struct{}, 1)}
 	p.sub.SetCadence(CreditCadenceRelay)
 	p.sub.UpdateRTT(400 * time.Millisecond)
 	return p
@@ -162,9 +162,10 @@ func TestAPathOfKeyframesIsAnOverload(t *testing.T) {
 
 // What the picture fell behind survives a second stream request on the path.
 func TestARepeatedStreamRequestKeepsTheLag(t *testing.T) {
-	s := &Session{nowFn: time.Now, subs: map[uint64]*Subscriber{}, gop: NewGOPCache(0, 0, 0)}
+	f := newVideoFeed(60, 0, 0, time.Now)
+	f.hello = func(uint32, uint32, uint32, uint32) HelloMessage { return HelloMessage{} }
 	prev := &Subscriber{credits: NewCreditWindow(4, 60), lag: lagMeter{lag: time.Second}}
-	sub, err := s.resubscribe(false, prev)
+	sub, err := f.subscribe(false, false, prev)
 	if err != nil || sub.behind() != time.Second {
 		t.Fatalf("%v behind after the request (%v), want 1s", sub.behind(), err)
 	}
