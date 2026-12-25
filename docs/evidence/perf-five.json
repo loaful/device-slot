@@ -354,8 +354,8 @@
     "commit": "b63afb5"
    },
    {
-    "what": "the Host's answer to a Caller that asked for the relay picture before the Host knew those fields",
-    "now": "the fields are always there",
+    "what": "the Host's answer with the relay ceilings that it knows, by which a Caller told an older Host",
+    "now": "the Host answers with none, and the Caller goes by its own request",
     "commit": "b63afb5"
    },
    {
