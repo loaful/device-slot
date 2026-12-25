@@ -36,6 +36,16 @@ type wdaVideo struct {
 	procs  *ios.ProcessTracker
 }
 
+// phoneVideo is the encoder of a physical iPhone whose WebDriverAgent is w, nil
+// without the video helper, which `lend setup --ios` builds.
+func phoneVideo(p wdaLaunchParams, w screen.WDA, sid string, procs *ios.ProcessTracker) screen.VideoSource {
+	helper := ios.FindVideoHelper(p.stateDir)
+	if p.target.IsSimulator || helper == "" {
+		return nil
+	}
+	return wdaVideo{wda: w, sid: sid, helper: helper, procs: procs}
+}
+
 // Pairs: WebDriverAgent has one stream of pictures.
 func (v wdaVideo) Pairs() bool { return false }
 

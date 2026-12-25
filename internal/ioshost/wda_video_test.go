@@ -105,6 +105,9 @@ func TestFakeVideoHelper(t *testing.T) {
 		}
 		pic := make([]byte, binary.BigEndian.Uint32(head[1:]))
 		_, _ = io.ReadFull(in, pic)
+		if mode == "jpeg" { // of jpegOf
+			pic = pic[2:]
+		}
 		switch {
 		case mode == "die" && n == 1:
 			fmt.Fprintln(os.Stderr, "encode: -12903")

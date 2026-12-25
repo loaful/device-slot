@@ -781,8 +781,10 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "query WDA window size"}
 	}
 
+	videoProcs := ios.NewProcessTracker()
 	return WDAHandle{
 		Source:    client,
+		Video:     phoneVideo(p, client, sid, videoProcs),
 		SessionID: sid,
 		Window:    win,
 		DeleteSession: func(dctx context.Context) error {
@@ -792,7 +794,7 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 		Abort: func(reason envelope.Code) error {
 			err1 := client.Abort(reason)
 			err2 := runner.Abort(reason)
-			return errors.Join(err1, err2)
+			return errors.Join(err1, err2, videoProcs.Abort(reason))
 		},
 		WaitCleanup: runner.WaitCleanup,
 	}, nil
