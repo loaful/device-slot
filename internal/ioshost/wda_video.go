@@ -19,9 +19,11 @@ import (
 )
 
 const (
-	// helperAnswer bounds the video helper's work on one picture. It takes some
-	// milliseconds, and the first one up to a second.
+	// helperAnswer bounds the video helper's work on one picture, which takes some
+	// milliseconds. The first one waits for the encoder to start, up to a second
+	// and longer on a busy Mac: the screen gives up on it by itself then.
 	helperAnswer = 5 * time.Second
+	helperFirst  = 15 * time.Second
 	// What a record of the helper may hold: it is no H.264 above that.
 	helperMaxConfig = 4 << 10
 	helperMaxFrame  = 4 << 20
@@ -202,7 +204,7 @@ func (e *wdaEncoder) run(ctx context.Context, w screen.WDA) {
 }
 
 func (e *wdaEncoder) encode(ctx context.Context) error {
-	answers := bufio.NewReaderSize(e.proc.Stdout, 64<<10)
+	answers, within := bufio.NewReaderSize(e.proc.Stdout, 64<<10), helperFirst
 	for {
 		pic, key := e.due()
 		if pic == nil {
@@ -215,10 +217,11 @@ func (e *wdaEncoder) encode(ctx context.Context) error {
 				return ctx.Err()
 			}
 		}
-		f, err := e.ask(answers, pic, key)
+		f, err := e.ask(answers, pic, key, within)
 		if err != nil {
 			return fmt.Errorf("the video helper: %w", err)
 		}
+		within = helperAnswer
 		if len(f.Data) == 0 {
 			// Dropped to keep the bit rate. It is still owed: it may be the last
 			// one before the screen is still.
@@ -241,9 +244,9 @@ func (e *wdaEncoder) encode(ctx context.Context) error {
 }
 
 // ask has the helper encode pic, in the records of videohelper/main.swift.
-func (e *wdaEncoder) ask(answers io.Reader, pic []byte, key bool) (screen.EncodedFrame, error) {
+func (e *wdaEncoder) ask(answers io.Reader, pic []byte, key bool, within time.Duration) (screen.EncodedFrame, error) {
 	// Its stdin has no deadline, so one that hangs is ended.
-	hung := time.AfterFunc(helperAnswer, func() { e.cancel(fmt.Errorf("the video helper: no answer within %v", helperAnswer)) })
+	hung := time.AfterFunc(within, func() { e.cancel(fmt.Errorf("the video helper: no answer within %v", within)) })
 	defer hung.Stop()
 
 	var f screen.EncodedFrame
