@@ -188,7 +188,7 @@ An input `RecordAck{id, ok: true}` means the host has written the encoded contro
 
 Unknown `op` values return `RecordAck{ok: false, code: "service_not_allowed"}`.
 
-Every `RecordControl`, `RecordInput`, and `c2h` credit `RecordAck` carries `stream_gen` (string), echoing the latest `Hello.stream_gen`. A remote lease's `screen.sock` refuses a record without it (`invalid_input`; an untagged credit is dropped). No record that echoes another generation acts on the current attachment: an input is answered `RecordAck{id, ok: false, interrupted: true}` and reaches no device, a stale `stream` or `credit` is dropped before it touches any subscription, a stale `shot` ends with `RecordEnd{code: "superseded"}`, and `echo` is still answered.
+Every `RecordControl`, `RecordInput`, and `c2h` credit `RecordAck` carries `stream_gen` (string), echoing the latest `Hello.stream_gen`. A remote lease's `screen.sock` refuses a record without it (`invalid_input`; an untagged credit is dropped). No record that echoes another generation acts on the current attachment: an input is answered `RecordAck{id, ok: false, interrupted: true}` and reaches no device, a stale `stream` or `credit` is dropped before it touches any subscription (the first `stream` of a connection may cross the hello of a new capture, and then subscribes to that one), a stale `shot` ends with `RecordEnd{code: "superseded"}`, and `echo` is still answered.
 
 ### 4.6 `RecordEnd` (`0x06`, `h2c`, JSON)
 

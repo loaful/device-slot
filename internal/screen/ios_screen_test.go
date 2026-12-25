@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -347,39 +348,40 @@ func TestIOSLocalScreenGoesOnInMJPEG(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	watch := func(raw bool, frames int) (*screen.Client, *bytes.Buffer, chan error) {
+	watch := func(raw bool) (io.Reader, chan error) {
 		cl, err := screen.Dial(ctx, srv.SocketPath())
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = cl.Close() })
-		out, done := &bytes.Buffer{}, make(chan error, 1)
+		r, w := io.Pipe()
+		done := make(chan error, 1)
 		go func() {
-			_, err := cl.Watch(ctx, out, raw, frames)
+			_, err := cl.Watch(ctx, w, raw, 0)
+			_ = w.Close()
 			done <- err
 		}()
-		return cl, out, done
+		return r, done
 	}
-	_, _, raw := watch(true, 0)
-	_, framed, wire := watch(false, 2) // the keyframe, then a JPEG
+	rawOut, rawDone := watch(true)
+	if _, err := io.ReadFull(rawOut, make([]byte, len(testSPS))); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = io.Copy(io.Discard, rawOut) }()
+	framed, _ := watch(false)
 
 	pic := makeTestJPEG(t, 120, 200, 5)
-	time.Sleep(300 * time.Millisecond) // both have the picture
 	close(v.encoder(t, 0).broken)
 	close(v.encoder(t, 1).broken)
 	host.IngestForTest(wda.JPEGFrame{Data: pic})
-	if err := <-raw; envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+	if err := <-rawDone; envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
 		t.Errorf("the raw watch ended with %v", err)
 	}
-	if err := <-wire; err != nil {
-		t.Errorf("the framed watch ended with %v", err)
-	}
 	var codecs []string
-	var last []byte
-	for framed.Len() > 0 {
+	for jpeg := false; !jpeg; {
 		rec, err := screen.ReadRawRecord(framed)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("the framed watch ended after %v: %v", codecs, err)
 		}
 		switch rec.Type {
 		case screen.RecordHello:
@@ -395,12 +397,13 @@ func TestIOSLocalScreenGoesOnInMJPEG(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			last = f.AnnexB
+			jpeg = bytes.Equal(f.AnnexB, pic)
 		}
 	}
-	if len(codecs) != 2 || codecs[1] != screen.CodecMJPEG || !bytes.Equal(last, pic) {
-		t.Errorf("the framed watch saw %v and ended with %d bytes", codecs, len(last))
+	if len(codecs) != 2 || codecs[1] != screen.CodecMJPEG {
+		t.Errorf("the framed watch saw %v", codecs)
 	}
+	go func() { _, _ = io.Copy(io.Discard, framed) }()
 	cl, err := screen.Dial(ctx, srv.SocketPath())
 	if err != nil {
 		t.Fatal(err)

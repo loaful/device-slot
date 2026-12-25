@@ -557,18 +557,22 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 				// The generation check and the (re)subscription are one
 				// critical section (laneWriteMu -> laneMu -> muxMu): a stale
 				// stream request never touches the subscription to the current
-				// capture. A re-request keeps this connection subscribed; the
+				// capture. The first one of a connection may cross the hello of a
+				// new capture, and nobody sends it again: it joins that one. A
+				// re-request keeps this connection subscribed; the
 				// Host restarts its subscription on every stream. Between two
 				// captures the Host only notes that someone watches.
 				p.laneWriteMu.Lock()
 				p.laneMu.Lock()
-				if gen != p.streamGen {
+				p.muxMu.Lock()
+				_, already := p.streamSubs[l]
+				if gen != p.streamGen && (already || gen == 0 || gen > p.streamGen) {
+					p.muxMu.Unlock()
 					p.laneMu.Unlock()
 					p.laneWriteMu.Unlock()
 					continue
 				}
-				p.muxMu.Lock()
-				if _, already := p.streamSubs[l]; !already {
+				if !already {
 					// What streamed before this connection joined is not
 					// owed by it.
 					l.offered, l.consumed, l.awaitKey, l.progressAt = p.rxSeq, p.rxSeq, false, p.nowFn()
