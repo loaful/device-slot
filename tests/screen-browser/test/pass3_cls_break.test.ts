@@ -926,6 +926,85 @@ test(
 );
 
 test(
+  "screenui iOS: a new capture in the other codec takes the picture over on the open socket, #stage stays, and a tap still arrives",
+  { timeout: 60_000 },
+  async () => {
+    assert.ok(browser);
+    const sock = await startScriptedScreenSocket("ds-p3-codec-");
+    const uiProc = await startTestProc(
+      screenPageBin,
+      "TestScreenUIPageHarness",
+      {
+        DEVICE_SLOT_SCREENUI_HARNESS: "1",
+        DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: sock.sockPath,
+        DEVICE_SLOT_SCREENUI_HARNESS_TTL: "300",
+      },
+      "DS_UI_READY=",
+    );
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await ctx.newPage();
+      const obs = await installPass3Observers(page);
+      await page.goto(uiProc.ready, { waitUntil: "domcontentloaded" });
+      const client = await sock.waitClient();
+      const hello = (codec: string, stream_gen: string, fallback?: string) =>
+        encodeHelloRecord({
+          protocol: WIRE_PROTOCOL,
+          rights: "interact",
+          codec,
+          fallback,
+          platform: "ios",
+          device_kind: "simulator",
+          input: ["tap", "swipe", "home", "volume_up", "volume_down", "lock", "text"],
+          epoch: 1,
+          width: 320,
+          height: 240,
+          initial_credits: 16,
+          stream_gen,
+        });
+      const key = (seq: bigint, annexb: Uint8Array) =>
+        encodeVideoRecord({ epoch: 1, seq, ptsUs: seq * 16_000n, flags: FlagVideoKeyFrame, captureAgeMs: 4, annexb });
+
+      client.write(hello("h264", "1"));
+      client.write(encodeStatusRecord({ state: "live", path: "direct_lan" }));
+      client.write(key(1n, h264KeyBytes));
+      await page.waitForFunction(() => (window.__dsScreen?.getState().decodedFrames ?? 0) >= 1);
+      assert.notEqual(await page.evaluate(() => window.__dsScreen!.getState().rendererKind), "mjpeg-canvas");
+      const baseStage = (await page.locator("#stage").boundingBox())!;
+
+      client.write(encodeStatusRecord({ state: "reconnecting", path: "direct_lan", reason: "lane_lost" }));
+      client.write(hello("mjpeg", "2", "video_encoder_failed"));
+      client.write(encodeStatusRecord({ state: "live", path: "direct_lan" }));
+      client.write(key(1n, landscapeJpeg));
+      await page.waitForFunction(() => {
+        const st = window.__dsScreen!.getState();
+        return st.rendererKind === "mjpeg-canvas" && st.decodedFrames >= 2 && !st.inputHeld;
+      });
+      const after = await page.evaluate(() => ({
+        state: window.__dsScreen!.getState(),
+        displays: document.querySelectorAll("#screen-mount video, #screen-mount canvas").length,
+      }));
+      assert.equal(after.displays, 1, "the picture before stayed on the page");
+      assert.equal(after.state.streamGen, "2");
+      assert.equal(after.state.wsDisconnects, 0);
+      assert.deepEqual(after.state.errors, []);
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "codec change");
+
+      const box = (await page.locator("#screen-display").boundingBox())!;
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await page.waitForTimeout(100);
+      const touches = sock.inputs.filter((i) => i.op === "touch");
+      assert.deepEqual(touches.map((i) => i.action), ["down", "up"], "a tap is sent once");
+      assert.ok(touches.every((i) => i.stream_gen === "2" && Math.abs(i.x! - 160) <= 2 && Math.abs(i.y! - 120) <= 2), touches.map((i) => `${i.stream_gen} ${i.x},${i.y}`).join("; "));
+      await assertClean(page, obs, "codec change");
+    } finally {
+      await uiProc.stop();
+      await sock.close();
+    }
+  },
+);
+
+test(
   "Pass 3 screenui iOS MJPEG: platform-adaptive hardware bar (Home/Lock/Vol/text drawer), 96-char name, and 30 fps MJPEG rotation across geometry epochs with CLS === 0 and 0px stage delta",
   { timeout: 60_000 },
   async () => {

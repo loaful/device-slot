@@ -19,7 +19,7 @@ import (
 )
 
 // LocalScreenConfig configures a local iOS screen serve session backed by a
-// verified lease-scoped WDA runner, screen.MJPEGSession, and 0600 AF_UNIX
+// verified lease-scoped WDA runner, a screen.HostScreen, and 0600 AF_UNIX
 // screen.sock under a single session.Gate without requiring a remote ticket.
 type LocalScreenConfig struct {
 	Target         ios.Target
@@ -40,16 +40,15 @@ type LocalScreenConfig struct {
 	Now            func() time.Time
 }
 
-// LocalScreen owns one live local iOS WDA + MJPEG screen.sock session and its
+// LocalScreen owns one live local iOS WDA + screen.sock session and its
 // synchronous session.Gate revocation barrier and post-barrier housekeeping.
 type LocalScreen struct {
 	gate       *session.Gate
 	handle     WDAHandle
-	mjpegSess  *screen.MJPEGSession
-	sockSrv    *screen.MJPEGSocketServer
+	lanes      *screen.LocalLanes
+	sockSrv    *screen.RemoteProxy
 	stagingDir string
 	expiryTmr  *time.Timer
-	cancelSess context.CancelFunc
 	done       chan struct{}
 	closeDone  sync.Once
 
@@ -62,7 +61,7 @@ type LocalScreen struct {
 // StartLocalScreen validates verified WDA build artifacts, reaps any dead-host
 // orphan WDA runners for Target, launches and verifies the WDA runner (with
 // the mandatory /usr/sbin/lsof loopback-only gate on simulators and /status
-// per-lease identity token binding), starts screen.MJPEGSession, and serves
+// per-lease identity token binding), and serves the screen as
 // device-slot-screen/2 over <StateDir>/leases/<LeaseID>/screen.sock.
 func StartLocalScreen(ctx context.Context, cfg LocalScreenConfig) (*LocalScreen, error) {
 	if err := ios.ValidateTarget(cfg.Target); err != nil {
@@ -216,9 +215,10 @@ func StartLocalScreen(ctx context.Context, cfg LocalScreenConfig) (*LocalScreen,
 		return cleanupOnStartErr(err)
 	}
 
-	sessCtx, cancelSess := context.WithCancel(context.Background())
-	mjpegSess, err := screen.StartMJPEGSession(sessCtx, screen.MJPEGSessionConfig{
-		Source:      handle.Source,
+	scr, err := screen.NewIOSHostScreen(screen.IOSScreenConfig{
+		WDA:         handle.Source,
+		Video:       handle.Video,
+		OnFallback:  auditFallback(cfg.StateDir, cfg.LeaseID, cfg.Fence, nowFn),
 		SessionID:   handle.SessionID,
 		Rights:      cfg.Rights,
 		DeviceKind:  screenKind,
@@ -228,40 +228,37 @@ func StartLocalScreen(ctx context.Context, cfg LocalScreenConfig) (*LocalScreen,
 		Now:         nowFn,
 	})
 	if err != nil {
-		cancelSess()
 		return cleanupOnStartErr(err)
 	}
-	if err := gate.RegisterSink(session.Sink{
-		Name: "ios-mjpeg-session",
-		Abort: func(reason envelope.Code) error {
-			return mjpegSess.CloseWithReason(reason, "access revoked")
-		},
-	}); err != nil {
-		_ = mjpegSess.CloseWithReason(envelope.As(err).Code, "access revoked")
-		cancelSess()
+	if err := gate.RegisterSink(screenSink(scr)); err != nil {
+		scr.Close(envelope.As(err).Code)
 		return cleanupOnStartErr(err)
 	}
 
 	if handle.PublishReady != nil {
 		if err := handle.PublishReady(nil); err != nil {
-			cancelSess()
 			return cleanupOnStartErr(err)
 		}
 	}
 
-	sockSrv, err := screen.StartMJPEGSocketServer(cfg.StateDir, cfg.LeaseID, "", mjpegSess)
+	lanes := screen.NewLocalLanes(scr, cfg.Rights)
+	sockSrv, err := screen.StartRemoteProxy(screen.RemoteProxyConfig{Session: lanes, StateDir: cfg.StateDir, LeaseID: cfg.LeaseID})
+	if err == nil {
+		if err = sockSrv.EnsureReady(ctx); err != nil {
+			_ = sockSrv.Close()
+		}
+	}
 	if err != nil {
-		cancelSess()
+		lanes.Close()
 		return cleanupOnStartErr(err)
 	}
 
 	ls := &LocalScreen{
 		gate:       gate,
 		handle:     handle,
-		mjpegSess:  mjpegSess,
+		lanes:      lanes,
 		sockSrv:    sockSrv,
 		stagingDir: stagingDir,
-		cancelSess: cancelSess,
 		done:       make(chan struct{}),
 	}
 
@@ -277,7 +274,7 @@ func StartLocalScreen(ctx context.Context, cfg LocalScreenConfig) (*LocalScreen,
 
 	go func() {
 		select {
-		case <-mjpegSess.Done():
+		case <-lanes.Done():
 			ls.signalDone()
 		case <-gate.Done():
 			ls.signalDone()
@@ -297,11 +294,11 @@ func (ls *LocalScreen) signalDone() {
 // SocketPath returns the bound AF_UNIX screen.sock path.
 func (ls *LocalScreen) SocketPath() string { return ls.sockSrv.SocketPath() }
 
-// Info returns the initial device-slot-screen/2 HelloMessage (codec=mjpeg).
-func (ls *LocalScreen) Info() screen.HelloMessage { return ls.mjpegSess.Info() }
+// Info returns the newest device-slot-screen/2 HelloMessage.
+func (ls *LocalScreen) Info() screen.HelloMessage { return ls.sockSrv.Hello() }
 
 // Done is closed when the local iOS screen session ends (revocation, TTL
-// expiry, or fatal MJPEG stream termination).
+// expiry, or an end of the picture that nothing brings back).
 func (ls *LocalScreen) Done() <-chan struct{} { return ls.done }
 
 // CleanupPending reports whether post-barrier WDA runner teardown failed
@@ -337,9 +334,8 @@ func (ls *LocalScreen) teardown(reason envelope.Code) error {
 		if ls.expiryTmr != nil {
 			ls.expiryTmr.Stop()
 		}
-		ls.cancelSess()
 		abortErr := ls.gate.Revoke(reason)
-		_ = ls.mjpegSess.CloseWithReason(reason, "session closed")
+		ls.lanes.Close()
 		_ = ls.sockSrv.Close()
 
 		var cleanErr error

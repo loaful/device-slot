@@ -311,9 +311,9 @@ func TestConfigPrependGOPCacheJoinAndEpochReset(t *testing.T) {
 
 	// Wait until the initial GOP (IDR + 2 deltas) is cached on the static screen.
 	waitUntil(t, 2*time.Second, func() bool {
-		sess.mu.Lock()
-		defer sess.mu.Unlock()
-		_, _, _, frames, valid := sess.gop.Snapshot()
+		sess.feed.mu.Lock()
+		defer sess.feed.mu.Unlock()
+		_, _, _, frames, valid := sess.feed.gop.Snapshot()
 		return valid && len(frames) == 3
 	})
 
@@ -1461,7 +1461,7 @@ func TestRevokeDataBarrierStuckWriteAndConcurrentCallers(t *testing.T) {
 	sess := &Session{
 		controlStream: stuckConn,
 		ctrlWriter:    cw,
-		subs:          map[uint64]*Subscriber{},
+		feed:          newVideoFeed(60, 0, 0, time.Now),
 		done:          make(chan struct{}),
 		barrierDone:   make(chan struct{}),
 	}
@@ -1673,8 +1673,7 @@ func TestWatchEndFlushAndUnexpectedEOF(t *testing.T) {
 
 	// 3. Input draining rejects new external inputs before ReleaseAllInputs runs.
 	drainSess := &Session{
-		subs:          map[uint64]*Subscriber{},
-		gop:           NewGOPCache(1080, 2400, 2*1024*1024),
+		feed:          newVideoFeed(60, 0, 0, time.Now),
 		rights:        RightsInteract,
 		inputDraining: true,
 	}

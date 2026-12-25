@@ -29,9 +29,10 @@ import (
 	"github.com/loaful/device-slot/internal/wda"
 )
 
-type cliFakeMJPEGSource struct{}
+type cliFakeMJPEGSource struct{ pic []byte }
 
-func (cliFakeMJPEGSource) StreamMJPEG(ctx context.Context, _ func(wda.JPEGFrame) bool) error {
+func (f cliFakeMJPEGSource) StreamMJPEG(ctx context.Context, onFrame func(wda.JPEGFrame) bool) error {
+	onFrame(wda.JPEGFrame{Data: f.pic})
 	<-ctx.Done()
 	return ctx.Err()
 }
@@ -69,8 +70,9 @@ func makeCLITestJPEG(t *testing.T, w, h int) []byte {
 //   - `screen shot --format jpeg` writes valid raw JPEG bytes
 //   - `screen shot --format h264` and `screen watch --format h264` refuse MJPEG with capability_unsupported (exit 5)
 func TestScreenShotMJPEGPureGoAndCodecMismatch(t *testing.T) {
-	mjpegSess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
-		Source:     cliFakeMJPEGSource{},
+	wantJPEG := makeCLITestJPEG(t, 64, 48)
+	host, err := screen.NewIOSHostScreen(screen.IOSScreenConfig{
+		WDA:        cliFakeMJPEGSource{wantJPEG},
 		SessionID:  "ABCDEF01-2345-6789-ABCD-EF0123456789",
 		Rights:     screen.RightsInteract,
 		DeviceKind: screen.DeviceKindSimulator,
@@ -80,10 +82,7 @@ func TestScreenShotMJPEGPureGoAndCodecMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer mjpegSess.Close()
-
-	wantJPEG := makeCLITestJPEG(t, 64, 48)
-	mjpegSess.IngestFrame(wda.JPEGFrame{Data: wantJPEG})
+	defer host.Close(envelope.CodePreempted)
 
 	sockDir, err := os.MkdirTemp("/tmp", "ds-mjpeg-")
 	if err != nil {
@@ -91,7 +90,9 @@ func TestScreenShotMJPEGPureGoAndCodecMismatch(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	sockPath := filepath.Join(sockDir, "screen.sock")
-	srv, err := screen.StartMJPEGSocketServer("", "", sockPath, mjpegSess)
+	lanes := screen.NewLocalLanes(host, screen.RightsInteract)
+	defer lanes.Close()
+	srv, err := screen.StartRemoteProxy(screen.RemoteProxyConfig{Session: lanes, ExplicitSocketPath: sockPath})
 	if err != nil {
 		t.Fatal(err)
 	}

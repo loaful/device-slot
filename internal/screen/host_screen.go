@@ -11,7 +11,6 @@ import (
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/tunnel"
-	"github.com/loaful/device-slot/internal/wda"
 )
 
 // A capture that the device side ended (scrcpy-server died, its stream broke)
@@ -81,8 +80,9 @@ type hostSource interface {
 	// took by the end of the lane.
 	ready(ctx context.Context, lane *tunnel.ScreenLane, tier PathClass)
 	unready()
-	// close ends the source for good, with the captures that still run. It
-	// does not wait: the lease owner's WaitCleanup does.
+	// close ends the source for good, with the captures that still run. The
+	// access barrier calls it, so it waits for nothing that takes a device's
+	// time: the lease owner's WaitCleanup does.
 	close(running []hostCapture, reason envelope.Code)
 }
 
@@ -252,6 +252,10 @@ func (w *waitingServer) failed() bool {
 const encoderStart = time.Second
 
 func (a *androidSource) differ(asked tunnel.ScreenOpenRequest, x, y PathClass) bool {
+	return encodersDiffer(asked, x, y)
+}
+
+func encodersDiffer(asked tunnel.ScreenOpenRequest, x, y PathClass) bool {
 	of, err := ResolveEncoderOptions(x, asked)
 	other, oerr := ResolveEncoderOptions(y, asked)
 	return err == nil && oerr == nil && of != other
@@ -285,7 +289,7 @@ func (a *androidSource) beside(ctx context.Context, lane *tunnel.ScreenLane, gen
 		t := time.NewTimer(encoderStart)
 		defer t.Stop()
 		select {
-		case <-s.firstKey:
+		case <-s.feed.firstKey:
 			s.setStreamGen(gen)
 			return androidCapture{s}, nil
 		case <-s.Done():
@@ -447,48 +451,24 @@ func (a *androidSource) close(running []hostCapture, reason envelope.Code) {
 type androidCapture struct{ *Session }
 
 func (c androidCapture) ended() (EndMessage, bool) {
-	c.mu.Lock()
-	end := EndMessage{Code: c.endCode, Message: c.endMsg}
-	lost := c.captureLost
-	c.mu.Unlock()
+	end, _, lost := c.feed.ended()
 	return end, lost && c.bridge.CheckActive() == nil
 }
 
 func (c androidCapture) subscribe(shotOnly, fresh bool, prev hostSub) (hostSub, error) {
-	var (
-		sub *Subscriber
-		err error
-	)
-	if p, ok := prev.(*Subscriber); ok {
-		// A new request keeps what is still in flight charged.
-		sub, err = c.resubscribe(fresh, p)
-	} else {
-		sub, err = c.Subscribe(shotOnly, fresh)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return sub, nil
+	return c.feed.attach(shotOnly, fresh, prev)
 }
 
-func (c androidCapture) unsubscribe(sub hostSub) { c.retireSubscriber(sub.(*Subscriber)) }
+func (c androidCapture) unsubscribe(sub hostSub) { c.feed.retire(sub.(*Subscriber)) }
 
-func (c androidCapture) newClient() uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.nextSubID++
-	return c.nextSubID
-}
+func (c androidCapture) newClient() uint64 { return c.feed.newID() }
 
 func (c androidCapture) submit(_ context.Context, client, lastID uint64, in InputMessage) (<-chan AckMessage, uint64) {
 	return c.SubmitInput(client, lastID, in)
 }
 
 func (c androidCapture) idle() (time.Time, bool) {
-	c.mu.Lock()
-	since := c.lastFrameAt
-	c.mu.Unlock()
-	return since, c.ctrlWriter.pressed()
+	return c.feed.lastFrame(), c.ctrlWriter.pressed()
 }
 
 // clientRetireBound bounds how long the end of a lane waits for a device write
@@ -502,169 +482,4 @@ func (c androidCapture) detach(client uint64, reason envelope.Code) {
 		c.RevokeDataBarrier(envelope.CodeInternal, "screen control socket wedged")
 	}
 	c.CloseDeferringDeviceCleanup(reason)
-}
-
-// --- iOS ---
-
-// NewMJPEGHostScreen returns the screen that serves sess.
-func NewMJPEGHostScreen(sess *MJPEGSession) *HostScreen {
-	return &HostScreen{src: mjpegSource{sess}}
-}
-
-// mjpegSource serves one WebDriverAgent stream, which outlives the lanes: a
-// tier is a setting of it.
-type mjpegSource struct{ s *MJPEGSession }
-
-// differ: there are two presets, one of them for every route but a direct one.
-func (m mjpegSource) differ(_ tunnel.ScreenOpenRequest, a, b PathClass) bool {
-	return (a == PathDirect) != (b == PathDirect)
-}
-
-func (m mjpegSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, tier PathClass) (hostCapture, error) {
-	path := lane.Link.Path()
-	switch {
-	case tier != PathDirect:
-		path = tunnel.PathRelay
-	case tunnel.RelayTier(path):
-		path = tunnel.PathDirectP2P
-	}
-	if err := applyPathPresetWithRetry(ctx, m.s, path); err != nil {
-		code := envelope.CodeCapabilityUnsupported
-		if ctx.Err() != nil {
-			code = envelope.CodePreempted
-		} else if ae := envelope.As(err); ae.Code != "" && ae.Code != envelope.CodeInternal {
-			code = ae.Code
-		}
-		return nil, envelope.New(code, "wda_unavailable(preset_failed)")
-	}
-	if gen > 1 {
-		// The picture begins with the next JPEG, not with one from before.
-		m.s.mu.Lock()
-		m.s.lastFrame = nil
-		m.s.mu.Unlock()
-	}
-	return &mjpegCapture{MJPEGSession: m.s, link: lane.Link, gen: FormatStreamGen(gen)}, nil
-}
-
-// pairs: there is one stream, and its tier is a setting of it.
-func (m mjpegSource) pairs() bool { return false }
-
-func (m mjpegSource) beside(context.Context, *tunnel.ScreenLane, uint64, PathClass) (hostCapture, error) {
-	return nil, errOneEncoder
-}
-
-func (m mjpegSource) ready(context.Context, *tunnel.ScreenLane, PathClass) {}
-func (m mjpegSource) unready()                                             {}
-
-// close leaves the stream alone: the lease's driver ends it.
-func (m mjpegSource) close([]hostCapture, envelope.Code) {}
-
-type mjpegCapture struct {
-	*MJPEGSession
-	link     tunnel.ScreenLink
-	gen      string
-	inflight sync.WaitGroup // inputs that WebDriverAgent may still run
-}
-
-func (c *mjpegCapture) Info() HelloMessage {
-	h := c.MJPEGSession.Info()
-	h.StreamGen = c.gen
-	return h
-}
-
-func (c *mjpegCapture) ended() (EndMessage, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return EndMessage{Code: c.endCode, Message: c.endMsg}, false
-}
-
-func (c *mjpegCapture) subscribe(shotOnly, fresh bool, prev hostSub) (hostSub, error) {
-	sub, err := c.Subscribe(shotOnly, fresh)
-	if err != nil {
-		return nil, err
-	}
-	if p, ok := prev.(mjpegSub); ok {
-		// A new request keeps what is still in flight charged.
-		sub.credits.inherit(p.credits)
-	}
-	hello := c.Info() // of the frame that may be queued already
-	sub.mu.Lock()
-	if sub.pendingHello == nil {
-		sub.pendingHello = &hello
-	}
-	sub.mu.Unlock()
-	return mjpegSub{sub, c.link, c.gen}, nil
-}
-
-func (c *mjpegCapture) unsubscribe(sub hostSub) { c.retireSubscriber(sub.(mjpegSub).MJPEGSubscriber) }
-
-func (c *mjpegCapture) newClient() uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.nextSubID++
-	return c.nextSubID
-}
-
-func (c *mjpegCapture) submit(ctx context.Context, client, lastID uint64, in InputMessage) (<-chan AckMessage, uint64) {
-	c.inflight.Add(1)
-	return c.SubmitInputCtx(ctx, client, lastID, in, c.inflight.Done)
-}
-
-func (c *mjpegCapture) idle() (time.Time, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, g := range c.gestures {
-		if g.Active() {
-			return c.changedAt, true
-		}
-	}
-	return c.changedAt, false
-}
-
-func (c *mjpegCapture) detach(client uint64, _ envelope.Code) {
-	c.inputQueue.DrainCancelled()
-	c.ReleaseClientInputs(client)
-	c.inflight.Wait()
-}
-
-type mjpegSub struct {
-	*MJPEGSubscriber
-	link tunnel.ScreenLink
-	gen  string
-}
-
-// next encodes a moving picture again for the way that serves now: a direct
-// route goes from the local network to another way, and back, under a capture
-// that stays. The local network has room for the picture as it came.
-func (s mjpegSub) next(ctx context.Context) (subscriberEvent, bool) {
-	ev, ok := s.NextEvent(ctx)
-	if path := s.link.Path(); ev.Moving && path != tunnel.PathDirectLAN {
-		ev.Video.AnnexB = recompressJPEG(ev.Video.AnnexB, wda.PresetForPath(path).Quality)
-	}
-	if ev.Hello != nil {
-		ev.Hello.StreamGen = s.gen
-	}
-	return subscriberEvent{hello: ev.Hello, video: ev.Video, end: ev.End}, ok
-}
-
-func (s mjpegSub) keyWaits() bool { return false }
-
-// lost: each picture is a group of its own, so only that one is gone.
-func (s mjpegSub) lost() { s.credits.Unsend() }
-
-// behind: every JPEG is complete, so a slow path only shows fewer of them.
-func (s mjpegSub) behind() time.Duration { return 0 }
-func (s mjpegSub) forgive()              {}
-
-func applyPathPresetWithRetry(ctx context.Context, sess *MJPEGSession, path tunnel.PathKind) error {
-	err := sess.ApplyPathPreset(ctx, path)
-	if err == nil {
-		return nil
-	}
-	select {
-	case <-time.After(50 * time.Millisecond):
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	return sess.ApplyPathPreset(ctx, path)
 }

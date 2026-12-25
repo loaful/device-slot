@@ -263,6 +263,7 @@ export function nextStateFetchRetryDelayMs(consecutiveFailures: number): number 
 export interface HelloGenEpoch {
   epoch: number;
   stream_gen?: string;
+  codec?: string;
 }
 
 export type HelloTransitionResult =
@@ -307,6 +308,10 @@ export function validateHelloTransition(
   const nextGen = next.stream_gen ? BigInt(next.stream_gen) : 0n;
   const genChanged = prev.stream_gen !== next.stream_gen;
   const epochChanged = prev.epoch !== next.epoch;
+  // An iOS screen may go on in the other codec, as a new capture.
+  if (!genChanged && prev.codec !== next.codec) {
+    return { ok: false, error: `codec change ${prev.codec ?? ""} -> ${next.codec ?? ""} within one stream_gen` };
+  }
 
   if (isSocketFirstHello) {
     if (prevGen > 0n && nextGen < prevGen) {

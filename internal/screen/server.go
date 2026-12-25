@@ -299,7 +299,7 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 			// A live re-request (a fresh keyframe after a page overflow or a
 			// visibility resume) replaces the video subscription only: the
 			// connection keeps its client id and every held input.
-			s.session.retireSubscriber(prev)
+			s.session.feed.retire(prev)
 			if prevDone != nil {
 				<-prevDone
 			}
@@ -311,7 +311,7 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 		if live {
 			// The re-request keeps the frames still in flight charged and
 			// waits for a fresh IDR (spec §12), like a remote lane's.
-			sub, err = s.session.resubscribe(fresh, prev)
+			sub, err = s.session.feed.subscribe(false, fresh, prev)
 		} else {
 			sub, err = s.session.Subscribe(shotOnly, fresh)
 		}
@@ -440,10 +440,7 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 			if cid == 0 {
 				// Assign a stable client ID for input-only connections so
 				// pressed pointers/keys are still tracked and released on disconnect.
-				s.session.mu.Lock()
-				s.session.nextSubID++
-				cid = s.session.nextSubID
-				s.session.mu.Unlock()
+				cid = s.session.feed.newID()
 				clientID = cid
 			}
 			subMu.Unlock()

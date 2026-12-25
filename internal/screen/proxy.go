@@ -168,6 +168,13 @@ func (p *RemoteProxy) Close() error {
 	})
 }
 
+// Hello is the hello of the newest capture, zero before the first (EnsureReady).
+func (p *RemoteProxy) Hello() HelloMessage {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	return p.hello
+}
+
 // Interrupts counts the requests answered as interrupted because the capture
 // they were meant for ended (tests).
 func (p *RemoteProxy) Interrupts() uint64 {

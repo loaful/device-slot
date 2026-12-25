@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/tunnel"
 	"github.com/loaful/device-slot/internal/wda"
@@ -720,8 +721,8 @@ func BenchmarkMJPEGIngestFrame(b *testing.B) {
 
 	b.Run("open_128KiB", func(b *testing.B) {
 		src := newFakeMJPEGSource(390, 844)
-		sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
-			Source:              src,
+		sess, err := screen.StartMJPEGSession(context.Background(), screen.IOSScreenConfig{
+			WDA:                 src,
 			SessionID:           "ABCDEF01-2345-6789-ABCD-EF0123456789",
 			Rights:              screen.RightsInteract,
 			DeviceKind:          screen.DeviceKindSimulator,
@@ -755,8 +756,8 @@ func BenchmarkMJPEGIngestFrame(b *testing.B) {
 
 	b.Run("closed_128KiB", func(b *testing.B) {
 		src := newFakeMJPEGSource(390, 844)
-		sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
-			Source:        src,
+		sess, err := screen.StartMJPEGSession(context.Background(), screen.IOSScreenConfig{
+			WDA:           src,
 			SessionID:     "ABCDEF01-2345-6789-ABCD-EF0123456789",
 			Rights:        screen.RightsInteract,
 			DeviceKind:    screen.DeviceKindSimulator,
@@ -860,8 +861,8 @@ func BenchmarkMJPEGLaneVideoPipeline(b *testing.B) {
 			}
 			defer cl.Close(false, "")
 
-			sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
-				Source:              cl,
+			host, err := screen.NewIOSHostScreen(screen.IOSScreenConfig{
+				WDA:                 cl,
 				SessionID:           sid,
 				Rights:              screen.RightsInteract,
 				DeviceKind:          screen.DeviceKindSimulator,
@@ -873,9 +874,9 @@ func BenchmarkMJPEGLaneVideoPipeline(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer sess.Close()
+			defer host.Close(envelope.CodePreempted)
 
-			lc := serveMJPEGLane(b, screen.NewMJPEGHostScreen(sess), tunnel.PathDirectLAN)
+			lc := serveMJPEGLane(b, host, tunnel.PathDirectLAN)
 			lc.stream()
 			// Warm up 1 frame so TCP/WDA reader and subscriber are settled.
 			triggerCh <- 0
@@ -899,7 +900,7 @@ func BenchmarkMJPEGLaneVideoPipeline(b *testing.B) {
 			close(stopSrv)
 			lc.end()
 			_ = cl.Close(false, "")
-			_ = sess.Close()
+			host.Close(envelope.CodePreempted)
 			<-srvDone
 		})
 	}

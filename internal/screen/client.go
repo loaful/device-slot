@@ -375,6 +375,10 @@ func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 			if herr != nil {
 				return ShotResult{}, herr
 			}
+			if h.StreamGen != curHello.StreamGen {
+				buf.Reset() // of a capture that is over
+				res.FrameCount = 0
+			}
 			curHello = h
 			res.Codec = h.Codec
 			res.Epoch = h.Epoch
@@ -523,6 +527,9 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 			h, herr := c.applyMidstreamHello(rec.Body)
 			if herr != nil {
 				return stats, herr
+			}
+			if rawH264 && h.Codec != CodecH264 {
+				return stats, envelope.New(envelope.CodeCapabilityUnsupported, "the screen went on in %s; use --format wire", h.Codec)
 			}
 			if h.StreamGen != prevGen {
 				water.Reset() // a new generation counts its seqs afresh
