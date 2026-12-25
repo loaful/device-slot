@@ -30,6 +30,8 @@ type watched struct {
 	slow           time.Duration // how late a request is answered
 	quiet          int           // so many sockets from now on open and carry nothing
 	late           int           // so many requests are met at once and answered after 2.5 s
+	turns          time.Duration // by turns, a request arrives so late or is answered so late
+	turn           bool
 }
 
 func (w *watched) Accept() (net.Conn, error) {
@@ -152,15 +154,23 @@ func startBroker(t *testing.T) (*watched, string) {
 		if quiet {
 			w.quiet--
 		}
+		lateBy := 2500 * time.Millisecond
 		if late {
 			w.late--
+		}
+		if w.turns > 0 {
+			if w.turn = !w.turn; w.turn {
+				late, lateBy = true, w.turns
+			} else {
+				slow = w.turns
+			}
 		}
 		w.mu.Unlock()
 		if quiet {
 			rw = takeover{rw, func(c net.Conn) net.Conn { return &quietConn{Conn: c} }, false}
 		}
 		if late {
-			from := time.Now().Add(2500 * time.Millisecond)
+			from := time.Now().Add(lateBy)
 			rw = takeover{rw, func(c net.Conn) net.Conn { return &lateConn{Conn: c, from: from} }, true}
 		}
 		if hold != nil {
@@ -342,6 +352,23 @@ func TestASlowAnswerStillOpensTheRoom(t *testing.T) {
 	if !metEverywhere(a, b)() {
 		t.Error("a later answer took a socket away")
 	}
+	if opened, _ := w.counts(); opened > 12 {
+		t.Errorf("%d connections, want at most twice the 6 of a fast broker", opened)
+	}
+}
+
+// The requests of one dial may reach the room in another order than they were
+// made, and their answers this side in yet another. The socket that has the seat
+// in the end is one of theirs, and nobody asks again meanwhile: that would take
+// the seat from it once more, 11 s later.
+func TestAnswersOutOfOrderNeedNoOtherRequest(t *testing.T) {
+	t.Parallel()
+	w, url := startBroker(t)
+	w.turns = 11 * time.Second
+	secret := bytes.Repeat([]byte{6}, 32)
+	a, b := startSide(t, url, secret, true, route.RelayOnly), startSide(t, url, secret, false, route.RelayOnly)
+	eventually(t, 14*time.Second, "every socket of both sides", metEverywhere(a, b))
+	time.Sleep(2 * time.Second)
 	if opened, _ := w.counts(); opened > 12 {
 		t.Errorf("%d connections, want at most twice the 6 of a fast broker", opened)
 	}

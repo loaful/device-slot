@@ -99,7 +99,7 @@ func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(r
 	}
 	d.ctx, d.cancel = context.WithTimeout(context.Background(), dialBound)
 	go d.run()
-	return route.Dialing{Cancel: d.cancel, Asked: d.everAsked.Load}
+	return d.dialing()
 }
 
 type dial struct {
@@ -121,6 +121,10 @@ type dial struct {
 	waiting   atomic.Pointer[socket] // open, and to prove that it has the seat
 }
 
+func (d *dial) dialing() route.Dialing {
+	return route.Dialing{Cancel: d.cancel, Asked: d.everAsked.Load}
+}
+
 // outcome is how one request ended.
 type outcome struct {
 	ws      *websocket.Conn
@@ -133,15 +137,7 @@ func (d *dial) run() {
 	var (
 		tries, live int
 		again       = time.NewTimer(time.Hour) // the next request, or the end of current's proof
-		unseated    *socket                    // lost its seat, most likely to a request still under way
-		handover    <-chan time.Time           // the end of the wait for that one
 	)
-	defer func() {
-		if unseated != nil {
-			d.sel.RoomClosed(d.c, unseated)
-			_ = unseated.Close()
-		}
-	}()
 	defer again.Stop()
 	start := func() {
 		tries, live = tries+1, live+1
@@ -151,14 +147,11 @@ func (d *dial) run() {
 	start()
 	for {
 		cur := d.current.Load()
-		if cur != nil {
-			unseated, handover = nil, nil
-		}
-		if live == 0 && cur == nil {
+		if live == 0 && cur == nil && d.waiting.Load() == nil {
 			d.sel.RoomFailed(d.c, d.n)
 			return
 		}
-		if live == 0 && cur.proven.Load() {
+		if live == 0 && cur != nil && cur.proven.Load() && d.waiting.Load() == nil {
 			return
 		}
 		var (
@@ -187,13 +180,17 @@ func (d *dial) run() {
 		case <-answers:
 		case s := <-d.news:
 			if s.unseated.Load() && d.current.CompareAndSwap(s, nil) {
+				// The room gave the seat to a later request of this dial.
 				if w := d.waiting.Load(); w != nil && w.use() {
+					_ = s.Close()
 					continue
 				}
-				unseated, handover = s, time.After(relayproto.OverdueAfter(s.took))
+				wanted := d.sel.RoomLost(d.c, d.n, s, d.dialing())
+				_ = s.Close()
+				if !wanted {
+					return
+				}
 			}
-		case <-handover:
-			return
 		case <-again.C:
 			if !at.IsZero() {
 				start()
@@ -261,6 +258,7 @@ func (d *dial) open(o outcome, try int) bool {
 		time.AfterFunc(time.Until(s.until), func() {
 			if d.waiting.CompareAndSwap(s, nil) {
 				_ = s.Close()
+				s.tell()
 			}
 		})
 	} else if !s.use() {
@@ -322,11 +320,11 @@ func (s *socket) tell() bool {
 	}
 }
 
+// Send leaves it to read to say that the socket ended: only read learns whether
+// the room gave the seat away, and a write may fail before it did.
 func (s *socket) Send(frame []byte) error {
-	if s.unseated.Load() {
-		return nil // lost like all else until the next socket is there
-	}
-	return s.ws.Write(s.ctx, websocket.MessageBinary, frame)
+	_ = s.ws.Write(s.ctx, websocket.MessageBinary, frame)
+	return nil
 }
 
 // Close returns at once; a blocked Send or read ends with the context. With the

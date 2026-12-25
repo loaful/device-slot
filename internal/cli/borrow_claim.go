@@ -190,7 +190,7 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (_ registry.Result, ru
 		// Launcher: every check above ran here, with no spawn on a refusal.
 		// The worker gets the link over its readiness socket, re-checks it,
 		// and reports ready once the claim succeeded.
-		rawOut, publish, err := spawnDetached(env, env.Args, []byte(raw+"\n"), detachStartupBound)
+		rawOut, publish, err := spawnDetached(env, env.Args, []byte(raw+"\n"), lend.ClaimBound+detachStartupBound)
 		if err != nil {
 			return registry.Result{}, err
 		}

@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	// claimBound is how long a claim tries to reach the offer.
-	claimBound = 30 * time.Second
+	// ClaimBound is how long a claim tries to reach the offer.
+	ClaimBound = 30 * time.Second
 	// claimAgain is how soon a request follows one that was cut off.
 	claimAgain = 100 * time.Millisecond
 	// maxRewait bounds the wait for the offer, which has to wait at the broker
@@ -39,7 +39,7 @@ var errQuiet = errors.New("the claim's socket is quiet")
 // occupied that the first did and only its answer is missing. Claim lets go of
 // that one, and the offer, whose claimer went without a word, waits again.
 func Claim(ctx context.Context, o ClaimOffer, cr ClaimRequest, configuredBrokers []string, opts ClaimBootstrapOptions) (*BootstrapResult, error) {
-	dctx, cancel := context.WithTimeout(ctx, claimBound)
+	dctx, cancel := context.WithTimeout(ctx, ClaimBound)
 	defer cancel()
 	now := time.Now
 	if opts.Now != nil {
@@ -199,7 +199,7 @@ func (d *claimDial) next() (*websocket.Conn, time.Duration, error) {
 			if last := d.live[len(d.live)-1]; last.isAsked() {
 				due, _ = d.answers.Again(last.asked, d.tries, true)
 			} else {
-				asked, due = last.askedCh, time.Now().Add(claimBound)
+				asked, due = last.askedCh, time.Now().Add(ClaimBound)
 			}
 		}
 		timer := time.NewTimer(time.Until(due))

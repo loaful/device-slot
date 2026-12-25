@@ -157,10 +157,10 @@ class Line:
         self.step(what + "_asked")
         fault = self.fault if self.fault in ("no-answer", "silent") and self.hit() else ""
         slow = self.fault == "slow" and self.bad
-        self.turn = not self.turn
-        if slow and self.turn:
+        self.turn = turn = not self.turn
+        if slow and turn:
             await asyncio.sleep(SLOW_S)
-        if fault == "no-answer" and self.turn:
+        if fault == "no-answer" and turn:
             await self.drain(cr)
             return
         br, bw = await asyncio.open_connection("127.0.0.1", self.port)
@@ -170,7 +170,7 @@ class Line:
                 await self.until_one_ends(self.drain(cr), self.drain(br))
                 return
             answer = await br.readuntil(b"\r\n\r\n")
-            if slow and not self.turn:
+            if slow and not turn:
                 await asyncio.sleep(SLOW_S)
             if b" 101 " in answer.split(b"\r\n", 1)[0]:
                 self.step(what + "_open")

@@ -377,11 +377,28 @@ func (s *Selector) RoomFailed(c Class, n uint64) {
 func (s *Selector) RoomClosed(c Class, l Link) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := &s.probes[laneSlot(c)]
-	if p.link != l {
-		return
+	if s.probes[laneSlot(c)].link == l {
+		s.roomGone(c)
 	}
+}
+
+// RoomLost reports that socket l of dial n ended while other requests of that
+// dial are under way: the dial, which is d, goes on. false: it is not wanted.
+func (s *Selector) RoomLost(c Class, n uint64, l Link, d Dialing) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ln := &s.lanes[c]
+	if s.closed || ln.dial != n || s.probes[laneSlot(c)].link != l {
+		return false
+	}
+	ln.dialing = &d
+	s.roomGone(c)
+	return true
+}
+
+func (s *Selector) roomGone(c Class) {
 	now := s.cfg.Now()
+	p := &s.probes[laneSlot(c)]
 	p.link = nil
 	p.asking = false
 	s.lanes[c].retryAt = now + redialAfter
