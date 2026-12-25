@@ -34,9 +34,10 @@ type hostSub interface {
 	// lost says that a group was given up: the subscription goes on from a new
 	// keyframe.
 	lost()
-	// overflows is how often the path fell so far behind the picture that
-	// queued frames were dropped.
-	overflows() uint64
+	// behind is how far the path fell behind the picture while it carried it
+	// (lagMeter). forgive forgets that: another route carries it now.
+	behind() time.Duration
+	forgive()
 }
 
 // hostCapture is one running capture as a lane serves it.
@@ -92,7 +93,6 @@ type hostSource interface {
 type HostScreen struct {
 	src     hostSource
 	serveMu sync.Mutex  // one lane at a time
-	over    overload    // of the relay's tier; the serving lane's alone
 	slow    atomic.Bool // the relay did not carry its picture, and gets PathSlow's until the lease ends
 
 	mu       sync.Mutex
@@ -652,8 +652,9 @@ func (s mjpegSub) keyWaits() bool { return false }
 // lost: each picture is a group of its own, so only that one is gone.
 func (s mjpegSub) lost() { s.credits.Unsend() }
 
-// overflows: every JPEG is complete, so a slow path only shows fewer of them.
-func (s mjpegSub) overflows() uint64 { return 0 }
+// behind: every JPEG is complete, so a slow path only shows fewer of them.
+func (s mjpegSub) behind() time.Duration { return 0 }
+func (s mjpegSub) forgive()              {}
 
 func applyPathPresetWithRetry(ctx context.Context, sess *MJPEGSession, path tunnel.PathKind) error {
 	err := sess.ApplyPathPreset(ctx, path)
