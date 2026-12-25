@@ -23,12 +23,21 @@ request 11 s late, and gets every other one of them 11 s late as well.
 
 After a start that failed, a second `borrow claim` of the same link from another
 state root shows whether the link was burnt: it gave no lease and gives none any
-more. leases_per_link counts the grants in the owner's audit log.
+more. leases_per_link counts the grants in the owner's audit log. requests are
+those that reached the end of the path, of both sides, from `borrow claim` to
+the lease.
 
-`starts` runs starts of any binaries and prints one JSON line each. Run with
-python3 -I.
+The part `field` goes through the deployed broker with the phone on this machine,
+the versions in random order. There start_ms runs from the start of `borrow
+claim` to the output of the one read-only adb command it is given, and the steps
+are those of the close report.
+
+`record` builds the versions from git and records the parts it is told, each
+beside the parts already recorded of the same code. `gate` runs `make gate` on
+the commit that is checked out and records how it ended. `starts` runs starts of
+any binaries and prints one JSON line each. Run with python3 -I.
 """
-import argparse, asyncio, importlib.util, json, os, random, shutil, signal, ssl, subprocess, sys, time
+import argparse, asyncio, datetime, importlib.util, json, os, random, shutil, signal, ssl, statistics, subprocess, sys, tempfile, time, urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("relay_setup", ROOT + "/scripts/record-relay-setup.py")
@@ -294,9 +303,290 @@ async def starts(a):
         await bench.close()
 
 
+FILE = ROOT + "/docs/evidence/relay-start.json"
+REVS = {"before": "v2.4.0", "v230": "v2.3.0"}
+STEPS = [  # of one start at a round trip of 400 ms, as the broker's end of the path sees it
+    ("claim_asked", "the claim's request reaches the broker", lambda r: r["claim_asked"][0]),
+    ("claim_open", "the broker has paired it with the offer", lambda r: r["claim_open"][0]),
+    ("caller_room_asked", "the Caller's first room request reaches the broker", lambda r: r["room-caller_asked"][0]),
+    ("host_room_asked", "the Host's first room request reaches the broker", lambda r: r["room-host_asked"][0]),
+    ("room_open", "all six room sockets are open", lambda r: max(r["room-caller_open"] + r["room-host_open"])),
+]
+median = lambda v: round(statistics.median(v), 1) if v else None
+now = lambda: datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def p95(v):
+    """The time that 95 of 100 stay within."""
+    return sorted(v)[-(-len(v) * 95 // 100) - 1] if v else None
+
+
+def summary(rows, time_of="setup_ms"):
+    ok = [r[time_of] for r in rows if time_of in r]
+    out = {"runs": len(rows), "failed": len(rows) - len(ok), time_of + "_median": median(ok), time_of + "_p95": p95(ok), time_of + "_max": max(ok, default=None)}
+    if "requests" in rows[0]:
+        out |= {"requests_median": statistics.median(r["requests"] for r in rows), "requests_max": max(r["requests"] for r in rows)}
+    if errors := [r["failed"] for r in rows if "failed" in r]:
+        out["errors"] = errors
+    return out
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", ROOT, *args], check=True, stdout=subprocess.PIPE).stdout
+
+
+def save(change):
+    """Writes the record with change, without the parts of other code."""
+    after = git("log", "-1", "--format=%H", "--", *setup.CODE).decode().strip()
+    commits = {v: git("rev-parse", r + "^{commit}").decode().strip() for v, r in REVS.items()} | {"after": after}
+    out = {}
+    if os.path.exists(FILE):
+        with open(FILE) as f:
+            out = json.load(f)
+    if out.get("commits") != commits:
+        out = {"recorder": "python3 -I scripts/record-relay-start.py record", "definitions": " ".join(__doc__.split("\n\n", 1)[1].split("\n\n`record`")[0].split()),
+               "commits": commits, "recorded_at": {}}
+    change(out)
+    with open(FILE + ".new", "w") as f:
+        f.write(json.dumps(out, indent=1) + "\n")
+    os.replace(FILE + ".new", FILE)
+
+
+class Built:
+    """The versions, built from git in a directory of their own."""
+
+    def __init__(self):
+        if git("status", "--porcelain", "--", *setup.CODE):
+            sys.exit("commit the code first: the record names its commit")
+        self.dir, self.procs = tempfile.mkdtemp(prefix="ds-relay-start-"), []
+        for v, rev in {**REVS, "after": "HEAD"}.items():
+            src = self.dir + "/src-" + v
+            os.mkdir(src)
+            subprocess.run(["tar", "-x", "-C", src], input=git("archive", rev), check=True)
+            for name, more in ((v, []), (v + "-tls", ["-overlay", self.trusting(src, v)])):
+                subprocess.run(["go", "build", "-trimpath", *more, "-o", self.dir + "/" + name, "./cmd/device-slot"], cwd=src, check=True)
+
+    def trusting(self, src, v):
+        """An overlay whose build trusts the authority in $DS_BENCH_CA too."""
+        file, new = src + "/internal/relayproto/transport.go", self.dir + "/transport-" + v + ".go"
+        with open(file) as f:
+            code = f.read()
+        at = "\tcfg := &tls.Config{}\n"
+        if code.count(at) != 1:
+            sys.exit("the overlay no longer fits transport.go of " + v)
+        code = code.replace("import (\n", 'import (\n\t"crypto/x509"\n\t"os"\n', 1).replace(at, at + """\tif pem, err := os.ReadFile(os.Getenv("DS_BENCH_CA")); err == nil {
+\t\ttlsConfig = &tls.Config{RootCAs: x509.NewCertPool()}
+\t\ttlsConfig.RootCAs.AppendCertsFromPEM(pem)
+\t}
+""")
+        with open(new, "w") as f:
+            f.write(code)
+        with open(new + ".json", "w") as f:
+            json.dump({"Replace": {file: new}}, f)
+        return new + ".json"
+
+    def begin(self, names, runs, benches, rtt, fault="", tls=False):
+        """Runs that many starts of each, or of each owner+caller, in turn; the result has them all."""
+        cmd = [sys.executable, "-I", os.path.abspath(__file__), "starts", "--broker", self.dir + "/before", "--rtt", str(rtt), "--fault", fault]
+        for v in {x for n in names for x in n.split("+")}:
+            cmd += ["--bin", "%s=%s/%s" % (v, self.dir, v + "-tls" if tls else v)]
+        for n in names:
+            cmd += ["--pair", n]
+        if tls:
+            certificate(self.dir)
+            cmd += ["--tls", self.dir]
+        shares = [runs // benches + (i < runs % benches) for i in range(benches)]
+        procs = [subprocess.Popen(cmd + ["--runs", str(k)], stdout=subprocess.PIPE, text=True) for k in shares if k]
+        self.procs += procs
+
+        def result():
+            rows = [json.loads(l) for p in procs for l in p.communicate()[0].splitlines()]
+            if any(p.returncode for p in procs) or any("broken" in r for r in rows):
+                sys.exit("the bench failed: " + str([r["broken"] for r in rows if "broken" in r]))
+            return {n: [r for r in rows if r["version"] == n] for n in names}
+        return result
+
+    def close(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+                p.wait()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def links(rows):
+    return {"runs": len(rows), "links_burnt": sum(r.get("burnt", False) for r in rows), "leases_per_link_max": max(r["leases"] for r in rows)}
+
+
+def record_calm(built, a):
+    """Every start of both versions in turn, and what it is made of."""
+    waits = {rtt: built.begin(["before", "after"], 20, 2, rtt) for rtt in (20, 100, 400)}
+    rows = {rtt: w() for rtt, w in waits.items()}
+    steps = []
+    for name, what, of in STEPS + [("ready", "`borrow claim` prints the lease", None)]:
+        step = {"step": name, "what": what}
+        for v, rs in rows[400].items():
+            ok = [r for r in rs if "setup_ms" in r]
+            step[v + "_ms_median"] = median([of(r["steps"]) if of else r["setup_ms"] for r in ok])
+        steps.append(step)
+    calm = [{"rtt_ms": rtt} | {v: summary(rs) for v, rs in vs.items()} for rtt, vs in rows.items()]
+    return lambda out: out.update(steps=steps, calm=calm)
+
+
+def record_bad(built, a):
+    """The rows one after the other, or the benches would disturb each other."""
+    calm = built.begin(["after"], 40, 8, 400, tls=True)()["after"]
+    bad, all_rows = [], []
+    for fault in ("no-answer", "silent", "cut"):
+        after = built.begin(["after"], 200, 10, 400, fault, tls=True)()["after"]
+        before = built.begin(["before"], 30, 10, 400, fault, tls=True)()["before"]
+        all_rows += after
+        bad.append({"id": fault, "covers": ["claim", "room"], "one_in": ONE_IN, "rtt_ms": 400, "calm_ms_median": summary(calm)["setup_ms_median"],
+                    "calm_requests_median": summary(calm)["requests_median"], "disturbed_connections": sum(r["faults"] for r in after),
+                    "after": summary(after), "before": summary(before) | links(before)})
+        print(fault, bad[-1]["after"], file=sys.stderr)
+    return lambda out: out.update(bad=bad, claim=links(all_rows))
+
+
+def record_slow(built, a):
+    waits = [built.begin([v], n, n, 100, "slow") for v, n in (("after", 12), ("before", 4))]
+    after, before = waits[0]()["after"], waits[1]()["before"]
+    return lambda out: out.update(slow_broker={"answer_ms": SLOW_S * 1000, "rtt_ms": 100} | summary(after) | {"before": summary(before)})
+
+
+def record_mixed(built, a):
+    pairs = [x + "+" + y for v in ("before", "v230") for x, y in ((v, "after"), ("after", v))]
+    rows = built.begin(pairs, 10, 5, 100)()
+    name = lambda v: REVS.get(v, "after")
+    return lambda out: out.update(mixed=[{"owner": name(p.split("+")[0]), "caller": name(p.split("+")[1]), "rtt_ms": 100} | summary(rs) for p, rs in rows.items()])
+
+
+async def field_start(binary, base, url, serial):
+    """One start through the deployed broker. Nothing of the broker's or the
+    phone's name gets into the result."""
+    hide = [url, urllib.parse.urlsplit(url).hostname, serial]
+    out, envs = {"load": round(os.getloadavg()[0], 1)}, []
+    for side in ("owner", "caller"):
+        d = base + "/" + side
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d + "/lend", 0o700)
+        with open(os.open(d + "/lend/config.json", os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            json.dump({"version": 1, "brokers": [url], "transport": "relay"}, f)
+        envs.append(os.environ | {"DEVICE_SLOT_STATE_DIR": d})
+    own, worker, claim = base + "/owner", None, None
+    try:
+        offer = await asyncio.create_subprocess_exec(binary, "--json", "lend", "offer", "--platform", "android", "--kind", "physical", "--device", serial, "--rights", "debug",
+                                                     env=envs[0], stdout=PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+        offered = json.loads((await asyncio.wait_for(offer.communicate(), 60))[0])
+        if not offered["ok"]:
+            raise RuntimeError("offer: " + str(offered["error"]))
+        with open(own + "/leases/" + serial + ".json") as f:
+            worker = json.load(f).get("pid")
+        await asyncio.sleep(1)
+        t0 = time.monotonic()
+        claim = await asyncio.create_subprocess_exec(binary, "borrow", "claim", "--transport", "relay", "--", "adb", "shell", "getprop", "ro.build.version.sdk",
+                                                     env=envs[1], stdin=PIPE, stdout=PIPE, stderr=PIPE, start_new_session=True)
+        claim.stdin.write((offered["data"]["claim_url"] + "\n").encode())
+        claim.stdin.close()
+        said = asyncio.ensure_future(claim.stderr.read())
+        line = (await asyncio.wait_for(claim.stdout.readline(), 90)).decode().strip()
+        took = time.monotonic() - t0
+        await asyncio.wait_for(claim.wait(), 30)
+        if not line.isdigit():
+            raise RuntimeError("after %d ms: %s" % (took * 1000, (await said).decode()[-300:]))
+        for _ in range(100):
+            if os.path.exists(own + "/lend/history.jsonl"):
+                break
+            await asyncio.sleep(0.05)
+        with open(own + "/lend/history.jsonl") as f:
+            end = json.loads(f.read().splitlines()[-1])
+        if end.get("path") != "relay":
+            raise RuntimeError("the path was " + str(end.get("path")))
+        report = end.get("caller_attribution") or {}
+        out |= {"start_ms": round(took * 1000, 1), "steps": {"negotiate_ms": report.get("negotiate_ms")} | (report.get("phases") or {})}
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError, asyncio.TimeoutError) as err:
+        out["failed"] = repr(err)[:400]
+        for h in hide:
+            out["failed"] = out["failed"].replace(h, "<hidden>")
+    finally:
+        if claim and claim.returncode is None:
+            claim.kill()
+            await claim.wait()
+        for i in range(200):
+            if not worker:
+                break
+            try:
+                os.kill(worker, 0 if i % 100 else (signal.SIGTERM if i == 0 else signal.SIGKILL))
+            except OSError:
+                break
+            await asyncio.sleep(0.05)
+    return out
+
+
+def record_field(built, a):
+    """At most a.minutes of the phone; what is missing then is not recorded."""
+    with open(os.path.expanduser("~/.device-slot/lend/config.json")) as f:
+        url = json.load(f)["brokers"][0]
+    phones = [l.split()[0] for l in subprocess.run(["adb", "devices"], check=True, stdout=subprocess.PIPE, text=True).stdout.splitlines()[1:]
+              if l.endswith("\tdevice") and not l.startswith("emulator-")]
+    if len(phones) != 1:
+        sys.exit("%d phones are connected, want one" % len(phones))
+    order = ["before", "after"] * a.field_runs
+    random.SystemRandom().shuffle(order)
+    rows, end = [], time.monotonic() + a.minutes * 60
+    base = tempfile.mkdtemp(prefix="ds-field-", dir="/tmp")
+    try:
+        for v in order:
+            if time.monotonic() > end:
+                break
+            rows.append({"version": v, "at_s": round(time.monotonic() - end + a.minutes * 60, 1)} | asyncio.run(field_start(built.dir + "/" + v, base, url, phones[0])))
+            print(json.dumps(rows[-1]), file=sys.stderr, flush=True)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    field = {"broker": "deployed", "command": "adb shell getprop ro.build.version.sdk"}
+    for v in ("before", "after"):
+        mine = [r for r in rows if r["version"] == v]
+        steps = [r["steps"] for r in mine if "steps" in r]
+        field[v] = summary(mine, "start_ms") | {"steps_ms_median": {k: median([s[k] for s in steps if s.get(k) is not None]) for k in (steps[0] if steps else {})}}
+    return lambda out: out.update(field=field | {"starts": rows})
+
+
+PARTS = {"calm": record_calm, "bad": record_bad, "slow": record_slow, "mixed": record_mixed, "field": record_field}
+
+
+def record(a):
+    built = Built()
+    try:
+        for part in a.parts:
+            change = PARTS[part](built, a)
+
+            def both(out):
+                change(out)
+                out["recorded_at"][part] = now()
+            save(both)
+            print(part, "is recorded", file=sys.stderr)
+    finally:
+        built.close()
+
+
+def gate(a):
+    if git("status", "--porcelain"):
+        sys.exit("the gate runs on a commit: the tree is not clean")
+    commit, start = git("rev-parse", "HEAD").decode().strip(), time.monotonic()
+    code = subprocess.run(["make", "gate"], cwd=ROOT).returncode
+    save(lambda out: out.update(gate={"command": "make gate", "commit": commit, "exit": code, "took_s": round(time.monotonic() - start), "at": now()}))
+    sys.exit(code)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(required=True)
+    r = sub.add_parser("record")
+    r.add_argument("parts", nargs="+", choices=list(PARTS))
+    r.add_argument("--field-runs", type=int, default=40, help="starts of each version")
+    r.add_argument("--minutes", type=float, default=28, help="when no other field start begins")
+    r.set_defaults(do=record)
+    sub.add_parser("gate").set_defaults(do=gate)
     s = sub.add_parser("starts")
     s.add_argument("--bin", action="append", required=True, help="version=path")
     s.add_argument("--broker", required=True, help="the binary that serves the broker")
