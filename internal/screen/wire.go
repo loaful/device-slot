@@ -63,6 +63,17 @@ const (
 	DeviceKindSimulator = "simulator"
 )
 
+// Why an iOS screen is not H.264 (HelloMessage.Fallback).
+const (
+	FallbackVideoMissing = "video_encoder_missing" // `device-slot lend setup --ios` brings it
+	FallbackVideoFailed  = "video_encoder_failed"
+)
+
+// ValidFallback reports whether f is empty or one of the closed reasons.
+func ValidFallback(f string) bool {
+	return f == "" || f == FallbackVideoMissing || f == FallbackVideoFailed
+}
+
 // ValidCodec reports whether c is a closed device-slot-screen/2 codec.
 func ValidCodec(c string) bool {
 	return c == CodecH264 || c == CodecMJPEG
@@ -102,9 +113,11 @@ func ValidInputOp(op string) bool {
 // HelloMessage is the JSON body of RecordHello (h2c). Sent immediately on
 // connect and again whenever the geometry epoch changes.
 type HelloMessage struct {
-	Protocol       string   `json:"protocol"`
-	Rights         Rights   `json:"rights"`
-	Codec          string   `json:"codec"`
+	Protocol string `json:"protocol"`
+	Rights   Rights `json:"rights"`
+	Codec    string `json:"codec"`
+	// Fallback is why an iOS screen shows MJPEG and not H.264.
+	Fallback       string   `json:"fallback,omitempty"`
 	Platform       string   `json:"platform"`
 	DeviceKind     string   `json:"device_kind"`
 	Input          []string `json:"input,omitempty"`
@@ -136,6 +149,9 @@ func ValidateHello(h HelloMessage) error {
 	}
 	if !ValidCodec(h.Codec) {
 		return fmt.Errorf("unsupported screen codec %q", h.Codec)
+	}
+	if !ValidFallback(h.Fallback) || h.Fallback != "" && h.Codec != CodecMJPEG {
+		return fmt.Errorf("unsupported screen fallback %q of codec %q", h.Fallback, h.Codec)
 	}
 	if !ValidPlatform(h.Platform) {
 		return fmt.Errorf("unsupported screen platform %q", h.Platform)
@@ -170,7 +186,8 @@ func ValidateHello(h HelloMessage) error {
 // ValidateMidstreamHello validates a mid-stream or reattach Hello transition
 // from prev to next (spec §6, S2-6):
 //   - next must pass ValidateHello
-//   - codec, platform, and device_kind cannot change mid-session
+//   - platform and device_kind cannot change mid-session, and the codec only
+//     with a new stream_gen
 //   - when allowGenAdvance is false (same lane), stream_gen must match prev
 //     and epoch must not go backward (next.Epoch >= prev.Epoch)
 //   - when allowGenAdvance is true (proxy/client across reattach), a changed
@@ -180,7 +197,7 @@ func ValidateMidstreamHello(prev, next HelloMessage, allowGenAdvance bool) error
 	if err := ValidateHello(next); err != nil {
 		return err
 	}
-	if prev.Codec != "" && next.Codec != prev.Codec {
+	if prev.Codec != "" && next.Codec != prev.Codec && (!allowGenAdvance || next.StreamGen == prev.StreamGen) {
 		return fmt.Errorf("midstream codec change %q -> %q refused", prev.Codec, next.Codec)
 	}
 	if prev.Platform != "" && next.Platform != prev.Platform {

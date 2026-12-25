@@ -51,8 +51,8 @@ func TestMovingPictureIsSentSmallWhereBytesAreShort(t *testing.T) {
 	for _, ways := range [][]tunnel.PathKind{{lan, p2p, lan}, {p2p, lan, p2p}, {tunnel.PathTurnUDP}, {tunnel.PathRelay}} {
 		t.Run(string(ways[0]), func(t *testing.T) {
 			t.Parallel()
-			sess := newMJPEGSession(t, newFakeMJPEGSource(200, 432), 0)
-			lc := serveMJPEGLane(t, screen.NewMJPEGHostScreen(sess), ways[0])
+			host := newIOSScreen(t, newFakeMJPEGSource(200, 432), 0)
+			lc := serveMJPEGLane(t, host, ways[0])
 			lc.hello("1")
 			lc.stream()
 			next := func() []byte {
@@ -65,7 +65,7 @@ func TestMovingPictureIsSentSmallWhereBytesAreShort(t *testing.T) {
 			for i, way := range ways {
 				lc.link.SetPath(way)
 				pic, exif, icc := scaledScreenshot(t, uint8(i))
-				sess.IngestFrame(wda.JPEGFrame{Data: pic})
+				host.IngestForTest(wda.JPEGFrame{Data: pic})
 				moving := next()
 				if way == lan && !bytes.Equal(moving, pic) {
 					t.Errorf("%s: the picture was changed for the local network", way)
@@ -109,8 +109,8 @@ func TestMJPEGWindowHoldsThePicturesAskedFor(t *testing.T) {
 	}{{tunnel.PathDirectP2P, 40}, {tunnel.PathRelay, 18}} {
 		t.Run(string(tc.path), func(t *testing.T) {
 			t.Parallel()
-			sess := newMJPEGSession(t, newFakeMJPEGSource(120, 200), 0)
-			lc := serveMJPEGLane(t, screen.NewMJPEGHostScreen(sess), tc.path)
+			host := newIOSScreen(t, newFakeMJPEGSource(120, 200), 0)
+			lc := serveMJPEGLane(t, host, tc.path)
 			lc.link.SetRTT(500 * time.Millisecond)
 			lc.hello("1")
 			lc.stream()
@@ -119,7 +119,7 @@ func TestMJPEGWindowHoldsThePicturesAskedFor(t *testing.T) {
 			// when none does.
 			next := func() tunnel.Group {
 				seed++
-				sess.IngestFrame(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, seed)})
+				host.IngestForTest(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, seed)})
 				ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 				defer cancel()
 				g, _ := lc.link.AcceptGroup(ctx)

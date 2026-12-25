@@ -192,7 +192,7 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 	t.Logf("M5 lsof verified loopback-only pid=%d listeners=%v upgradedAt=%s os=%s %s",
 		wdaRunner.RunnerPID(), lsofRes.Listeners, verifiedStatus.UpgradedAt, verifiedStatus.OSName, verifiedStatus.OSVersion)
 
-	// 6. Create WDA session + query window size + start screen/2 MJPEGSession + local screen.sock.
+	// 6. Create WDA session + query window size + start the screen/2 host screen + local screen.sock.
 	sid, err := wdaClient.CreateSession(ctx)
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
@@ -203,8 +203,8 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 	}
 	t.Logf("M5 WDA session=%s window=%dx%d pt", sid, win.Width, win.Height)
 
-	mjpegSess, err := screen.StartMJPEGSession(ctx, screen.MJPEGSessionConfig{
-		Source:     wdaClient,
+	host, err := screen.NewIOSHostScreen(screen.IOSScreenConfig{
+		WDA:        wdaClient,
 		SessionID:  sid,
 		Rights:     screen.RightsInteract,
 		DeviceKind: screen.DeviceKindSimulator,
@@ -212,13 +212,15 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 		Window:     win,
 	})
 	if err != nil {
-		t.Fatalf("StartMJPEGSession: %v", err)
+		t.Fatalf("NewIOSHostScreen: %v", err)
 	}
-	defer mjpegSess.Close()
+	defer host.Close(envelope.CodeLeaseExpired)
+	lanes := screen.NewLocalLanes(host, screen.RightsInteract)
+	defer lanes.Close()
 
-	sockSrv, err := screen.StartMJPEGSocketServer(stateDir, "sl-m5-sim", "", mjpegSess)
+	sockSrv, err := screen.StartRemoteProxy(screen.RemoteProxyConfig{Session: lanes, StateDir: stateDir, LeaseID: "sl-m5-sim"})
 	if err != nil {
-		t.Fatalf("StartMJPEGSocketServer: %v", err)
+		t.Fatalf("StartRemoteProxy: %v", err)
 	}
 	defer sockSrv.Close()
 
@@ -301,7 +303,7 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 	t.Logf("M5 screen/2 inputs verified: home, swipe, tap, text")
 
 	// 8. Measure MJPEG fps & average bytes/frame across all 3 path presets!
-	// Close the single-session MJPEGSession temporarily? No — check live Status
+	// Close the screen temporarily? No — check live Status
 	// and measure directly on a fresh MJPEG stream while logging any stream error.
 	if st, serr := wdaClient.Status(ctx); serr != nil {
 		t.Fatalf("WDA /status after inputs failed: %v", serr)
@@ -362,8 +364,8 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 		sampleCancel()
 		if frames == 0 {
 			st2, s2err := wdaClient.Status(ctx)
-			t.Fatalf("preset %s received 0 MJPEG frames (elapsed=%s streamErr=%v status=%+v statusErr=%v mjpegStats=%+v)",
-				p.name, elapsed.Round(time.Millisecond), streamErr, st2, s2err, mjpegSess.Stats())
+			t.Fatalf("preset %s received 0 MJPEG frames (elapsed=%s streamErr=%v status=%+v statusErr=%v)",
+				p.name, elapsed.Round(time.Millisecond), streamErr, st2, s2err)
 		}
 		fps := float64(frames) / elapsed.Seconds()
 		avgBytes := float64(totalBytes) / float64(frames)

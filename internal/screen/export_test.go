@@ -13,6 +13,7 @@ import (
 
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/tunnel"
+	"github.com/loaful/device-slot/internal/wda"
 )
 
 // FakeUpstreamForTest wraps fakeUpstreamADB for package screen_test E2E tests.
@@ -470,15 +471,6 @@ func (l *PipeLinkForTest) Busy() func() {
 	})
 }
 
-type pipeGroup struct{ net.Conn }
-
-func (g pipeGroup) Finish() error { return g.Close() }
-func (g pipeGroup) Cancel()       { _ = g.Close() }
-
-type pipeStream struct{ net.Conn }
-
-func (s pipeStream) CloseWrite() error { return s.Close() }
-
 // NewPipeLaneForTest returns a Host's lane in memory, the Caller's end of its
 // control stream and its link.
 func NewPipeLaneForTest(path tunnel.PathKind) (*tunnel.ScreenLane, net.Conn, *PipeLinkForTest) {
@@ -489,3 +481,27 @@ func NewPipeLaneForTest(path tunnel.PathKind) (*tunnel.ScreenLane, net.Conn, *Pi
 
 // RecompressJPEGForTest is recompressJPEG.
 func RecompressJPEGForTest(data []byte, quality int) []byte { return recompressJPEG(data, quality) }
+
+// mjpegForTest returns the MJPEG stream of the newest capture, once it runs.
+func (h *HostScreen) mjpegForTest() *MJPEGSession {
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		h.mu.Lock()
+		var m *MJPEGSession
+		for _, c := range h.running {
+			if mc, ok := c.(*mjpegCapture); ok {
+				m = mc.MJPEGSession
+			}
+		}
+		h.mu.Unlock()
+		if m != nil {
+			return m
+		}
+	}
+	panic("no MJPEG capture runs")
+}
+
+// IngestForTest is a picture of WebDriverAgent for the capture that runs.
+func (h *HostScreen) IngestForTest(f wda.JPEGFrame) { h.mjpegForTest().IngestFrame(f) }
+
+// MJPEGStatsForTest are the counts of the capture that runs.
+func (h *HostScreen) MJPEGStatsForTest() MJPEGStats { return h.mjpegForTest().Stats() }

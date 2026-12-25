@@ -52,7 +52,7 @@ type WDAStartRequest struct {
 // Driver.StartWDA (or the default production startDefaultWDA).
 type WDAHandle struct {
 	// Source serves MJPEG frames and typed input commands (typically *wda.Client).
-	Source screen.MJPEGSource
+	Source screen.WDA
 	// SessionID is the host-created WDA session ID.
 	SessionID string
 	// Window is the cached WDA window size in iOS points.
@@ -186,7 +186,7 @@ type device struct {
 	wdaInitDone  chan struct{}
 	wdaMu        sync.Mutex
 	wdaHandle    *WDAHandle
-	wdaMJPEG     *screen.MJPEGSession
+	wdaScreen    *screen.HostScreen
 	wdaErr       *ios.WDAFailureError
 	wdaStatus    string
 	wdaDeleteRun atomic.Bool
@@ -481,7 +481,7 @@ func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap
 }
 
 // startPostCommitWDA starts the lease-scoped WDA runner launch, loopback/identity
-// verification, and MJPEGSession startup strictly after Commit (spec §§5, 7).
+// verification, and the screen strictly after Commit (spec §§5, 7).
 func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 	d.wdaStartOnce.Do(func() {
 		readyCh := make(chan struct{})
@@ -552,9 +552,10 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 				return
 			}
 
-			// 3. Start the decoupled MJPEG capture + WDA input queue session.
-			mjpegSess, err := screen.StartMJPEGSession(d.ctx, screen.MJPEGSessionConfig{
-				Source:      handle.Source,
+			// 3. The screen: its captures start with the lanes, its inputs go
+			//    through WebDriverAgent.
+			scr, err := screen.NewIOSHostScreen(screen.IOSScreenConfig{
+				WDA:         handle.Source,
 				SessionID:   handle.SessionID,
 				Rights:      screen.Rights(d.ticket.Rights),
 				DeviceKind:  d.ticket.DeviceKind,
@@ -567,17 +568,12 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 				if handle.Abort != nil {
 					_ = handle.Abort(envelope.CodeCapabilityUnsupported)
 				}
-				fail(&ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "start MJPEG session"})
+				fail(&ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "start the screen"})
 				return
 			}
 			if spec.Gate != nil {
-				if rerr := spec.Gate.RegisterSink(session.Sink{
-					Name: "ios-mjpeg-session",
-					Abort: func(reason envelope.Code) error {
-						return mjpegSess.CloseWithReason(reason, "access revoked")
-					},
-				}); rerr != nil {
-					_ = mjpegSess.CloseWithReason(envelope.As(rerr).Code, "access revoked")
+				if rerr := spec.Gate.RegisterSink(screenSink(scr)); rerr != nil {
+					scr.Close(envelope.As(rerr).Code)
 					if handle.Abort != nil {
 						_ = handle.Abort(envelope.As(rerr).Code)
 					}
@@ -589,7 +585,7 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 			//    Stop can never race and observe a late "ready" status (spec §§4.2, 7).
 			publish := func() {
 				d.wdaMu.Lock()
-				d.wdaMJPEG = mjpegSess
+				d.wdaScreen = scr
 				d.wdaStatus = hostcap.WDAStatusReady
 				d.wdaMu.Unlock()
 				if spec.OnWDAStatus != nil {
@@ -611,13 +607,25 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 				publish()
 			}
 			if pubErr != nil {
-				_ = mjpegSess.CloseWithReason(envelope.CodePreempted, "access revoked")
+				scr.Close(envelope.CodePreempted)
 				if handle.Abort != nil {
 					_ = handle.Abort(envelope.CodePreempted)
 				}
 			}
 		}()
 	})
+}
+
+// screenSink ends the screen inside the access barrier: afterwards nothing of it
+// reaches the device or WebDriverAgent.
+func screenSink(scr *screen.HostScreen) session.Sink {
+	return session.Sink{
+		Name: "ios-screen",
+		Abort: func(reason envelope.Code) error {
+			scr.Close(reason)
+			return nil
+		},
+	}
 }
 
 type wdaLaunchParams struct {
@@ -845,11 +853,11 @@ func (d *device) handleScreenLane(laneCtx context.Context, lane *tunnel.ScreenLa
 		return err
 	}
 	d.wdaMu.Lock()
-	mjpegSess := d.wdaMJPEG
+	scr := d.wdaScreen
 	wdaErr := d.wdaErr
 	d.wdaMu.Unlock()
 
-	if wdaErr != nil || mjpegSess == nil {
+	if wdaErr != nil || scr == nil {
 		reason := ios.WDAFailureRunnerFailed
 		if wdaErr != nil {
 			reason = wdaErr.Reason
@@ -860,7 +868,7 @@ func (d *device) handleScreenLane(laneCtx context.Context, lane *tunnel.ScreenLa
 		})
 		return nil
 	}
-	return screen.NewMJPEGHostScreen(mjpegSess).Serve(laneCtx, lane)
+	return scr.Serve(laneCtx, lane)
 }
 
 // CheckActive fails once the device is revoked or its lease deadline passed.
@@ -900,14 +908,12 @@ func (d *device) Revoke(reason envelope.Code) error {
 	d.cancel()
 
 	d.wdaMu.Lock()
-	mjpegSess := d.wdaMJPEG
+	scr := d.wdaScreen
 	h := d.wdaHandle
 	d.wdaMu.Unlock()
 
 	var err error
-	if mjpegSess != nil {
-		err = errors.Join(err, mjpegSess.CloseWithReason(reason, "access revoked"))
-	}
+	scr.Close(reason)
 	if h != nil && h.Abort != nil {
 		err = errors.Join(err, h.Abort(reason))
 	}
@@ -943,11 +949,9 @@ func (d *device) WaitCleanup() {
 		}
 		d.wdaMu.Lock()
 		h := d.wdaHandle
-		mjpegSess := d.wdaMJPEG
+		scr := d.wdaScreen
 		d.wdaMu.Unlock()
-		if mjpegSess != nil {
-			_ = mjpegSess.CloseWithReason(envelope.CodeLeaseExpired, "lease ended")
-		}
+		scr.Close(envelope.CodeLeaseExpired)
 		if h != nil {
 			var wdaCleanErr error
 			if h.Abort != nil {

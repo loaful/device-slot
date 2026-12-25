@@ -259,18 +259,18 @@ func (l *mjpegLane) end() error {
 	}
 }
 
-func newMJPEGSession(tb testing.TB, src *fakeMJPEGSource, window int) *screen.MJPEGSession {
+func newIOSScreen(tb testing.TB, src *fakeMJPEGSource, window int) *screen.HostScreen {
 	tb.Helper()
-	sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
-		Source: src, SessionID: "ABCDEF01-2345-6789-ABCD-EF0123456789", Rights: screen.RightsInteract,
+	h, err := screen.NewIOSHostScreen(screen.IOSScreenConfig{
+		WDA: src, SessionID: "ABCDEF01-2345-6789-ABCD-EF0123456789", Rights: screen.RightsInteract,
 		DeviceKind: screen.DeviceKindSimulator, DeviceName: "iPhone 16 Pro",
 		Window: wda.WindowSize{Width: 390, Height: 844}, InitialWidth: 120, InitialHeight: 200, InitialCreditWindow: window,
 	})
 	if err != nil {
 		tb.Fatal(err)
 	}
-	tb.Cleanup(func() { _ = sess.Close() })
-	return sess
+	tb.Cleanup(func() { h.Close(envelope.CodePreempted) })
+	return h
 }
 
 // TestMatrixM2Depth1MailboxIdenticalSkipKeepaliveAndRotation proves matrix row M2
@@ -283,8 +283,8 @@ func newMJPEGSession(tb testing.TB, src *fakeMJPEGSource, window int) *screen.MJ
 func TestMatrixM2Depth1MailboxIdenticalSkipKeepaliveAndRotation(t *testing.T) {
 	clk := &fakeClock{now: time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC)}
 	src := newFakeMJPEGSource(390, 844)
-	sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
-		Source:              src,
+	sess, err := screen.StartMJPEGSession(context.Background(), screen.IOSScreenConfig{
+		WDA:                 src,
 		SessionID:           "ABCDEF01-2345-6789-ABCD-EF0123456789",
 		Rights:              screen.RightsInteract,
 		DeviceKind:          screen.DeviceKindSimulator,
@@ -410,8 +410,7 @@ func TestMatrixM2Depth1MailboxIdenticalSkipKeepaliveAndRotation(t *testing.T) {
 // inputs while the picture has no credit.
 func TestMJPEGLanePresetsAndInputBesideAStalledPicture(t *testing.T) {
 	src := newFakeMJPEGSource(390, 844)
-	sess := newMJPEGSession(t, src, 1)
-	host := screen.NewMJPEGHostScreen(sess)
+	host := newIOSScreen(t, src, 1)
 	specs := []struct {
 		path tunnel.PathKind
 		want wda.MJPEGSettings
@@ -430,15 +429,15 @@ func TestMJPEGLanePresetsAndInputBesideAStalledPicture(t *testing.T) {
 		}
 		lc.stream()
 		pic := makeTestJPEG(t, 120, 200, byte(30+i))
-		sess.IngestFrame(wda.JPEGFrame{Data: pic})
+		host.IngestForTest(wda.JPEGFrame{Data: pic})
 		gh, f := lc.frame()
 		if gh.StreamGen != gen || !samePicture(t, f.AnnexB, pic) {
 			t.Fatalf("lane %s: group of gen %s with %d bytes, want gen %s and the newest JPEG", spec.path, gh.StreamGen, len(f.AnnexB), gen)
 		}
 		if i == 0 {
 			// The window is used up and nothing is credited.
-			sess.IngestFrame(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, 11)})
-			sess.IngestFrame(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, 12)})
+			host.IngestForTest(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, 11)})
+			host.IngestForTest(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, 12)})
 			for _, in := range []screen.InputMessage{
 				{ID: 1, Op: "tap", X: 60, Y: 100, Width: 120, Height: 200},
 				{ID: 2, Op: "touch", Action: "down", PointerID: 1, X: 20, Y: 40, Width: 120, Height: 200},
@@ -482,11 +481,11 @@ func TestMJPEGLanePresetsAndInputBesideAStalledPicture(t *testing.T) {
 // on a still screen.
 func TestMJPEGTierFollowsTheRouteWithinOneLane(t *testing.T) {
 	src := newFakeMJPEGSource(390, 844)
-	sess := newMJPEGSession(t, src, 0)
-	lc := serveMJPEGLane(t, screen.NewMJPEGHostScreen(sess), tunnel.PathDirectLAN)
+	host := newIOSScreen(t, src, 0)
+	lc := serveMJPEGLane(t, host, tunnel.PathDirectLAN)
 	lc.hello("1")
 	lc.stream()
-	sess.IngestFrame(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, 1)})
+	host.IngestForTest(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, 1)})
 	lc.frame()
 	if !lc.link.Holds() {
 		t.Fatal("the full picture asked for no hold")
@@ -502,7 +501,7 @@ func TestMJPEGTierFollowsTheRouteWithinOneLane(t *testing.T) {
 	if lc.link.Holds() {
 		t.Fatal("the relay's picture still asks for a hold")
 	}
-	sess.IngestFrame(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, 2)})
+	host.IngestForTest(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, 2)})
 	if h, _ := lc.frame(); h.StreamGen != "2" {
 		t.Fatalf("the stream did not go on by itself: group of gen %s", h.StreamGen)
 	}
@@ -533,7 +532,7 @@ func TestRegressionS2_1EndedLaneInputCancelledAndDropped(t *testing.T) {
 		close(canceled)
 		return ctx.Err()
 	}
-	host := screen.NewMJPEGHostScreen(newMJPEGSession(t, src, 0))
+	host := newIOSScreen(t, src, 0)
 	one := serveMJPEGLane(t, host, tunnel.PathDirectLAN)
 	h := one.hello("1")
 	one.send(screen.RecordInput, text(1, h, "first"))
@@ -566,17 +565,17 @@ func TestRegressionS2_1EndedLaneInputCancelledAndDropped(t *testing.T) {
 // While the network blocks a frame, newer ones replace each other up to the
 // write, so the next frame sent is the newest (S2-2).
 func TestRegressionS2_2BlockedVideoWriteDeliversLatestNotOldest(t *testing.T) {
-	sess := newMJPEGSession(t, newFakeMJPEGSource(390, 844), 8) // credits are not the limit
-	lc := serveMJPEGLane(t, screen.NewMJPEGHostScreen(sess), tunnel.PathDirectLAN)
+	host := newIOSScreen(t, newFakeMJPEGSource(390, 844), 8) // credits are not the limit
+	lc := serveMJPEGLane(t, host, tunnel.PathDirectLAN)
 	lc.stream()
 	var pics [4][]byte
 	for i := range pics {
 		pics[i] = makeTestJPEG(t, 120, 200, byte(i+1))
 	}
-	sess.IngestFrame(wda.JPEGFrame{Data: pics[0]})
+	host.IngestForTest(wda.JPEGFrame{Data: pics[0]})
 	time.Sleep(25 * time.Millisecond) // its write blocks: nobody reads the group
 	for _, p := range pics[1:] {
-		sess.IngestFrame(wda.JPEGFrame{Data: p})
+		host.IngestForTest(wda.JPEGFrame{Data: p})
 	}
 	time.Sleep(25 * time.Millisecond)
 	if _, f := lc.frame(); !bytes.Equal(f.AnnexB, pics[0]) {
@@ -585,7 +584,7 @@ func TestRegressionS2_2BlockedVideoWriteDeliversLatestNotOldest(t *testing.T) {
 	if _, f := lc.frame(); !bytes.Equal(f.AnnexB, pics[3]) {
 		t.Fatal("the frame after the blocked one is not the newest")
 	}
-	if got := sess.Stats().MailboxOverwrites; got < 2 {
+	if got := host.MJPEGStatsForTest().MailboxOverwrites; got < 2 {
 		t.Fatalf("%d overwrites while the write was blocked, want 2", got)
 	}
 	_ = lc.end()
@@ -596,7 +595,7 @@ func TestRegressionS2_2BlockedVideoWriteDeliversLatestNotOldest(t *testing.T) {
 func TestRegressionS2_5FailedPathPresetEndsScreenWithoutVideo(t *testing.T) {
 	src := newFakeMJPEGSource(390, 844)
 	src.settingsErr = envelope.New(envelope.CodeSlotOffline, "simulated WDA settings rejection")
-	lc := serveMJPEGLane(t, screen.NewMJPEGHostScreen(newMJPEGSession(t, src, 0)), tunnel.PathRelay)
+	lc := serveMJPEGLane(t, newIOSScreen(t, src, 0), tunnel.PathRelay)
 	recs := lc.waitFor(5*time.Second, "the end", func(r []screen.RawRecord) bool { return countType(r, screen.RecordEnd) > 0 })
 	var end screen.EndMessage
 	_ = screen.DecodeJSONRecord(recs[0].Body, &end)

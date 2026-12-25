@@ -215,8 +215,8 @@ func makeWhiteboxJPEG(tb testing.TB, w, h int, seed byte) []byte {
 }
 
 func TestMJPEGIngestFrameClosedZeroAllocsAndDefensiveCopy(t *testing.T) {
-	sess, err := StartMJPEGSession(context.Background(), MJPEGSessionConfig{
-		Source:              noopMJPEGSource{},
+	sess, err := StartMJPEGSession(context.Background(), IOSScreenConfig{
+		WDA:                 noopMJPEGSource{},
 		SessionID:           "ABCDEF01-2345-6789-ABCD-EF0123456789",
 		Rights:              RightsInteract,
 		DeviceKind:          DeviceKindSimulator,
@@ -264,8 +264,8 @@ func TestMJPEGIngestFrameClosedZeroAllocsAndDefensiveCopy(t *testing.T) {
 }
 
 func TestMJPEGIngestOwnedFrameZeroCopy(t *testing.T) {
-	sess, err := StartMJPEGSession(context.Background(), MJPEGSessionConfig{
-		Source:              noopMJPEGSource{},
+	sess, err := StartMJPEGSession(context.Background(), IOSScreenConfig{
+		WDA:                 noopMJPEGSource{},
 		SessionID:           "ABCDEF01-2345-6789-ABCD-EF0123456789",
 		Rights:              RightsInteract,
 		DeviceKind:          DeviceKindSimulator,
@@ -324,8 +324,8 @@ func BenchmarkMJPEGIngestOwnedFrame128KiB(b *testing.B) {
 		makeWhiteboxSizedJPEG(b, 128*1024, 1),
 		makeWhiteboxSizedJPEG(b, 128*1024, 2),
 	}
-	sess, err := StartMJPEGSession(context.Background(), MJPEGSessionConfig{
-		Source:              noopMJPEGSource{},
+	sess, err := StartMJPEGSession(context.Background(), IOSScreenConfig{
+		WDA:                 noopMJPEGSource{},
 		SessionID:           "ABCDEF01-2345-6789-ABCD-EF0123456789",
 		Rights:              RightsInteract,
 		DeviceKind:          DeviceKindSimulator,

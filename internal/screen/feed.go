@@ -18,6 +18,9 @@ type videoFeed struct {
 	nowFn   func() time.Time
 	hello   func(epoch, w, h, credits uint32) HelloMessage
 	askKey  func() // asks the encoder for a keyframe, without waiting for it
+	// sameEpoch: a keyframe that was asked for begins no epoch. A scrcpy-server
+	// starts its encoder again for one.
+	sameEpoch bool
 
 	firstKey chan struct{} // closed with the first keyframe
 
@@ -168,8 +171,10 @@ func (f *videoFeed) subscribe(shotOnly, fresh bool, prev *Subscriber) (*Subscrib
 		}
 		// Need a fresh epoch (either --fresh or invalid GOP cache).
 		sub.awaitingKeyframe = true
-		if fresh {
-			sub.freshEpoch = epoch + 1
+		switch {
+		case fresh && f.sameEpoch:
+			sub.minAsked = f.asked + 1
+		case fresh:
 			sub.minEpoch = epoch + 1
 		}
 		f.subs[id] = sub
@@ -365,7 +370,7 @@ func (f *videoFeed) onFrame(pts uint64, key bool, data []byte) {
 			if !frame.KeyFrame {
 				continue
 			}
-			if sub.minEpoch > 0 && frame.Epoch < sub.minEpoch {
+			if frame.Epoch < sub.minEpoch || f.asked < sub.minAsked {
 				continue
 			}
 			hello := f.hello(frame.Epoch, w, h, 0)
@@ -487,10 +492,10 @@ type subscriberEvent struct {
 // from the RTT-sized wire credit window, which is charged only when a frame
 // is popped for the wire (v0.9.0 spec §12).
 type Subscriber struct {
-	id         uint64
-	feed       *videoFeed
-	shotOnly   bool
-	freshEpoch uint32 // >0 when waiting for a fresh epoch before completing shot
+	id       uint64
+	feed     *videoFeed
+	shotOnly bool
+	minAsked uint64 // a shot waits for the answer to this request for a keyframe
 
 	credits *CreditWindow
 
