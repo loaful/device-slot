@@ -293,3 +293,29 @@ func TestALeaseWithoutTermsEnds(t *testing.T) {
 		t.Fatal("an ended lease took terms")
 	}
 }
+
+// The relay serves a side once its interactive socket is open. If the Host's
+// comes last, the other connections are made meanwhile all the same: a Host
+// that dropped their answers would repeat them on QUIC's own clock, seconds
+// later.
+func TestALateInteractiveSocketHoldsUpNoOtherConnection(t *testing.T) {
+	t.Parallel()
+	// A start takes three round trips of 0.4 s. What was lost before 1.3 s QUIC
+	// repeats three seconds later.
+	const after = 1300 * time.Millisecond
+	until := make(chan struct{})
+	p := newPair(t, lend.TransportRelay, func(cfg *Config) {
+		if !cfg.Caller {
+			cfg.Room = &lateRoom{cfg.Room, route.Interactive, until, func([]byte) {}}
+		}
+	})
+	p.net.delay.Store(int64(100 * time.Millisecond))
+	start := time.Now()
+	p.caller.UseRoom()
+	p.host.UseRoom()
+	time.AfterFunc(after, func() { close(until) })
+	p.connect(t)
+	if took := time.Since(start); took > after+2*time.Second {
+		t.Errorf("the lease was made %v after the Host's interactive socket", took-after)
+	}
+}

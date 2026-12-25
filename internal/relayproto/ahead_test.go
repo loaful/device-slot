@@ -57,9 +57,14 @@ func TestConnectAheadServesTheFirstRequests(t *testing.T) {
 	if n := opened.Load(); n != 3 {
 		t.Fatalf("%d connections after two requests, want the 3 made ahead", n)
 	}
+	get(t, tr, url)
+	eventually(t, "no other connection after the last was taken", func() bool { return opened.Load() == 4 })
 	drop()
 	eventually(t, "a dropped connection stayed open", func() bool { return live.Load() == 0 })
 	get(t, tr, url) // still a transport
+	if n := opened.Load(); n != 5 {
+		t.Fatalf("%d connections, want none ahead any more", n)
+	}
 }
 
 // A connection that failed, or that the broker may have given up, costs its

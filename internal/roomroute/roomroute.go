@@ -190,7 +190,7 @@ func (d *dial) run() {
 				if w := d.waiting.Load(); w != nil && w.use() {
 					continue
 				}
-				unseated, handover = s, time.After(relayproto.ProofWithin(s.took))
+				unseated, handover = s, time.After(relayproto.OverdueAfter(s.took))
 			}
 		case <-handover:
 			return
@@ -250,7 +250,7 @@ func (d *dial) request() {
 // open puts a new socket to use. false: nobody wants one any more.
 func (d *dial) open(o outcome, try int) bool {
 	o.ws.SetReadLimit(readLimit)
-	s := &socket{ws: o.ws, dial: d, try: try, took: o.took, until: time.Now().Add(relayproto.ProofWithin(o.took))}
+	s := &socket{ws: o.ws, dial: d, try: try, took: o.took, until: time.Now().Add(relayproto.OverdueAfter(o.took))}
 	s.ctx, s.end = context.WithCancel(context.Background())
 	if cur := d.current.Load(); cur != nil && cur.proven.Load() {
 		// The room may have seated this one before the current one, whose answer

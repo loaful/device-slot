@@ -817,6 +817,12 @@ func (s *Selector) assign(now time.Duration) {
 		ln := int(laneSlot(c))
 		switch {
 		case s.choice == None:
+			// The relay serves once the interactive socket is open. Another that
+			// is there before carries its own class already: what that drops now,
+			// QUIC sends again only after a second or three.
+			if s.probes[ln].link != nil && s.cfg.Mode != DirectOnly {
+				v = ln
+			}
 		case s.choice != Relay:
 			if s.probes[s.choice].link != nil {
 				v = int(s.choice)

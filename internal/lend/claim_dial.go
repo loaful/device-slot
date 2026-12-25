@@ -3,6 +3,7 @@ package lend
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/coder/websocket"
@@ -16,11 +17,12 @@ const (
 	claimBound = 30 * time.Second
 	// claimAgain is how soon a request follows one that was cut off.
 	claimAgain = 100 * time.Millisecond
-	// rewaitTrips is how many answers' time the offer needs to wait at the
-	// broker again after its claimer went: the broker's word, a new connection
-	// (two round trips) and the request on it.
-	rewaitTrips = 4
-	maxRewait   = 2 * time.Second
+	// maxRewait bounds the wait for the offer, which has to wait at the broker
+	// again after its claimer went.
+	maxRewait = 2 * time.Second
+	// claimAhead is one connection for the request and one to ask again on,
+	// which then costs no round trips for TCP and TLS.
+	claimAhead = 2
 )
 
 var errQuiet = errors.New("the claim's socket is quiet")
@@ -39,12 +41,21 @@ var errQuiet = errors.New("the claim's socket is quiet")
 func Claim(ctx context.Context, o ClaimOffer, cr ClaimRequest, configuredBrokers []string, opts ClaimBootstrapOptions) (*BootstrapResult, error) {
 	dctx, cancel := context.WithTimeout(ctx, claimBound)
 	defer cancel()
+	now := time.Now
+	if opts.Now != nil {
+		now = opts.Now
+	}
+	if _, err := claimEndpoint(o, configuredBrokers, now()); err != nil {
+		return nil, err // before any connection
+	}
+	client := opts.HTTPClient
+	if client == nil {
+		tr, drop := relayproto.ConnectAhead(sharedBrokerTransport, o.BrokerURL, claimAhead)
+		defer drop()
+		client = &http.Client{Transport: tr}
+	}
 	d := &claimDial{ctx: dctx, outcomes: make(chan claimOutcome), ask: func(ctx context.Context) (*websocket.Conn, error) {
-		now := time.Now
-		if opts.Now != nil {
-			now = opts.Now
-		}
-		return DialClaim(ctx, o, configuredBrokers, now(), opts.HTTPClient)
+		return DialClaim(ctx, o, configuredBrokers, now(), client)
 	}}
 	for {
 		ws, took, err := d.next()
@@ -71,7 +82,7 @@ func Claim(ctx context.Context, o ClaimOffer, cr ClaimRequest, configuredBrokers
 // offerer is not taken for a dead line.
 func claimOver(ctx context.Context, ws *websocket.Conn, took time.Duration, o ClaimOffer, cr ClaimRequest, opts ClaimBootstrapOptions) (*BootstrapResult, error) {
 	actx, giveUp := context.WithCancelCause(ctx)
-	quiet := time.AfterFunc(relayproto.ProofWithin(took), func() { giveUp(errQuiet) })
+	quiet := time.AfterFunc(relayproto.OverdueAfter(took), func() { giveUp(errQuiet) })
 	opts.met = quiet.Stop
 	cctx, end := context.WithCancel(ctx)
 	conn := WSToNetConn(cctx, ws)
@@ -125,7 +136,9 @@ type claimOutcome struct {
 // lose says that the socket next returned is gone, unused.
 func (d *claimDial) lose(took time.Duration) {
 	d.lost = true
-	d.startAt = time.Now().Add(min(rewaitTrips*took, maxRewait))
+	// The broker tells the offer, which connects, two round trips, and asks. A
+	// request that comes half a round trip after that finds it.
+	d.startAt = time.Now().Add(min(7*took/2, maxRewait))
 }
 
 func (d *claimDial) start() {
@@ -243,9 +256,14 @@ func (d *claimDial) failed(r claimOutcome) bool {
 	d.answers.Answered(r.try.asked)
 	switch {
 	case code == envelope.CodeLendRouteOccupied && len(d.live) > 0:
-		// An earlier request has the offer. Its answer may still be under way.
+		// An earlier request has the offer. Its answer is lost, once it takes
+		// much longer than this one.
 		if d.endAt.IsZero() {
-			d.endAt = time.Now().Add(relayproto.ProofWithin(d.took))
+			first := d.live[0].asked
+			if !d.live[0].isAsked() {
+				first = time.Now()
+			}
+			d.endAt = first.Add(relayproto.OverdueAfter(d.took))
 		}
 		return true
 	case code == envelope.CodeLendRouteOccupied || code == envelope.CodeNotFound:

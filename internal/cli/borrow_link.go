@@ -24,10 +24,14 @@ var leaseHook func(*leaseconn.Config)
 // UDP routes its rounds find and the lease's room at the broker.
 func openLease(cfg lend.LeaseConfig) (lend.Lease, error) { return openLeaseOver(cfg, roomTransport) }
 
+// roomAhead is one connection for each of the room's sockets and one for a
+// request that has to be made again.
+const roomAhead = int(route.Classes) + 1
+
 // openRelay is the lend.RelayOpener of this process: the lease's room sockets
 // go out on connections that are made at once.
 func openRelay(broker string) (lend.LeaseOpener, func()) {
-	tr, drop := relayproto.ConnectAhead(roomTransport, broker, int(route.Classes))
+	tr, drop := relayproto.ConnectAhead(roomTransport, broker, roomAhead)
 	return func(cfg lend.LeaseConfig) (lend.Lease, error) { return openLeaseOver(cfg, tr) }, drop
 }
 

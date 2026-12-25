@@ -16,13 +16,14 @@ import (
 // one follows is decided by what is known of the broker at that moment:
 //
 //   - It answered a request that was made at about the same time or later: this
-//     one is lost, and the next follows after a second.
+//     one is lost once it takes much longer than that one, and the next follows.
 //   - It answered none: either this one is lost or the broker is slow. One
 //     asker for all, the lead, tries it twice, and the rest wait for what comes
 //     of it, so that a broker that takes 11 s is not asked for everything over
 //     and over.
 const (
-	againAfter = time.Second
+	// leadAgain is well above what an answer takes, also from a broker far away.
+	leadAgain = time.Second
 	// leadTries is how many requests of the lead, all without any answer, go
 	// out a second apart.
 	leadTries = 3
@@ -32,9 +33,9 @@ const (
 	// answersFor is how much older than a request an answered one may be and
 	// still tell that the broker answers.
 	answersFor = 5 * time.Second
-	// slowFactor is how much longer than the slowest of the answers one may take
-	// before it counts as lost.
-	slowFactor = 3
+	// overdueAtLeast and overdueFactor make up OverdueAfter.
+	overdueAtLeast = 500 * time.Millisecond
+	overdueFactor  = 3
 )
 
 // Answers is what some requests to one broker know of each other.
@@ -75,21 +76,18 @@ func (a *Answers) Again(asked time.Time, tries int, lead bool) (at time.Time, ne
 	wait := slowAgain
 	switch {
 	case !a.asked.IsZero() && asked.Sub(a.asked) <= answersFor:
-		wait = max(againAfter, slowFactor*a.took)
+		wait = OverdueAfter(a.took)
 	case lead && tries < leadTries:
-		wait = againAfter
+		wait = leadAgain
 	}
 	return asked.Add(wait), a.news
 }
 
-// quietAtLeast is how long at least a new socket may stay quiet.
-const quietAtLeast = 500 * time.Millisecond
-
-// ProofWithin is how soon a new socket whose request was answered after took
-// has to show that it carries anything: a ping takes one round trip, and the
-// answer took at least that.
-func ProofWithin(took time.Duration) time.Duration {
-	return max(quietAtLeast, slowFactor*took)
+// OverdueAfter is how long the broker may take for one round trip, when it took
+// this long for another: an answer to a request, or to a ping on a new socket.
+// What is not there by then is lost.
+func OverdueAfter(took time.Duration) time.Duration {
+	return max(overdueAtLeast, overdueFactor*took)
 }
 
 // Prove pings ws, which somebody must read, and calls proven once the broker's
