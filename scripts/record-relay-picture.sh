@@ -6,7 +6,10 @@
 #
 # "before" is the base commit in a git worktree of its own, with the test of this
 # commit. The cause is shown there too: one limit at a time is raised in the
-# base, and only the one that is the cause stops the encoder restarts.
+# base, and only the one that is the cause stops the encoder restarts. The queue
+# is raised to 96 frames for that, twice the longest standstill. At 48 frames,
+# what "after" holds, it is only as long as that standstill, and the base still
+# falls now and then: that row is recorded beside the others and proves nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -35,6 +38,7 @@ build() {
 }
 go test -c -o "$dir/after.test" ./internal/cli
 (cd "$dir/base" && go test -c -o "$dir/before.test" ./internal/cli)
+build host_queue_96_frames internal/screen/flow.go 'HostQueueFrames = 16' 'HostQueueFrames = 96'
 build host_queue_48_frames internal/screen/flow.go 'HostQueueFrames = 16' 'HostQueueFrames = 48'
 build credit_window_60_frames internal/screen/flow.go 'float64(targetFPS))) + 2' 'float64(targetFPS))) + 18'
 build quic_window_256_kib internal/route/route.go 'Picture: 192 << 10' 'Picture: 256 << 10'
@@ -58,7 +62,7 @@ for run in $(seq "$runs"); do
 	done
 done
 echo "one limit at a time"
-limits=(host_queue_48_frames credit_window_60_frames quic_window_256_kib no_ack_linger)
+limits=(host_queue_96_frames host_queue_48_frames credit_window_60_frames quic_window_256_kib no_ack_linger)
 for run in $(seq "$runs"); do
 	pids=()
 	for limit in "${limits[@]}"; do
@@ -86,8 +90,8 @@ jq --arg base "$base" --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +
 	def still: map(.messages.still_per_s_each[0]) | add / length * 10 | round / 10;
 	$before[0] as $b | $after[0] as $a | ($limits[0] | map_values(jitter + {runs: length})) as $l |
 	.relay_picture = {
-		cause_verified: ($l.host_queue_48_frames.encoder_restarts == 0 and all($l | del(.host_queue_48_frames)[]; .encoder_restarts > 0) and ($b | jitter).encoder_restarts > 0),
-		cause: "The host queue holds 16 frames, 266 ms at 60 pictures a second. While the relay stands still the queue overflows, the picture is dropped, and three such overflows within 10 s pass for a relay that is too slow: the lease falls to the slow tier (20 pictures a second) for good, with an encoder restart. Raising the queue alone in the base ends that; raising the credit window, raising the QUIC window or sending acknowledgements at once does not.",
+		cause_verified: ($l.host_queue_96_frames.encoder_restarts == 0 and all($l | del(.host_queue_96_frames, .host_queue_48_frames)[]; .encoder_restarts > 0) and ($b | jitter).encoder_restarts > 0),
+		cause: "The host queue holds 16 frames, 266 ms at 60 pictures a second. While the relay stands still the queue overflows, the picture is dropped, and three such overflows within 10 s pass for a relay that is too slow: the lease falls to the slow tier (20 pictures a second) for good, with an encoder restart. Raising the queue alone in the base to 96 frames, 1.6 s, ends that; raising the credit window, raising the QUIC window or sending acknowledgements at once does not. A queue of 48 frames, 800 ms, is as long as the longest standstill here: alone in the base it prevents most falls and not all, so the version after holds 48 frames and also has another rule for a relay that is too slow, which measures how far the relay falls behind and forgets the overflows once it has caught up.",
 		cause_counters: $l,
 		jitter_400ms: {runs: ($a | length), before: ($b | jitter), after: ($a | jitter)},
 		default_relay: ($a | map(.relay_default) | {max_size: .[0].max_size, max_fps: .[0].max_fps, video_bit_rate: .[0].video_bit_rate,
@@ -107,7 +111,7 @@ jq --arg base "$base" --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +
 			picture_age_ms_median: "from the phone to the viewer", tap_ack_ms_median: "from a tap to its answer",
 			stood_ms: "how long something else kept a run from running at all",
 			messages: "messages at the broker per second, of both sides together, with a finger that drags all the time and with a still screen. Each still run is counted for a minute, and still_per_s is what all runs together sent",
-			cause_counters: "the jitter row of the base with this one limit raised, and the same stalls"}
+			cause_counters: "the jitter row of the base with this one limit raised, and the same stalls. host_queue_48_frames is there for comparison and is no part of cause_verified"}
 	}' "$out" >"$dir/out.json"
 mv "$dir/out.json" "$out"
 echo "wrote $out"
