@@ -350,17 +350,26 @@ func (s *SignalingConn) RID() string {
 	return s.rid
 }
 
-// leaseSecretLabel names the export of the Grant exchange's TLS session that
-// is the lease secret.
-const leaseSecretLabel = "EXPORTER-device-slot-lease-secret"
+// These labels name the export of the Grant exchange's TLS session that is the
+// lease secret: of the ticket, or on a ClaimRelayALPN session, where it is
+// needed before the ticket, of the session alone. That grants one lease at
+// most, and the lease's Hello binds the ticket.
+const (
+	leaseSecretLabel      = "EXPORTER-device-slot-lease-secret"
+	claimRelaySecretLabel = "EXPORTER-device-slot-claim-relay-secret"
+)
 
 // leaseSecret derives the secret of the lease tk grants from the Grant
 // exchange itself, which only the two sides of that exchange can do. The keys
 // of the lease's route frames and its room at the broker come from it.
 func leaseSecret(conn *tls.Conn, tk *tunnel.Ticket) ([]byte, error) {
-	digest := tunnel.TicketDigest(tk)
 	cs := conn.ConnectionState()
-	secret, err := cs.ExportKeyingMaterial(leaseSecretLabel, digest[:], 32)
+	label, about := claimRelaySecretLabel, []byte(nil)
+	if cs.NegotiatedProtocol != ClaimRelayALPN {
+		digest := tunnel.TicketDigest(tk)
+		label, about = leaseSecretLabel, digest[:]
+	}
+	secret, err := cs.ExportKeyingMaterial(label, about, 32)
 	if err != nil {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "lend TLS session cannot export the lease secret")
 	}
@@ -632,10 +641,10 @@ type DirectProvider interface {
 type LeaseConfig struct {
 	Caller    bool
 	Transport TransportMode
-	Ticket    *tunnel.Ticket
-	// Key is this side's own key: Csk on the Caller, Hsk on the Host. The
-	// ticket pins the peer's.
-	Key ed25519.PrivateKey
+	// Key is this side's own key: Csk on the Caller, Hsk on the Host. PeerKey
+	// pins the peer's; the ticket's is taken when it is empty.
+	Key     ed25519.PrivateKey
+	PeerKey ed25519.PublicKey
 	// Secret is the lease secret both sides hold from the Grant exchange
 	// (BootstrapResult.Secret).
 	Secret     []byte
@@ -648,7 +657,15 @@ type LeaseConfig struct {
 	Addresses func() string
 	// TURN says that this Host has a TURN server to offer.
 	TURN bool
+	Now  func() time.Time
 
+	// LeaseTerms may come later (Lease.Grant) when PeerKey is set.
+	LeaseTerms
+}
+
+// LeaseTerms is what the Grant brings.
+type LeaseTerms struct {
+	Ticket *tunnel.Ticket
 	// CheckFence and CheckDeadline gate every byte of payload. The control
 	// stream outlives the access to the device by a moment, to say why it
 	// ended, and has its own two.
@@ -656,7 +673,6 @@ type LeaseConfig struct {
 	CheckDeadline    tunnel.DeadlineCheck
 	CheckCtlFence    tunnel.FenceCheck
 	CheckCtlDeadline tunnel.DeadlineCheck
-	Now              func() time.Time
 
 	// OnLink receives every change of the routes, in order.
 	OnLink      func(LinkStatus)
@@ -665,6 +681,7 @@ type LeaseConfig struct {
 
 // LeaseTiming is how long the parts of a lease's handshake took.
 type LeaseTiming struct {
+	Opened       time.Time
 	Began        time.Time // when a route was there to begin on
 	Answered     bool      // the Host answered the Caller's Hello
 	QUIC, Commit time.Duration
@@ -681,6 +698,12 @@ type Lease interface {
 	FirstRound(ctx context.Context, r RoundRequest) (*tunnel.PathAttribution, error)
 	// UseRoom lets the lease begin over the relay.
 	UseRoom()
+	// Begin starts to make the connections, before Handshake asks for them.
+	// Nothing is committed by it, and nothing served.
+	Begin()
+	// Grant gives the terms to a lease that was opened without. A ticket that
+	// pins another peer than PeerKey is refused.
+	Grant(LeaseTerms) error
 	// Handshake makes the connections over whatever route appears first and
 	// commits the lease. After an error the lease has ended.
 	Handshake(ctx context.Context) error
@@ -699,6 +722,12 @@ type Lease interface {
 
 // LeaseOpener prepares the transport of a lease. It has no route yet.
 type LeaseOpener func(LeaseConfig) (Lease, error)
+
+// RelayOpener makes ready to open one lease whose room is at broker: it
+// connects there and asks for nothing yet. drop closes what the lease did not
+// take. Only a lease that begins over the relay for certain may have it, so
+// that none that is found direct leaves a connection at the broker.
+type RelayOpener func(broker string) (open LeaseOpener, drop func())
 
 // --- TLS 1.3 pinning of a lease's QUIC connections (reusing bootstrap.go helpers, spec §2) ---
 

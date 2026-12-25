@@ -202,7 +202,7 @@ func newPair(t *testing.T, mode lend.TransportMode, edit func(*Config)) pair {
 	_, _ = rand.Read(secret)
 	tk := &tunnel.Ticket{LeaseID: "lease-1", Fence: 7, HostPubKey: hostPub, CallerIDPub: callerPub}
 	side := func(caller bool, key ed25519.PrivateKey) *Conn {
-		cfg := Config{LeaseConfig: lend.LeaseConfig{Caller: caller, Transport: mode, Ticket: tk, Key: key, Secret: secret}}
+		cfg := Config{LeaseConfig: lend.LeaseConfig{Caller: caller, Transport: mode, Key: key, Secret: secret, LeaseTerms: lend.LeaseTerms{Ticket: tk}}}
 		tr := relayproto.NewRoomTransport(nil, nil)
 		t.Cleanup(tr.CloseIdleConnections)
 		if cfg.Room, err = roomroute.New(url, tr, cfg.Secret, caller); err != nil {

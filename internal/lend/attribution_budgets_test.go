@@ -876,7 +876,7 @@ func TestNegotiateHostRaces(t *testing.T) {
 			ctx, b, bp, hostCh := start(t, direct)
 			// The Caller's half without Negotiate, so that /v1/lend stays open.
 			lease, err := leasetest.Open(lend.LeaseConfig{
-				Caller: true, Transport: lend.TransportAuto, Ticket: bp.callerBoot.Grant.Ticket, Key: bp.sec.CallerPriv,
+				Caller: true, Transport: lend.TransportAuto, LeaseTerms: lend.LeaseTerms{Ticket: bp.callerBoot.Grant.Ticket}, Key: bp.sec.CallerPriv,
 				Secret: bp.callerBoot.Secret, Broker: b.url,
 				Round: func(ctx context.Context, r lend.RoundRequest) (lend.UDPRoute, *tunnel.PathAttribution, error) {
 					return direct.Round(ctx, lend.RoundParams{Token: bp.callerBoot.Token, RoundRequest: r})

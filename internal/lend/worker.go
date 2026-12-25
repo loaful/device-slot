@@ -346,6 +346,7 @@ type WorkerConfig struct {
 	TURNCredential    TURNCredentialProvider // lazy owner-only credential provider (never called under forced relay/direct)
 	Direct            DirectProvider
 	OpenLease         LeaseOpener // makes the lease's transport (internal/leaseconn). Required.
+	OpenRelay         RelayOpener // the same for a lease that begins over the relay for certain; nil: OpenLease, unprepared
 	// DiscoverDevices lists the attached devices of the platforms p matches.
 	DiscoverDevices func(ctx context.Context, p PlatformFilter) ([]DeviceOption, error)
 	DialUpstream    func(ctx context.Context) (net.Conn, error)
@@ -395,6 +396,18 @@ func (c WorkerConfig) effectiveTransport() TransportMode {
 		return TransportAuto
 	}
 	return c.Transport
+}
+
+// relayOpener is what a claim for the relay alone begins with, nil when this
+// owner refuses the relay.
+func (c WorkerConfig) relayOpener() RelayOpener {
+	switch {
+	case c.effectiveTransport() == TransportDirect:
+		return nil
+	case c.OpenRelay != nil:
+		return c.OpenRelay
+	}
+	return func(string) (LeaseOpener, func()) { return c.OpenLease, func() {} }
 }
 
 //go:noinline
@@ -1011,7 +1024,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	}
 	defer func() {
 		if bootRes.Signaling != nil {
-			_ = bootRes.Signaling.Close()
+			_ = bootRes.Close()
 		} else {
 			closeBootWS()
 		}

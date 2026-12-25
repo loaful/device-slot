@@ -9,6 +9,7 @@ import (
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/roomroute"
+	"github.com/loaful/device-slot/internal/route"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -21,8 +22,25 @@ var leaseHook func(*leaseconn.Config)
 
 // openLease makes the transport of one lease, on either side: QUIC over the
 // UDP routes its rounds find and the lease's room at the broker.
-func openLease(cfg lend.LeaseConfig) (lend.Lease, error) {
-	var tr http.RoundTripper = roomTransport
+func openLease(cfg lend.LeaseConfig) (lend.Lease, error) { return openLeaseOver(cfg, roomTransport) }
+
+// openRelay is the lend.RelayOpener of this process: the lease's room sockets
+// go out on connections that are made at once.
+func openRelay(broker string) (lend.LeaseOpener, func()) {
+	tr, drop := relayproto.ConnectAhead(roomTransport, broker, int(route.Classes))
+	return func(cfg lend.LeaseConfig) (lend.Lease, error) { return openLeaseOver(cfg, tr) }, drop
+}
+
+// relayOpener is openRelay, or for a process that was given its own way to
+// the broker (tests) that alone.
+func (s cliServices) relayOpener() lend.RelayOpener {
+	if s.brokerHTTPClient != nil {
+		return func(string) (lend.LeaseOpener, func()) { return openLease, func() {} }
+	}
+	return openRelay
+}
+
+func openLeaseOver(cfg lend.LeaseConfig, tr http.RoundTripper) (lend.Lease, error) {
 	if cfg.HTTPClient != nil && cfg.HTTPClient.Transport != nil {
 		tr = cfg.HTTPClient.Transport
 	}

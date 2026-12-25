@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -123,11 +124,11 @@ func verifyPinnedEd25519Cert(rawCerts [][]byte, expectedPub ed25519.PublicKey) e
 	return nil
 }
 
-func verifyPinnedConnectionState(cs tls.ConnectionState, alpn string, expectedPub ed25519.PublicKey) error {
+func verifyPinnedConnectionState(cs tls.ConnectionState, alpns []string, expectedPub ed25519.PublicKey) error {
 	if cs.Version != tls.VersionTLS13 {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend bootstrap requires TLS 1.3")
 	}
-	if cs.NegotiatedProtocol != alpn {
+	if !slices.Contains(alpns, cs.NegotiatedProtocol) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend bootstrap ALPN mismatch %q", cs.NegotiatedProtocol)
 	}
 	if cs.DidResume {
@@ -147,13 +148,13 @@ func verifyPinnedConnectionState(cs tls.ConnectionState, alpn string, expectedPu
 // self-signed cert for C and pinning the Provider's exact client key P=pub(I),
 // with exact ALPN device-slot-lend/8, no resumption, no 0-RTT, and no Web PKI.
 func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
-	return pinnedServerTLSConfig(LendALPN, callerPriv, expectedRecipientPub, now)
+	return pinnedServerTLSConfig([]string{LendALPN}, callerPriv, expectedRecipientPub, now)
 }
 
 // pinnedServerTLSConfig is the TLS 1.3 server side of a mutually pinned
 // bootstrap under exactly alpn: it presents a self-signed cert for priv and
 // requires the client's exact key expectedClientPub.
-func pinnedServerTLSConfig(alpn string, priv ed25519.PrivateKey, expectedClientPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
+func pinnedServerTLSConfig(alpns []string, priv ed25519.PrivateKey, expectedClientPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedClientPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeInvalidInput, "bootstrap TLS server requires a 32-byte client key pin")
 	}
@@ -165,7 +166,7 @@ func pinnedServerTLSConfig(alpn string, priv ed25519.PrivateKey, expectedClientP
 	return &tls.Config{
 		MinVersion:             tls.VersionTLS13,
 		MaxVersion:             tls.VersionTLS13,
-		NextProtos:             []string{alpn},
+		NextProtos:             alpns,
 		SessionTicketsDisabled: true,
 		ClientAuth:             tls.RequireAnyClientCert,
 		Certificates:           []tls.Certificate{cert},
@@ -173,7 +174,7 @@ func pinnedServerTLSConfig(alpn string, priv ed25519.PrivateKey, expectedClientP
 			return verifyPinnedEd25519Cert(rawCerts, pin)
 		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyPinnedConnectionState(cs, alpn, pin)
+			return verifyPinnedConnectionState(cs, alpns, pin)
 		},
 	}, nil
 }
@@ -183,13 +184,13 @@ func pinnedServerTLSConfig(alpn string, priv ed25519.PrivateKey, expectedClientP
 // server key C, with exact ALPN device-slot-lend/8, no resumption, no 0-RTT,
 // and no Web PKI fallback.
 func ProviderClientTLSConfig(recipientPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
-	return pinnedClientTLSConfig(LendALPN, recipientPriv, expectedCallerPub, now)
+	return pinnedClientTLSConfig([]string{LendALPN}, recipientPriv, expectedCallerPub, now)
 }
 
 // pinnedClientTLSConfig is the TLS 1.3 client side of a mutually pinned
 // bootstrap under exactly alpn: it presents a self-signed cert for priv and
 // pins the server's exact key expectedServerPub.
-func pinnedClientTLSConfig(alpn string, priv ed25519.PrivateKey, expectedServerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
+func pinnedClientTLSConfig(alpns []string, priv ed25519.PrivateKey, expectedServerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedServerPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeInvalidInput, "bootstrap TLS client requires a 32-byte server key pin")
 	}
@@ -201,7 +202,7 @@ func pinnedClientTLSConfig(alpn string, priv ed25519.PrivateKey, expectedServerP
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS13,
 		MaxVersion:         tls.VersionTLS13,
-		NextProtos:         []string{alpn},
+		NextProtos:         alpns,
 		ClientSessionCache: nil,
 		Certificates:       []tls.Certificate{cert},
 		// Go's crypto/tls requires InsecureSkipVerify=true solely to disable
@@ -213,7 +214,7 @@ func pinnedClientTLSConfig(alpn string, priv ed25519.PrivateKey, expectedServerP
 			return verifyPinnedEd25519Cert(rawCerts, pin)
 		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyPinnedConnectionState(cs, alpn, pin)
+			return verifyPinnedConnectionState(cs, alpns, pin)
 		},
 	}, nil
 }
@@ -449,6 +450,10 @@ type ProviderBootstrapOptions struct {
 	Now              func() time.Time
 	HandshakeTimeout time.Duration
 	AcceptTimeout    time.Duration
+	// OpenRelay lets the lease of a claim for the relay alone begin beside the
+	// Grant (RunOfferBootstrap only). nil: it begins after Accept.
+	OpenRelay  RelayOpener
+	HTTPClient *http.Client
 }
 
 func (o ProviderBootstrapOptions) now() time.Time {
@@ -482,6 +487,19 @@ type BootstrapResult struct {
 	// Secret is the lease secret, held by both sides of this exchange and by
 	// nobody else.
 	Secret []byte
+
+	// begun is the lease's transport when it began beside the Grant
+	// (ClaimRelayALPN). Negotiate takes it over.
+	begun Lease
+}
+
+// Close ends what Negotiate has not taken over.
+func (r *BootstrapResult) Close() error {
+	if r.begun != nil {
+		_ = r.begun.Close()
+		r.begun = nil
+	}
+	return r.Signaling.Close()
 }
 
 // RunProviderBootstrap runs the Provider (TLS 1.3 client) side of the v3 lend

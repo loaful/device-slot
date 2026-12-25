@@ -113,11 +113,16 @@ type Conn struct {
 	routes     [2]lend.UDPRoute // the last direct and the last TURN route
 	status     status
 	timing     lend.LeaseTiming
+	begun      bool
+	untold     bool          // of the route that serves: nobody was there to tell
 	changed    chan struct{} // closed at the next change of status
 
 	statusWake chan struct{}
 	fellWake   chan struct{}
 	rounds     *rounds
+
+	connected  chan struct{} // closed once the three connections are there, or connectErr
+	connectErr error
 
 	done     chan struct{}
 	doneOnce sync.Once
@@ -138,8 +143,14 @@ type Conn struct {
 // New prepares the transport of a lease. It has no route yet: AddRoute and
 // UseRoom bring them, and Handshake makes the connections.
 func New(cfg Config) (*Conn, error) {
-	if cfg.Ticket == nil || len(cfg.Key) != ed25519.PrivateKeySize || cfg.Room == nil {
-		return nil, envelope.New(envelope.CodeInvalidInput, "lease transport requires a ticket, a key and a room")
+	if len(cfg.PeerKey) == 0 && cfg.Ticket != nil {
+		cfg.PeerKey = pinned(cfg.Ticket, cfg.Caller)
+	}
+	if len(cfg.PeerKey) != ed25519.PublicKeySize || len(cfg.Key) != ed25519.PrivateKeySize || cfg.Room == nil {
+		return nil, envelope.New(envelope.CodeInvalidInput, "lease transport requires both sides' keys and a room")
+	}
+	if cfg.Ticket != nil && !cfg.PeerKey.Equal(pinned(cfg.Ticket, cfg.Caller)) {
+		return nil, bindingFailed("peer key")
 	}
 	mode, ok := modes[cfg.Transport]
 	if !ok {
@@ -160,12 +171,14 @@ func New(cfg Config) (*Conn, error) {
 		statusWake: make(chan struct{}, 1),
 		fellWake:   make(chan struct{}, 1),
 		done:       make(chan struct{}),
+		connected:  make(chan struct{}),
 		termAck:    make(chan tunnel.CloseCause, 1),
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.access, c.endAccess = context.WithCancel(c.ctx)
 	c.rounds = newRounds(c)
 	c.status.Serving = route.None
+	c.timing.Opened = c.start
 	rc := route.Config{
 		Caller: cfg.Caller, Mode: mode, Keys: keys,
 		Now: func() time.Duration { return time.Since(c.start) },
@@ -187,6 +200,33 @@ func New(cfg Config) (*Conn, error) {
 	go c.clock()
 	go c.notify()
 	return c, nil
+}
+
+// pinned is the key that tk names for the peer of the Caller, or of the Host.
+func pinned(tk *tunnel.Ticket, caller bool) ed25519.PublicKey {
+	if caller {
+		return tk.HostPubKey
+	}
+	return tk.CallerIDPub
+}
+
+// Grant gives the lease its terms. Handshake needs them.
+func (c *Conn) Grant(t lend.LeaseTerms) error {
+	if t.Ticket == nil || !c.cfg.PeerKey.Equal(pinned(t.Ticket, c.cfg.Caller)) {
+		return bindingFailed("peer key")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dataClosed || c.ctx.Err() != nil {
+		return envelope.New(envelope.CodeInternal, "the lease has ended")
+	}
+	if c.cfg.Ticket != nil {
+		return envelope.New(envelope.CodeInternal, "the lease has its terms already")
+	}
+	c.cfg.LeaseTerms = t
+	c.untold = c.status.path != ""
+	wake(c.statusWake)
+	return nil
 }
 
 func wake(ch chan struct{}) {
@@ -254,12 +294,14 @@ func (c *Conn) notify() {
 				close(c.changed)
 				c.changed = make(chan struct{})
 			}
+			onLink, tell := c.cfg.OnLink, !same || c.untold
+			c.untold = false
 			c.mu.Unlock()
 			if !paced(next.Serving) {
 				c.pace.forgive()
 			}
-			if !same && c.cfg.OnLink != nil {
-				c.cfg.OnLink(c.LinkStatus())
+			if tell && onLink != nil {
+				onLink(c.LinkStatus())
 			}
 		}
 	}
@@ -407,13 +449,39 @@ func (c *Conn) quicConfig(k route.Class) *quic.Config {
 	}
 }
 
-// Handshake makes the three connections over whatever route appears, and
-// commits the lease. After an error the lease has ended.
+// Begin starts to make the three connections over whatever route appears. Each
+// side proves its key in them, but until Handshake commits the lease nothing is
+// accepted on them.
+func (c *Conn) Begin() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.begun || c.ctx.Err() != nil {
+		return // Close may have joined everything already
+	}
+	c.begun = true
+	c.run(func() {
+		c.connectErr = c.connect(c.ctx)
+		c.mu.Lock()
+		if began := c.timing.Began; !began.IsZero() {
+			c.timing.QUIC = max(time.Since(began), 0)
+		}
+		c.mu.Unlock()
+		close(c.connected)
+	})
+}
+
+// Handshake makes the three connections, unless they are being made already,
+// and commits the lease. After an error the lease has ended.
 func (c *Conn) Handshake(ctx context.Context) error {
 	c.mu.Lock()
 	if err := c.ctx.Err(); err != nil {
 		c.mu.Unlock()
 		return err // Close may have joined everything already
+	}
+	if c.cfg.Ticket == nil {
+		c.mu.Unlock()
+		c.end(tunnel.CausePathNegotiationLost)
+		return envelope.New(envelope.CodeInternal, "the lease has no terms")
 	}
 	c.wg.Add(1)
 	c.mu.Unlock()
@@ -423,15 +491,21 @@ func (c *Conn) Handshake(ctx context.Context) error {
 	defer context.AfterFunc(c.ctx, cancel)()
 	err := c.permitted()
 	if err == nil {
-		err = c.connect(ctx)
+		c.Begin()
+		select {
+		case <-c.connected:
+			err = c.connectErr
+		case <-ctx.Done():
+			err = publicError(ctx.Err())
+		}
 	}
 	connected := time.Now()
 	if err == nil {
 		err = c.commit(ctx)
 	}
 	c.mu.Lock()
-	if began := c.timing.Began; !began.IsZero() {
-		c.timing.QUIC, c.timing.Commit = max(connected.Sub(began), 0), time.Since(connected)
+	if !c.timing.Began.IsZero() {
+		c.timing.Commit = time.Since(connected)
 	}
 	c.mu.Unlock()
 	if err != nil {
@@ -502,7 +576,7 @@ func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
 		err error
 	)
 	if c.cfg.Caller {
-		tlsCfg, terr := lend.PinnedClientTLS(c.cfg.Key, c.cfg.Ticket.HostPubKey, c.cfg.Now(), alpns[k])
+		tlsCfg, terr := lend.PinnedClientTLS(c.cfg.Key, c.cfg.PeerKey, c.cfg.Now(), alpns[k])
 		if terr != nil {
 			return terr
 		}
@@ -521,7 +595,7 @@ func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
 			return publicError(err)
 		}
 	} else {
-		tlsCfg, terr := lend.PinnedServerTLS(c.cfg.Key, c.cfg.Ticket.CallerIDPub, c.cfg.Now(), alpns[k])
+		tlsCfg, terr := lend.PinnedServerTLS(c.cfg.Key, c.cfg.PeerKey, c.cfg.Now(), alpns[k])
 		if terr != nil {
 			return terr
 		}
