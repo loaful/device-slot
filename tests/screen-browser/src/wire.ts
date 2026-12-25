@@ -34,11 +34,13 @@ export const STANDALONE_CREDIT_INTERVAL_MS = 1000 / MAX_STANDALONE_CREDITS_PER_S
 
 export type ScreenRights = "view" | "interact" | "debug";
 export type ScreenCodec = "h264" | "mjpeg";
+export type ScreenFallback = "video_encoder_missing" | "video_encoder_failed";
 export type ScreenPlatform = "android" | "ios";
 export type ScreenDeviceKind = "physical" | "emulator" | "simulator";
 
 export const SCREEN_RIGHTS = new Set<string>(["view", "interact", "debug"]);
 export const SCREEN_CODECS = new Set<string>(["h264", "mjpeg"]);
+export const SCREEN_FALLBACKS = new Set<string>(["video_encoder_missing", "video_encoder_failed"]);
 export const SCREEN_PLATFORMS = new Set<string>(["android", "ios"]);
 export const SCREEN_DEVICE_KINDS = new Set<string>(["physical", "emulator", "simulator"]);
 export const SCREEN_INPUT_OPS = new Set<string>([
@@ -75,6 +77,8 @@ export interface HelloMessage {
   protocol: string;
   rights: ScreenRights | string;
   codec: ScreenCodec | string;
+  /** Why an iOS screen shows MJPEG and not H.264. */
+  fallback?: ScreenFallback | string;
   platform: ScreenPlatform | string;
   device_kind: ScreenDeviceKind | string;
   input?: string[];
@@ -397,6 +401,7 @@ const HELLO_FIELDS = new Set([
   "protocol",
   "rights",
   "codec",
+  "fallback",
   "platform",
   "device_kind",
   "input",
@@ -764,6 +769,9 @@ function validateHelloFields(msg: HelloMessage): void {
   if (!SCREEN_CODECS.has(msg.codec)) {
     throw new WireError(`unsupported screen codec "${msg.codec}"`);
   }
+  if (msg.fallback && (!SCREEN_FALLBACKS.has(msg.fallback) || msg.codec !== "mjpeg")) {
+    throw new WireError(`unsupported screen fallback "${msg.fallback}" of codec "${msg.codec}"`);
+  }
   if (!SCREEN_PLATFORMS.has(msg.platform)) {
     throw new WireError(`unsupported screen platform "${msg.platform}"`);
   }
@@ -790,6 +798,8 @@ export function decodeHelloBody(body: Uint8Array): HelloMessage {
     width: asUint(obj.width, MAX_UINT32, "width")!,
     height: asUint(obj.height, MAX_UINT32, "height")!,
   };
+  const fallback = asString(obj.fallback, "fallback", true);
+  if (fallback) out.fallback = fallback;
   const input = asInputOps(obj.input);
   if (input !== undefined) {
     out.input = input;
@@ -814,9 +824,9 @@ export function encodeHelloRecord(msg: HelloMessage): Uint8Array {
     ["protocol", msg.protocol],
     ["rights", msg.rights],
     ["codec", msg.codec],
-    ["platform", msg.platform],
-    ["device_kind", msg.device_kind],
   ];
+  if (msg.fallback) entries.push(["fallback", msg.fallback]);
+  entries.push(["platform", msg.platform], ["device_kind", msg.device_kind]);
   if (msg.input && msg.input.length > 0) {
     entries.push(["input", msg.input]);
   }

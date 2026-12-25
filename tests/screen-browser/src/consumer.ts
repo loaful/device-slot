@@ -213,7 +213,6 @@ export class ReferenceScreenConsumer {
   #rendererKind: RendererKind = "pending";
   #probeCanvas: HTMLCanvasElement | null = null;
   #probeCtx: CanvasRenderingContext2D | null = null;
-  #frameObserverStarted = false;
   #pendingDisplaySize: { width: number; height: number } | null = null;
 
   #water = new ConsumedWatermark(() => performance.now());
@@ -429,6 +428,29 @@ export class ReferenceScreenConsumer {
 
   #currentFramesDrawn(): number {
     return this.#framesBase + (this.#h264Decoder?.framesDrawn ?? this.#mjpegDecoder?.framesDrawn ?? 0);
+  }
+
+  /** Takes the picture of the codec before off the page; the next one mounts anew. */
+  #unmountRenderer(): void {
+    this.#resetInputState?.();
+    this.#resetInputState = null;
+    this.#framesBase = this.#currentFramesDrawn();
+    this.#h264Decoder?.dispose();
+    this.#h264Decoder = null;
+    if (this.#mjpegDecoder) {
+      this.#mjpegDecoder.dispose();
+      this.#mjpegMaxInFlight = Math.max(this.#mjpegMaxInFlight, this.#mjpegDecoder.maxInFlight);
+      this.#mjpegBitmapsClosedBase += this.#mjpegDecoder.bitmapsClosed;
+      this.#mjpegStaleDroppedBase += this.#mjpegDecoder.staleDropped;
+      this.#mjpegDecoder = null;
+    }
+    this.#decoderGen++;
+    this.#displayEl?.remove();
+    this.#displayEl = null;
+    this.#videoEl = null;
+    this.#renderer = null;
+    this.#mjpegSink = null;
+    this.#mountedCodec = null;
   }
 
   #mountRenderer(hello: HelloMessage): void {
@@ -778,12 +800,11 @@ export class ReferenceScreenConsumer {
   }
 
   #startFrameObserver(): void {
-    if (this.#frameObserverStarted) return;
-    this.#frameObserverStarted = true;
+    const el = this.#displayEl; // of one mount
     const video = this.#videoEl;
     if (video && typeof video.requestVideoFrameCallback === "function") {
       const onFrame: VideoFrameRequestCallback = (now, metadata) => {
-        if (this.#closed) return;
+        if (this.#closed || this.#displayEl !== el) return;
         this.#videoFrameCallbacks++;
         const presentedAt =
           typeof metadata.presentationTime === "number" && Number.isFinite(metadata.presentationTime)
@@ -801,7 +822,7 @@ export class ReferenceScreenConsumer {
     }
 
     const onRaf = (now: number) => {
-      if (this.#closed) return;
+      if (this.#closed || this.#displayEl !== el) return;
       if (this.#currentFramesDrawn() > 0) {
         this.#rafCallbacks++;
         this.#onPresentedFrame(now, null, false);
@@ -911,25 +932,23 @@ export class ReferenceScreenConsumer {
       this.close();
       return;
     }
-    if (this.#mountedCodec === null) {
-      try {
-        this.#mountRenderer(hello);
-      } catch (err) {
-        this.#recordError(err instanceof Error ? err.message : String(err));
-        this.close();
-        return;
-      }
-    } else if (this.#mountedCodec !== hello.codec) {
-      this.#recordError(`unexpected codec change from ${this.#mountedCodec} to ${hello.codec}`);
-      this.close();
-      return;
-    }
     const isSocketFirstHello = !this.#socketHasHello;
     const transition = validateHelloTransition(this.#hello, hello, isSocketFirstHello);
     if (!transition.ok) {
       this.#recordError(transition.error);
       this.close();
       return;
+    }
+    const remount = this.#mountedCodec !== hello.codec;
+    if (remount) {
+      try {
+        this.#unmountRenderer();
+        this.#mountRenderer(hello);
+      } catch (err) {
+        this.#recordError(err instanceof Error ? err.message : String(err));
+        this.close();
+        return;
+      }
     }
     const wasReconnecting = this.#reconnecting;
     this.#socketHasHello = true;
@@ -951,7 +970,9 @@ export class ReferenceScreenConsumer {
       if (isSocketFirstHello) {
         this.#carrierStatus = null;
       }
-      if (this.#h264Decoder) {
+      if (remount) {
+        // Its decoder is new already.
+      } else if (this.#h264Decoder) {
         this.#framesBase += this.#h264Decoder.framesDrawn;
         this.#h264Decoder.dispose();
         this.#h264Decoder = this.#newH264Decoder();

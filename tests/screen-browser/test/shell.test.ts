@@ -182,6 +182,11 @@ test("validateHelloTransition distinguishes same-socket Hellos from reconnected-
     resetStreamState: true,
   });
 
+  // The codec changes with the generation only, also across a reconnected socket.
+  assert.equal(validateHelloTransition({ epoch: 3, stream_gen: "1", codec: "h264" }, { epoch: 1, stream_gen: "2", codec: "mjpeg" }, false).ok, true);
+  assert.equal(validateHelloTransition({ epoch: 1, stream_gen: "2", codec: "h264" }, { epoch: 2, stream_gen: "2", codec: "mjpeg" }, false).ok, false);
+  assert.equal(validateHelloTransition({ epoch: 1, stream_gen: "2", codec: "h264" }, { epoch: 1, stream_gen: "2", codec: "mjpeg" }, true).ok, false);
+
   // Same-socket retrograde stream_gen or epoch fails closed.
   assert.equal(validateHelloTransition({ epoch: 1, stream_gen: "2" }, { epoch: 1, stream_gen: "1" }, false).ok, false);
   assert.equal(validateHelloTransition({ epoch: 1, stream_gen: "2" }, { epoch: 1 }, false).ok, false);
