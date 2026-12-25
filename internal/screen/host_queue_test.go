@@ -88,6 +88,21 @@ func TestHostQueueBoundedThroughKeyframeSerializationThenIDRJump(t *testing.T) {
 	}
 }
 
+// On the relay the queue holds the video of relayQueue, whatever the frame rate;
+// at the default one that is what it holds on every path.
+func TestRelayQueueHoldsAStall(t *testing.T) {
+	for fps, want := range map[int]int{20: HostQueueFrames, 30: 24, 60: 48} {
+		c := NewCreditWindow(0, fps)
+		if got := c.QueueFrames(); got != HostQueueFrames {
+			t.Errorf("%d fps on a direct path: %d frames, want %d", fps, got, HostQueueFrames)
+		}
+		c.SetCadence(CreditCadenceRelay, true)
+		if got := c.QueueFrames(); got != want {
+			t.Errorf("%d fps on the relay: %d frames, want %d", fps, got, want)
+		}
+	}
+}
+
 // A live `stream` re-request (the page asking for a fresh keyframe after an
 // overflow or a visibility resume) replaces the video subscription only: a
 // held touch is never cancelled, and a later disconnect still releases it.

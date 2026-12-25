@@ -3,7 +3,6 @@ package screen
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,12 +22,10 @@ const (
 	tierStill = 500 * time.Millisecond
 	tierRaise = 10 * time.Second
 
-	// The relay's picture is too much for a path that fell behind it
-	// overloadTimes within overloadWindow. The lease then gets PathSlow's, once:
-	// no path is found to be fast again, so none makes the encoder restart in
-	// turns.
-	overloadTimes  = 3
-	overloadWindow = 10 * time.Second
+	// The relay's picture is too much for a path that fell this far behind it
+	// while it carried it. The lease then gets PathSlow's, once: no path is
+	// found to be fast again, so none makes the encoder restart in turns.
+	overload = 800 * time.Millisecond
 
 	// staleWrite is how long a delta may block while a newer keyframe waits
 	// behind it.
@@ -276,7 +273,7 @@ func (l *hostLane) watch(r *laneRun, tier PathClass) (captureEnd, startedCapture
 			l.pace(r)
 			r.pic.dropStale(now)
 			path := l.lane.Link.Path()
-			overloaded := l.h.over.seen(r.subscription(), now, tier == PathRelay && tunnel.RelayTier(path))
+			overloaded := r.overloaded(tier == PathRelay && tunnel.RelayTier(path))
 			if path != tunnel.PathTurnUDP {
 				turn = time.Time{}
 			} else if turn.IsZero() {
@@ -327,34 +324,6 @@ func (l *hostLane) watch(r *laneRun, tier PathClass) (captureEnd, startedCapture
 			}
 		}
 	}
-}
-
-// overload finds out that a path does not carry the picture.
-type overload struct {
-	sub   hostSub
-	count uint64
-	relay bool        // the relay carried the picture at the last look
-	at    []time.Time // of the overflows within overloadWindow
-}
-
-// seen looks at the overflows of sub since the last look and reports whether
-// there are too many. They count when the relay carried the picture at both
-// looks: otherwise they may be of the direct route.
-func (o *overload) seen(sub hostSub, now time.Time, relay bool) bool {
-	if sub == nil {
-		return false
-	}
-	if sub != o.sub {
-		o.sub, o.count = sub, 0
-	}
-	for n := sub.overflows(); o.count < n; o.count++ {
-		if relay && o.relay {
-			o.at = append(o.at, now)
-		}
-	}
-	o.relay = relay
-	o.at = slices.DeleteFunc(o.at, func(t time.Time) bool { return now.Sub(t) >= overloadWindow })
-	return len(o.at) >= overloadTimes
 }
 
 func cadence(onRelay bool) time.Duration {
@@ -672,6 +641,20 @@ func (r *laneRun) subscription() hostSub {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.live
+}
+
+// overloaded reports whether the relay does not carry its picture. What it fell
+// behind on another route says nothing about that.
+func (r *laneRun) overloaded(relay bool) bool {
+	sub := r.subscription()
+	if sub == nil {
+		return false
+	}
+	if !relay {
+		sub.forgive()
+		return false
+	}
+	return sub.behind() >= overload
 }
 
 func (r *laneRun) credit(seq uint64) {
