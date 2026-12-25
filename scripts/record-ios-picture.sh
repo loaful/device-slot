@@ -12,7 +12,7 @@
 # taking sim-video away, because no iPhone takes part. mjpeg is the one without
 # either. ROUNDS (default 5) is how often each is measured, in turns, so that all
 # meet the same Mac. A loaded Mac encodes late: it waits until the CPU is MIN_IDLE
-# percent idle (default 60). The load average does not say that, for a simulator's
+# percent idle (default 75). The load average does not say that, for a simulator's
 # own 200 processes raise it. Needs Xcode with an iOS runtime, `npm ci` and
 # Chromium in tests/screen-browser, ffmpeg, and ports 8100 and 9100; setup
 # downloads the two pinned archives. About 15 minutes.
@@ -20,7 +20,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 rounds=${ROUNDS:-5}
-minidle=${MIN_IDLE:-60}
+minidle=${MIN_IDLE:-75}
 
 [ -z "$(git status --porcelain -- . ':!docs')" ] ||
 	{ echo "commit the code first: the record names its commit" >&2; exit 2; }

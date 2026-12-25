@@ -19,7 +19,7 @@ def checks($picture): map(select(.picture == $picture)) as $all | ($all | map(.c
 	still_frames_in_5_s_max: ($c | map(.still_frames) | max),
 	still_messages_per_s_on_relay: ($all | map(select(.path == "relay_400ms") | .checks.still_messages_per_s // empty) | median | r(10)),
 	fresh_shot_ok: every(.fresh_shot_ok), fresh_shot_ms: ($c | map(.fresh_shot_ms) | median),
-	encoders_watched: ($all | map(.encoders) | min), leaked_procs: ($all | map(.leaked_procs) | max), tcp_listeners: ($all | map(.tcp_listeners) | max)};
+	encoders_watched: ($all | map(.encoders // empty) | min), leaked_procs: ($all | map(.leaked_procs) | max), tcp_listeners: ($all | map(.tcp_listeners) | max)};
 
 . as $runs | map(select(.path == "live_latency")) as $live
 | ($runs | map(select(.picture == "mjpeg"))) as $mjpeg
