@@ -142,7 +142,7 @@ func (c *roomCount) during(f func()) (all float64, lanes map[string]float64) {
 		all += d
 		lanes[k] = tenth(d)
 	}
-	return tenth(all), lanes
+	return math.Round(all*100) / 100, lanes
 }
 
 // drag moves a finger over the screen for d, as a browser reports it: a move
@@ -399,8 +399,13 @@ func (m *relayPicture) messages(t *testing.T, c *relayMessages, cfg labConfig, s
 	asked := l.dev.asked()
 	l.dev.still.Store(true)
 	time.Sleep(3 * time.Second)
-	// Eight a second or so: over 8 s, one more or less already shows.
-	still, _ := count.during(func() { time.Sleep(5 * span) })
+	// Eight a second or so: over 8 s, one more or less already shows. The record
+	// compares two versions, and needs a minute to tell them from the machine.
+	quiet := 5 * span
+	if os.Getenv("DEVICE_SLOT_EVIDENCE_DIR") != "" {
+		quiet = time.Minute
+	}
+	still, _ := count.during(func() { time.Sleep(quiet) })
 	l.unwatch(v)
 	m.mu.Lock()
 	defer m.mu.Unlock()

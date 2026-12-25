@@ -21,19 +21,19 @@ func TestWhenARequestIsMadeAgain(t *testing.T) {
 		name    string
 		answers []answer
 		tries   int
-		lead    bool
+		lead    int
 		want    time.Duration
 	}{
-		{"nothing known, the lead", nil, 1, true, leadAgain},
-		{"nothing known, the lead's second", nil, 2, true, leadAgain},
-		{"nothing known, the lead has asked enough", nil, leadTries, true, slowAgain},
-		{"nothing known, another", nil, 1, false, slowAgain},
-		{"a fast broker", []answer{{0, 20 * ms}}, 1, false, overdueAtLeast},
-		{"a broker far away", []answer{{0, 400 * ms}}, 1, false, 1200 * ms},
-		{"the slowest of the answers counts", []answer{{0, 400 * ms}, {-10 * ms, 20 * ms}}, 1, false, 1200 * ms},
-		{"however often it was asked", []answer{{0, 20 * ms}}, 5, false, overdueAtLeast},
-		{"a slow broker", []answer{{0, 11 * time.Second}}, 1, true, 33 * time.Second},
-		{"an answer from long ago", []answer{{answersFor + time.Second, 20 * ms}}, 1, true, leadAgain},
+		{"nothing known, the lead", nil, 1, LeadTries, leadAgain},
+		{"nothing known, the lead's second", nil, 2, LeadTries, leadAgain},
+		{"nothing known, the lead has asked enough", nil, LeadTries, LeadTries, slowAgain},
+		{"nothing known, another", nil, 1, 0, slowAgain},
+		{"a fast broker", []answer{{0, 20 * ms}}, 1, 0, overdueAtLeast},
+		{"a broker far away", []answer{{0, 400 * ms}}, 1, 0, 1200 * ms},
+		{"the slowest of the answers counts", []answer{{0, 400 * ms}, {-10 * ms, 20 * ms}}, 1, 0, 1200 * ms},
+		{"however often it was asked", []answer{{0, 20 * ms}}, 5, 0, overdueAtLeast},
+		{"a slow broker", []answer{{0, 11 * time.Second}}, 1, LeadTries, 33 * time.Second},
+		{"an answer from long ago", []answer{{answersFor + time.Second, 20 * ms}}, 1, LeadTries, leadAgain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var a Answers
@@ -58,7 +58,7 @@ func TestWhenARequestIsMadeAgain(t *testing.T) {
 func TestAnAnswerIsNewsToWhoeverWaits(t *testing.T) {
 	var a Answers
 	asked := time.Now()
-	_, news := a.Again(asked, 1, false)
+	_, news := a.Again(asked, 1, 0)
 	select {
 	case <-news:
 		t.Fatal("news of nothing")

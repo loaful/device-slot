@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Records the picture over a relay that stands still at times, with a host queue
 # of 16 frames (before) and with one of 800 ms (after), on simulated leases, as key "relay_picture" of docs/evidence/perf-five.json, and
-# then checks it. It takes about eight minutes: one process of 33 s for each
+# then checks it. It takes about 15 minutes: one process of 75 s for each
 # side, in turns, five times over, because the machine is rarely quiet for long.
 #
 # "before" is the base commit in a git worktree of its own, with the test of this
@@ -83,7 +83,7 @@ jq --arg base "$base" --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +
 		fps_median: map(.fps_median) | median, encoder_restarts: map(.encoder_restarts) | add,
 		tap_ack_ms_median: map(.tap_ack_ms_median) | median, picture_age_ms_median: map(.picture_age_ms_median) | median};
 	def moving: map(.messages.moving_per_s) | median;
-	def still: map(.messages.still_per_s) | median;
+	def still: map(.messages.still_per_s_each[0]) | add / length * 10 | round / 10;
 	$before[0] as $b | $after[0] as $a | ($limits[0] | map_values(jitter + {runs: length})) as $l |
 	.relay_picture = {
 		cause_verified: ($l.host_queue_48_frames.encoder_restarts == 0 and all($l | del(.host_queue_48_frames)[]; .encoder_restarts > 0) and ($b | jitter).encoder_restarts > 0),
@@ -93,7 +93,7 @@ jq --arg base "$base" --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +
 		default_relay: ($a | map(.relay_default) | {max_size: .[0].max_size, max_fps: .[0].max_fps, video_bit_rate: .[0].video_bit_rate,
 			fps: map(.swipe_fps_median) | median, moving_per_s: map(.moving_per_s) | median}),
 		messages: {runs: ($a | length), moving_per_s: ($a | moving), before_moving_per_s: ($b | moving), still_per_s: ($a | still), before_still_per_s: ($b | still),
-			still_per_s_each: ($a | map(.messages.still_per_s)), before_still_per_s_each: ($b | map(.messages.still_per_s))},
+			still_per_s_each: ($a | map(.messages.still_per_s_each[0])), before_still_per_s_each: ($b | map(.messages.still_per_s_each[0]))},
 		slow_link: {runs: ($a | length), relay_bytes_per_s: $a[0].slow_link.relay_bytes_per_s, before: ($b | slow), after: ($a | slow)},
 		commits: {before: $base, after: $commit},
 		recorded_at: $at,
@@ -106,7 +106,7 @@ jq --arg base "$base" --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +
 			overflows: "keyframes after the first, that of a restarted encoder included: each time the picture before it was dropped",
 			picture_age_ms_median: "from the phone to the viewer", tap_ack_ms_median: "from a tap to its answer",
 			stood_ms: "how long something else kept a run from running at all",
-			messages: "messages at the broker per second, of both sides together, with a finger that drags all the time and with a still screen",
+			messages: "messages at the broker per second, of both sides together, with a finger that drags all the time and with a still screen. Each still run is counted for a minute, and still_per_s is what all runs together sent",
 			cause_counters: "the jitter row of the base with this one limit raised, and the same stalls"}
 	}' "$out" >"$dir/out.json"
 mv "$dir/out.json" "$out"
