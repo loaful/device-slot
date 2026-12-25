@@ -289,10 +289,25 @@ func newSim(t *testing.T, seed int64, mode Mode, udpRTT, roomRTT time.Duration) 
 			},
 			Dial: e.dial,
 		})
-		e.sel.Begun()
+		made(e.sel)
 		s.side[i] = e
 	}
 	return s
+}
+
+// made says that the lease and all of its connections are there.
+func made(s *Selector) {
+	s.Begun()
+	s.Made(Picture)
+	s.Made(Bulk)
+}
+
+// everyClass makes s hold a room socket for every class, and says that the peer
+// had them in an earlier stay.
+func everyClass(s *Selector) {
+	for c := range Class(Classes) {
+		s.lanes[c].used, s.probes[laneSlot(c)].peerJoin = true, 9
+	}
 }
 
 func (e *simSide) dial(c Class, n uint64) Dialing {
@@ -1262,8 +1277,10 @@ func TestDataWithoutAnAnswerHidesNoDeadRoom(t *testing.T) {
 	for c := Class(0); c < Classes; c++ {
 		for _, reopens := range []bool{false, true} {
 			s := newSim(t, 1, RelayOnly, 2*ms, 40*ms)
-			s.run(2 * time.Second)
 			caller, host := s.side[0], s.side[1]
+			caller.offer(c) // it has a socket on both sides from then on
+			host.offer(c)
+			s.run(2 * time.Second)
 			var kept [][]byte
 			host.sel.mu.Lock()
 			p := &host.sel.probes[laneSlot(c)]

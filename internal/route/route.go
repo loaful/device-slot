@@ -1,6 +1,7 @@
 // Package route chooses, below QUIC, which network route carries the packets
 // of one lease: a direct UDP path, a UDP path through the owner's TURN server,
-// or three sockets into the lease's room at the broker. The QUIC sessions
+// or sockets into the lease's room at the broker, one for each class of traffic
+// that the lease has used. The QUIC sessions
 // above never learn which one serves; they are only told that the path
 // changed. Every route object is disposable: losing all of them costs time
 // and nothing else.
@@ -22,7 +23,7 @@ const (
 	// Bulk carries transfers.
 	Bulk
 
-	// Classes counts the classes, and so the sockets of a side in a room.
+	// Classes counts the classes, and so the most sockets of a side in a room.
 	Classes = 3
 )
 

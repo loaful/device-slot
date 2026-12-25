@@ -87,7 +87,7 @@ func TestClaimForTheRelayBeginsBesideTheGrant(t *testing.T) {
 		ask   lend.TransportMode
 		early int // room sockets before the Grant
 	}{
-		{lend.TransportRelay, 6},
+		{lend.TransportRelay, 2},
 		{lend.TransportAuto, 0},
 	} {
 		t.Run(string(tc.ask), func(t *testing.T) {
@@ -101,7 +101,7 @@ func TestClaimForTheRelayBeginsBesideTheGrant(t *testing.T) {
 				if tc.early > 0 {
 					until = time.Now().Add(3 * time.Second)
 				}
-				for b.rooms.Load() < 6 && time.Now().Before(until) {
+				for b.rooms.Load() < 2 && time.Now().Before(until) {
 					time.Sleep(time.Millisecond)
 				}
 				early = b.rooms.Load()
@@ -126,8 +126,8 @@ func TestClaimForTheRelayBeginsBesideTheGrant(t *testing.T) {
 			if c.err != nil || h.err != nil {
 				t.Fatalf("caller %v, host %v", c.err, h.err)
 			}
-			if n := b.rooms.Load(); n != 6 {
-				t.Errorf("%d requests for the room, want 6", n)
+			if n := b.rooms.Load(); n != 2 {
+				t.Errorf("%d requests for the room, want one of each side", n)
 			}
 			echo(t, ctx, c.Lease, h.Lease, "over the room")
 		})

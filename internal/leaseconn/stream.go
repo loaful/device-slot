@@ -186,9 +186,11 @@ func (g *guarded) Write(p []byte) (int, error) {
 	}
 }
 
+var errUnrouted = envelope.New(envelope.CodeSlotOffline, "no route to the lender for %d s; a request that was just being sent may have arrived", int(openWait/time.Second))
+
 func (g *guarded) why(err error) error {
 	if err != nil && g.unrouted.Load() {
-		return envelope.New(envelope.CodeSlotOffline, "no route to the lender for %d s; a request that was just being sent may have arrived", int(openWait/time.Second))
+		return errUnrouted
 	}
 	return err
 }
@@ -237,7 +239,8 @@ func (g *guarded) Close() error {
 // OpenStream opens a bidirectional stream on the connection of class. Nothing
 // is sent before the first Write, so an open travels with its first bytes, and
 // it needs no route: what is written goes out when there is one. Without any
-// for openWait, a stream the peer has not answered fails.
+// for openWait, a stream the peer has not answered fails. The first bulk stream
+// waits for its connection, a round trip.
 func (c *Conn) OpenStream(ctx context.Context, class route.Class) (tunnel.Stream, error) {
 	select {
 	case <-c.done:
@@ -248,9 +251,15 @@ func (c *Conn) OpenStream(ctx context.Context, class route.Class) (tunnel.Stream
 		c.open.Add(-1)
 		return nil, envelope.New(envelope.CodeResourceLocked, "max concurrent streams (%d) reached on this lease", maxStreams)
 	}
-	ctx, cancel := context.WithTimeout(ctx, openWait)
+	limited, cancel := context.WithTimeout(ctx, openWait)
 	defer cancel()
-	st, err := c.lanes[class].conn.Load().OpenStreamSync(ctx)
+	var st *quic.Stream
+	q, err := c.made(limited, class)
+	if err == nil {
+		st, err = q.OpenStreamSync(limited)
+	} else if ctx.Err() == nil && limited.Err() != nil {
+		err = errUnrouted
+	}
 	if err == nil {
 		var g *guarded
 		if g, err = c.guard(&stream{Stream: st, n: &c.bytes}, class, true); err == nil {
@@ -376,7 +385,11 @@ func (c *Conn) newGroup(raw *groupRaw) (tunnel.Group, error) {
 
 // OpenGroup begins a group (Host).
 func (c *Conn) OpenGroup(ctx context.Context) (tunnel.Group, error) {
-	w, err := c.lanes[route.Picture].conn.Load().OpenUniStreamSync(ctx)
+	q, err := c.made(ctx, route.Picture)
+	if err != nil {
+		return nil, err
+	}
+	w, err := q.OpenUniStreamSync(ctx)
 	if err != nil {
 		return nil, publicError(err)
 	}
@@ -385,7 +398,11 @@ func (c *Conn) OpenGroup(ctx context.Context) (tunnel.Group, error) {
 
 // AcceptGroup returns the next group that arrives (Caller).
 func (c *Conn) AcceptGroup(ctx context.Context) (tunnel.Group, error) {
-	r, err := c.lanes[route.Picture].conn.Load().AcceptUniStream(ctx)
+	q, err := c.made(ctx, route.Picture)
+	if err != nil {
+		return nil, err
+	}
+	r, err := q.AcceptUniStream(ctx)
 	if err != nil {
 		return nil, publicError(err)
 	}

@@ -3,6 +3,7 @@ package leaseconn
 import (
 	"bytes"
 	"context"
+	"io"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -39,7 +40,7 @@ func (r *lateRoom) Dial(sel *route.Selector, c route.Class, n uint64, deliver fu
 
 // The broker drops what arrives before the peer's socket does, and QUIC sends
 // a lost first flight again only after hundreds of milliseconds, in a new
-// packet. Whichever side comes into its class of the room second, and however
+// packet. Whichever side comes into the room second, and however
 // late, the Host begins on the flight the Caller sent first, not on QUIC's
 // repetition of it.
 func TestNoStartWaitsForARepeatedFirstFlight(t *testing.T) {
@@ -65,8 +66,8 @@ func TestNoStartWaitsForARepeatedFirstFlight(t *testing.T) {
 	}
 }
 
-// startsOnFirstFlight makes a lease whose late side comes into the picture's
-// room after so long, and reports the first packet that the Host got there and
+// startsOnFirstFlight makes a lease whose late side comes into the room
+// after so long, and reports the first packet that the Host got there and
 // whether it is one of the Caller's first flight.
 func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]byte, bool) {
 	t.Helper()
@@ -86,10 +87,10 @@ func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]
 	}
 	p := newPair(t, lend.TransportRelay, func(cfg *Config) {
 		if cfg.Caller {
-			cfg.Room = &lateRoom{cfg.Room, route.Picture, untilCaller, func([]byte) {}}
+			cfg.Room = &lateRoom{cfg.Room, route.Interactive, untilCaller, func([]byte) {}}
 			return
 		}
-		cfg.Room = &lateRoom{cfg.Room, route.Picture, untilHost, func(b []byte) {
+		cfg.Room = &lateRoom{cfg.Room, route.Interactive, untilHost, func(b []byte) {
 			mu.Lock()
 			defer mu.Unlock()
 			if first == nil {
@@ -97,7 +98,7 @@ func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]
 			}
 		}}
 	})
-	pc := p.caller.lanes[route.Picture].pc
+	pc := p.caller.lanes[route.Interactive].pc
 	send := pc.send
 	pc.send = func(c route.Class, b []byte) error {
 		mu.Lock()
@@ -133,7 +134,7 @@ func TestOnlyTheFirstFlightIsSentUntilTheHostIsHeard(t *testing.T) {
 		mu          sync.Mutex
 		sent, other int
 	)
-	pc := p.caller.lanes[route.Picture].pc
+	pc := p.caller.lanes[route.Interactive].pc
 	send := pc.send
 	pc.send = func(c route.Class, b []byte) error {
 		mu.Lock()
@@ -165,13 +166,13 @@ func TestAFirstPacketWrittenLateIsSentAndRepeated(t *testing.T) {
 	t.Parallel()
 	p := newPair(t, lend.TransportRelay, nil)
 	_ = p.host.Close() // it would come into the room by itself
-	pc := p.caller.lanes[route.Picture].pc
+	pc := p.caller.lanes[route.Interactive].pc
 	sent := make(chan []byte, 2*flightCopies)
 	pc.send = func(_ route.Class, b []byte) error {
 		sent <- bytes.Clone(b)
 		return nil
 	}
-	defer p.caller.repeatFlight(route.Picture)()
+	defer p.caller.repeatFlight()()
 	time.Sleep(flightWritten + 50*time.Millisecond)
 	first := []byte("first")
 	if _, err := pc.WriteTo(first, nil); err != nil {
@@ -294,30 +295,90 @@ func TestALeaseWithoutTermsEnds(t *testing.T) {
 	}
 }
 
-// The relay serves a side once its interactive socket is open. If the Host's
-// comes last, the other connections are made meanwhile all the same: a Host
-// that dropped their answers would repeat them on QUIC's own clock, seconds
-// later.
-func TestALateInteractiveSocketHoldsUpNoOtherConnection(t *testing.T) {
+// The first bulk stream and the first group of a picture wait for no socket of
+// their own: their connections begin on the interactive one, and each moves to
+// its own when both sides have it.
+func TestALaterConnectionBeginsOnTheSocketThereIs(t *testing.T) {
 	t.Parallel()
-	// A start takes three round trips of 0.4 s. What was lost before 1.3 s QUIC
-	// repeats three seconds later.
-	const after = 1300 * time.Millisecond
 	until := make(chan struct{})
+	rooms := map[route.Class]*atomic.Int32{route.Picture: {}, route.Bulk: {}}
 	p := newPair(t, lend.TransportRelay, func(cfg *Config) {
 		if !cfg.Caller {
-			cfg.Room = &lateRoom{cfg.Room, route.Interactive, until, func([]byte) {}}
+			for k, n := range rooms {
+				cfg.Room = &lateRoom{cfg.Room, k, until, func([]byte) { n.Add(1) }}
+			}
 		}
 	})
-	p.net.delay.Store(int64(100 * time.Millisecond))
-	start := time.Now()
+	const delay = 25 * time.Millisecond // a round trip of the lease crosses four
+	p.net.delay.Store(int64(delay))
 	p.caller.UseRoom()
 	p.host.UseRoom()
-	time.AfterFunc(after, func() { close(until) })
 	p.connect(t)
-	if took := time.Since(start); took > after+2*time.Second {
-		t.Errorf("the lease was made %v after the Host's interactive socket", took-after)
+	start := time.Now()
+	p.everyLane(t)
+	promised(t, "two connections", time.Since(start), 2*4*delay+150*time.Millisecond)
+	go echo(p.host)
+	st, err := p.caller.OpenStream(t.Context(), route.Bulk)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer st.Close()
+	say := func() {
+		t.Helper()
+		if _, err := st.Write(make([]byte, 1000)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(st, make([]byte, 1000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	say()
+	if n := rooms[route.Bulk].Load(); n != 0 {
+		t.Fatalf("%d messages on a socket that is not open", n)
+	}
+	close(until)
+	eventually(t, "bulk goes on its own socket", 10*time.Second, func() bool { say(); return rooms[route.Bulk].Load() > 0 })
+	if s := p.caller.LinkStatus(); s.Reconnects != 0 || s.Switches != 0 {
+		t.Errorf("status = %+v, want the route it had", s)
+	}
+}
+
+// A lease that runs commands alone opens one socket on each side.
+func TestALeaseOpensTheSocketsItNeeds(t *testing.T) {
+	t.Parallel()
+	var dials atomic.Int32
+	p := newPair(t, lend.TransportRelay, func(cfg *Config) { cfg.Room = &countingRoom{cfg.Room, &dials} })
+	p.caller.UseRoom()
+	p.host.UseRoom()
+	p.connect(t)
+	go echo(p.host)
+	st, err := p.caller.OpenStream(t.Context(), route.Interactive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(st, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := dials.Load(); n != 2 {
+		t.Errorf("%d sockets for a command, want one on each side", n)
+	}
+	p.everyLane(t)
+	eventually(t, "every connection has its sockets", 10*time.Second, func() bool { return dials.Load() == 2*route.Classes })
+}
+
+type countingRoom struct {
+	Room
+	n *atomic.Int32
+}
+
+func (r *countingRoom) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) route.Dialing {
+	r.n.Add(1)
+	return r.Room.Dial(sel, c, n, deliver)
 }
 
 // On a way that loses full TCP segments, the first large packet of every

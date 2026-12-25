@@ -155,6 +155,7 @@ func TestCloseWaitsForNoPeer(t *testing.T) {
 	cancelled := 0
 	var dial [Classes]uint64
 	s := New(Config{Caller: true, Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return time.Since(start) }, Dial: func(c Class, n uint64) Dialing { dial[c] = n; return Dialing{Cancel: func() { cancelled++ }} }})
+	everyClass(s)
 	s.Tick()
 	l := newPipe()
 	l.block = true
@@ -201,6 +202,7 @@ func TestAnEmptyRoomGetsLittleData(t *testing.T) {
 	began, limit := time.Now(), int64(blindLimit[Bulk])
 	sel := New(Config{Mode: RelayOnly, Keys: caller, Now: func() time.Duration { return time.Since(began) }, Dial: func(Class, uint64) Dialing { return Dialing{Cancel: func() {}} }})
 	defer sel.Close()
+	everyClass(sel)
 	sel.Tick()
 	l := &countingLink{}
 	if !sel.RoomOpened(Interactive, sel.lanes[Interactive].dial, &countingLink{}) || !sel.RoomOpened(Bulk, sel.lanes[Bulk].dial, l) {

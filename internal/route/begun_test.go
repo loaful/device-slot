@@ -48,6 +48,7 @@ func TestBulkWaitsForCompanyOnlyOnceTheLeaseIsMade(t *testing.T) {
 	dials := map[Class]uint64{}
 	s := New(Config{Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return now },
 		Dial: func(c Class, n uint64) Dialing { dials[c] = n; return Dialing{Cancel: func() {}} }})
+	everyClass(s)
 	s.Tick()
 	for c := range Class(Classes) {
 		if !s.RoomOpened(c, dials[c], newPipe()) {
@@ -67,7 +68,7 @@ func TestBulkWaitsForCompanyOnlyOnceTheLeaseIsMade(t *testing.T) {
 	if next() == nil {
 		t.Error("a packet of the handshake waits")
 	}
-	s.Begun()
+	made(s)
 	send()
 	if next() != nil {
 		t.Error("a small packet of the lease went out alone")
@@ -91,6 +92,7 @@ func TestTheHandshakeOutlivesNewsOfThePeer(t *testing.T) {
 			s := New(Config{Caller: caller, Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return now },
 				Dial:        func(c Class, n uint64) Dialing { dials[c] = n; return Dialing{Cancel: func() {}} },
 				PathChanged: func(Class, int64) { told++ }})
+			everyClass(s)
 			s.Tick()
 			for c := range Class(Classes) {
 				if !s.RoomOpened(c, dials[c], newPipe()) {
@@ -98,7 +100,7 @@ func TestTheHandshakeOutlivesNewsOfThePeer(t *testing.T) {
 				}
 			}
 			if begun {
-				s.Begun()
+				made(s)
 			}
 			return s
 		}
@@ -121,7 +123,7 @@ func TestTheHandshakeOutlivesNewsOfThePeer(t *testing.T) {
 // Nobody waits for the next tick once the room is let in, under forced relay
 // no more than in auto mode.
 func TestLettingTheRoomInDialsItAtOnce(t *testing.T) {
-	for mode, want := range map[Mode]int{RelayOnly: Classes, Auto: Classes, DirectOnly: 0} {
+	for mode, want := range map[Mode]int{RelayOnly: 1, Auto: 1, DirectOnly: 0} {
 		keys, _ := testKeys(t)
 		dials := 0
 		s := New(Config{Caller: true, Mode: mode, Keys: keys, Now: func() time.Duration { return time.Second },
@@ -145,13 +147,12 @@ func TestAHopeDoesNotMeetThePeer(t *testing.T) {
 	if p := &s.side[0].sel.probes[Direct]; !p.hope || p.heard <= p.opened {
 		t.Fatalf("the Caller heard nothing on the hope\n%s", s.trace())
 	}
-	all := [Classes]bool{true, true, true}
-	if st := s.side[0].sel.Status(); st.Blind != all {
+	if st := s.side[0].sel.Status(); st.Met || !st.Blind {
 		t.Errorf("met %v, blind %v while the Host is not in the room\n%s", st.Met, st.Blind, s.trace())
 	}
 	s.side[1].sel.UseRoom()
 	s.run(2 * time.Second)
-	if st := s.side[0].sel.Status(); st.Met != all {
+	if st := s.side[0].sel.Status(); !st.Met {
 		t.Errorf("met %v with the Host in the room\n%s", st.Met, s.trace())
 	}
 }
@@ -166,6 +167,7 @@ func TestTheHandshakeOutlivesTheRoomThatIsLeft(t *testing.T) {
 		s := New(Config{Caller: true, Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return now },
 			Dial:        func(c Class, n uint64) Dialing { dials[c] = n; return Dialing{Cancel: func() {}} },
 			PathChanged: func(Class, int64) {}})
+		everyClass(s)
 		s.Tick()
 		for c := range Class(Classes) {
 			if !s.RoomOpened(c, dials[c], newPipe()) {
@@ -179,7 +181,7 @@ func TestTheHandshakeOutlivesTheRoomThatIsLeft(t *testing.T) {
 		if len(s.lanes[Picture].queue) != 1 {
 			t.Fatal("nothing waits for the socket")
 		}
-		s.begun, s.cfg.Mode = begun, Auto
+		s.lanes[Picture].made, s.cfg.Mode = begun, Auto
 		s.choice, s.want, s.bad = Direct, false, never // this side serves elsewhere
 		s.peerSeen, s.peer.serving = true, Direct      // and so does the peer
 		s.dialRoom(now)

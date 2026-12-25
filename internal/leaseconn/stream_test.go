@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ func TestThePeersReasonIsNotRepeated(t *testing.T) {
 	p := newPair(t, lend.TransportDirect, nil)
 	p.add(t, newWire(tunnel.PathDirectLAN))
 	p.connect(t)
+	p.everyLane(t)
 	st, err := p.caller.OpenStream(t.Context(), route.Bulk)
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +52,7 @@ func TestEveryConnectionIsAFreshTLS13Session(t *testing.T) {
 	p := newPair(t, lend.TransportDirect, nil)
 	p.add(t, newWire(tunnel.PathDirectLAN))
 	p.connect(t)
+	p.everyLane(t)
 	for _, c := range []*Conn{p.caller, p.host} {
 		for i, l := range c.lanes {
 			cs := l.conn.Load().ConnectionState()
@@ -68,10 +71,9 @@ func wantBindingFailed(t *testing.T, err error) {
 	}
 }
 
-// A confirmation is worth nothing on other connections, even of the same
-// ticket and keys, nor when one of the three was exchanged, nor from the side
-// that receives it.
-func TestAConfirmationHoldsForItsThreeConnections(t *testing.T) {
+// A confirmation is worth nothing on another connection, even of the same
+// ticket and keys, nor from the side that receives it.
+func TestAConfirmationHoldsForItsConnection(t *testing.T) {
 	t.Parallel()
 	a := newPair(t, lend.TransportDirect, nil)
 	callerCfg, hostCfg := a.caller.cfg, a.host.cfg
@@ -97,16 +99,119 @@ func TestAConfirmationHoldsForItsThreeConnections(t *testing.T) {
 	wantBindingFailed(t, err)
 	_, err = a.host.checkHello(hello, 'h')
 	wantBindingFailed(t, err)
-	for _, k := range []route.Class{route.Picture, route.Bulk} {
-		own := a.host.lanes[k].conn.Load()
-		a.host.lanes[k].conn.Store(b.host.lanes[k].conn.Load())
-		_, err = a.host.checkHello(hello, 'c')
-		a.host.lanes[k].conn.Store(own)
-		wantBindingFailed(t, err)
+}
+
+// A picture or bulk connection belongs to the lease whose interactive
+// connection its two ends share. One of another lease is refused by both sides,
+// even of the same ticket, keys and route secret, and so is one for another
+// class, one without a proof, and one whose proof is the other side's.
+func TestALaterConnectionBelongsToItsLease(t *testing.T) {
+	t.Parallel()
+	a := newPair(t, lend.TransportDirect, nil)
+	callerCfg, hostCfg := a.caller.cfg, a.host.cfg
+	b := newPair(t, lend.TransportDirect, func(c *Config) {
+		from := hostCfg
+		if c.Caller {
+			from = callerCfg
+		}
+		c.Ticket, c.Key, c.Secret = from.Ticket, from.Key, from.Secret
+	})
+	for _, p := range []pair{a, b} {
+		p.add(t, newWire(tunnel.PathDirectLAN))
+		p.connect(t)
+	}
+	proof := func(c *Conn, k route.Class) lend.ConnProof {
+		p, err := c.proof(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	host, own := proof(a.host, route.Picture), proof(a.caller, route.Picture)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0") // net.Pipe has no buffer: two alerts would wait for each other
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	for name, tc := range map[string]struct {
+		caller lend.ConnProof
+		ok     bool
+	}{
+		"its own":           {own, true},
+		"of another lease":  {proof(b.caller, route.Picture), false},
+		"for another class": {proof(a.caller, route.Bulk), false},
+		"none":              {lend.ConnProof{}, false},
+		"the peer's":        {host, false},
+		"accepts anything the host shows, shows another's": {lend.ConnProof{Own: proof(b.caller, route.Picture).Own, Peer: own.Peer}, false},
+		"shows its own, refuses the host's":                {lend.ConnProof{Own: own.Own, Peer: proof(b.caller, route.Picture).Peer}, false},
+	} {
+		srv, err := lend.PinnedServerTLS(a.host.cfg.Key, a.host.cfg.PeerKey, time.Now(), alpns[route.Picture], host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli, err := lend.PinnedClientTLS(a.caller.cfg.Key, a.caller.cfg.PeerKey, time.Now(), alpns[route.Picture], tc.caller)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c2, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			err := tls.Server(c1, srv).Handshake()
+			_ = c1.Close()
+			done <- err
+		}()
+		cerr := tls.Client(c2, cli).Handshake()
+		_ = c2.Close()
+		if serr := <-done; (cerr == nil && serr == nil) != tc.ok {
+			t.Errorf("%s: caller %v, host %v, want a connection: %v", name, cerr, serr, tc.ok)
+		}
 	}
 }
 
-// The three connections alone are no lease: the first stream has to confirm
+// Whoever brings a connection that is not the lease's gets none, and the lease
+// takes no stream from it.
+func TestAForeignLaterConnectionEndsTheLease(t *testing.T) {
+	t.Parallel()
+	p := newPair(t, lend.TransportDirect, nil)
+	p.add(t, newWire(tunnel.PathDirectLAN))
+	p.connect(t)
+	foreign, err := lend.PinnedClientTLS(p.caller.cfg.Key, p.caller.cfg.PeerKey, time.Now(), alpns[route.Bulk], lend.ConnProof{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	q, err := p.caller.lanes[route.Bulk].tr.Dial(ctx, laneAddr{route.Bulk}, foreign, p.caller.quicConfig(route.Bulk))
+	if err == nil {
+		_, _ = q.OpenStream()
+		<-q.Context().Done()
+	}
+	if p.host.lanes[route.Bulk].conn.Load() != nil {
+		t.Error("the Host took a connection without a proof")
+	}
+	// Its own is still welcome.
+	go echo(p.host)
+	st, err := p.caller.OpenStream(ctx, route.Bulk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The connection alone is no lease: the first stream has to confirm
 // it, and a peer that sends something else, or leaves, gets none.
 func TestConnectionsWithoutAConfirmationAreNoLease(t *testing.T) {
 	t.Parallel()
@@ -131,7 +236,7 @@ func TestConnectionsWithoutAConfirmationAreNoLease(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- honest.Handshake(ctx) }()
-			if err := liar.connect(ctx); err != nil {
+			if err := liar.connectLane(ctx, route.Interactive); err != nil {
 				t.Fatal(err)
 			}
 			var st *quic.Stream

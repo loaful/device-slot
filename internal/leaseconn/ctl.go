@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
 	"time"
 
@@ -22,14 +23,18 @@ import (
 // The control stream is the first stream the Caller opens on the interactive
 // connection. Its first record in each direction commits the lease: Hello and
 // HelloAck carry a MAC under a key exported from that connection's TLS
-// session, over the ticket, the fence and an export of the two other
-// connections. So the three belong to one lease and one pair of processes,
-// and none can be spliced from another.
+// session, over the ticket and the fence. The picture and the bulk connection
+// are made later, when something needs them. In their TLS handshakes each side's
+// certificate carries a MAC under another key from the same session (proof). So
+// the three belong to one lease and one pair of processes, and none can be
+// spliced from another.
 const (
-	exporterLabel = "EXPORTER-device-slot-lease"
-	helloDomain   = "device-slot-lease-hello/1"
-	helloMax      = 256
-	ctlMax        = 16 << 10
+	exporterLabel      = "EXPORTER-device-slot-lease"
+	exporterLabelLanes = "EXPORTER-device-slot-lease-lanes"
+	helloDomain        = "device-slot-lease-hello/2"
+	proofDomain        = "device-slot-lease-lane/1"
+	helloMax           = 256
+	ctlMax             = 16 << 10
 
 	msgAlive          = "alive"
 	msgOwnerRevoked   = tunnel.CtlTypeOwnerRevoked
@@ -43,30 +48,59 @@ func bindingFailed(what string) error {
 	return envelope.New(envelope.CodeApprovalBindingFailed, "lease confirmation rejected: %s", what)
 }
 
-// helloMAC is the confirmation of role for path.
-func (c *Conn) helloMAC(role byte, path tunnel.PathKind) ([]byte, error) {
+// leaseMAC is a MAC over the ticket and the fence, under a key that the
+// interactive connection's TLS session exports for label. The caller adds what
+// it is for.
+func (c *Conn) leaseMAC(label, domain string) (hash.Hash, error) {
 	digest := tunnel.TicketDigest(c.cfg.Ticket)
-	var keys [route.Classes][]byte
-	for i := range c.lanes {
-		cs := c.lanes[i].conn.Load().ConnectionState().TLS
-		if cs.DidResume {
-			return nil, bindingFailed("resumed session")
-		}
-		k, err := cs.ExportKeyingMaterial(exporterLabel, digest[:], 32)
-		if err != nil {
-			return nil, bindingFailed("no exporter")
-		}
-		keys[i] = k
+	cs := c.lanes[route.Interactive].conn.Load().ConnectionState().TLS
+	if cs.DidResume {
+		return nil, bindingFailed("resumed session")
 	}
-	m := hmac.New(sha256.New, keys[route.Interactive])
-	m.Write([]byte(helloDomain))
+	key, err := cs.ExportKeyingMaterial(label, digest[:], 32)
+	if err != nil {
+		return nil, bindingFailed("no exporter")
+	}
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(domain))
 	m.Write(digest[:])
 	m.Write(binary.BigEndian.AppendUint64(nil, c.cfg.Ticket.Fence))
+	return m, nil
+}
+
+// helloMAC is the confirmation of role for path.
+func (c *Conn) helloMAC(role byte, path tunnel.PathKind) ([]byte, error) {
+	m, err := c.leaseMAC(exporterLabel, helloDomain)
+	if err != nil {
+		return nil, err
+	}
 	m.Write([]byte{role, byte(len(path))})
 	m.Write([]byte(path))
-	m.Write(keys[route.Picture])
-	m.Write(keys[route.Bulk])
 	return m.Sum(nil), nil
+}
+
+// proof is what the certificates of the connection of k carry.
+func (c *Conn) proof(k route.Class) (lend.ConnProof, error) {
+	of := func(role byte) ([]byte, error) {
+		m, err := c.leaseMAC(exporterLabelLanes, proofDomain)
+		if err != nil {
+			return nil, err
+		}
+		m.Write([]byte{role, byte(k)})
+		return m.Sum(nil), nil
+	}
+	caller, err := of(helloCaller)
+	if err != nil {
+		return lend.ConnProof{}, err
+	}
+	host, err := of(helloHost)
+	if err != nil {
+		return lend.ConnProof{}, err
+	}
+	if c.cfg.Caller {
+		return lend.ConnProof{Own: caller, Peer: host}, nil
+	}
+	return lend.ConnProof{Own: host, Peer: caller}, nil
 }
 
 // hello is [role][path length][path][MAC].
@@ -115,7 +149,7 @@ const (
 	helloDone   byte = 'd' // the Caller took the Host's
 )
 
-// commit runs the exchange that makes the three connections one lease: the
+// commit runs the exchange that makes the connection a lease: the
 // Caller's Hello, the Host's HelloAck, and the Caller's word that it took it.
 // The last is what the Host waits for, so it has no lease that the Caller
 // refused; the Caller waits for nothing more.
@@ -178,12 +212,14 @@ func (c *Conn) commit(ctx context.Context) error {
 		return err
 	}
 	// The Host has its own name for the route that serves: Path.
-	if _, err := c.await(ctx, func(st status) bool { return st.Met[route.Interactive] }); err != nil {
+	if _, err := c.await(ctx, func(st status) bool { return st.Met }); err != nil {
 		return err
 	}
 	c.mu.Lock()
 	c.timing.Answered = true // before the Caller can know
 	c.mu.Unlock()
+	c.want(route.Picture) // the Caller may come with them right behind its last word
+	c.want(route.Bulk)
 	if err := send(helloHost, path); err != nil {
 		return err
 	}

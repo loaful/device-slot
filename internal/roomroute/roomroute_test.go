@@ -201,6 +201,7 @@ func startBroker(t *testing.T) (*watched, string) {
 
 type side struct {
 	sel *route.Selector
+	met sync.Map // the room sockets on which the peer was heard, by name
 	in  chan string
 	got []string // of in, that seen has taken
 }
@@ -221,7 +222,22 @@ func startSide(t *testing.T, url string, secret []byte, caller bool, mode route.
 	s.sel = route.New(route.Config{
 		Caller: caller, Mode: mode, Keys: keys, Now: func() time.Duration { return time.Since(start) },
 		Dial: func(c route.Class, n uint64) route.Dialing { return room.Dial(s.sel, c, n, deliver) },
+		Observe: func(e route.Event) {
+			switch e.What {
+			case "opened":
+				s.met.Delete(e.Slot)
+			case "met":
+				s.met.Store(e.Slot, true)
+			}
+		},
 	})
+	if mode == route.RelayOnly {
+		for c := range route.Class(route.Classes) { // it has a socket from its first packet on; there is no way for that one yet
+			if err := s.sel.Send(c, []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	stop := make(chan struct{})
 	go func() {
 		for {
@@ -300,8 +316,10 @@ func TestAbandonedDialClosesItsConnection(t *testing.T) {
 func metEverywhere(sides ...*side) func() bool {
 	return func() bool {
 		for _, s := range sides {
-			if s.sel.Status().Met != [route.Classes]bool{true, true, true} {
-				return false
+			for c := range route.Class(route.Classes) {
+				if _, ok := s.met.Load("relay/" + c.String()); !ok {
+					return false
+				}
 			}
 		}
 		return true

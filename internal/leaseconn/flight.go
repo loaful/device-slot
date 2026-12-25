@@ -10,7 +10,8 @@ import (
 	"github.com/loaful/device-slot/internal/route"
 )
 
-// The first flight of a connection in the room. The broker drops what comes
+// The first flight of the interactive connection in the room, the first that a
+// lease makes; the others begin once the sides have met. The broker drops what comes
 // before the peer's socket is there, and tells nobody when it is. To wait until
 // the peer is heard costs a round trip, and QUIC sends a lost flight again only
 // after 200 ms. So the Caller begins once its own socket is open and sends the
@@ -20,14 +21,14 @@ import (
 // bytes and is not sent meanwhile.
 const (
 	// The two sides' sockets open within some milliseconds of what the first
-	// flight needs to the broker, so one copy follows soon. A copy for the three
-	// connections is 7.5 KB, which an uplink of 1 Mbit/s carries in 60 ms: more
-	// of them early on would hold up the handshake itself.
-	flightSoon  = 25 * time.Millisecond
-	flightEvery = 100 * time.Millisecond
+	// flight needs to the broker, so one copy follows soon. A copy is 2.5 KB,
+	// which an uplink of 1 Mbit/s carries in 20 ms: more of them would hold up
+	// the handshake itself.
+	flightSoon  = 10 * time.Millisecond
+	flightEvery = 40 * time.Millisecond
 	// flightCopies, 1.5 s of them, stay below what a room socket takes before
 	// anything was heard on it. A Host that comes later is heard first.
-	flightCopies = 16
+	flightCopies = 38
 	// flightWritten is how long after one packet of the first flight another is
 	// of it, too. QUIC's own repetition is made 200 ms after the flight. The
 	// first packet is of the flight however late a busy machine writes it.
@@ -70,15 +71,16 @@ func (f *flight) sent() [][]byte {
 	return f.pkts[:len(f.pkts):len(f.pkts)]
 }
 
-// repeatFlight sends what the connection of k sends first again and again
-// until the Host has answered it, or until stop.
-func (c *Conn) repeatFlight(k route.Class) (stop func()) {
+// repeatFlight sends what the interactive connection sends first again and
+// again until the Host has answered it, or until stop.
+func (c *Conn) repeatFlight() (stop func()) {
+	const k = route.Interactive
 	pc := c.lanes[k].pc
 	f := &flight{heard: &c.heard[k], began: make(chan struct{})}
 	pc.flight.Store(f)
 	ctx, cancel := context.WithCancel(c.ctx)
 	met := func(ctx context.Context) bool {
-		_, err := c.await(ctx, func(st status) bool { return st.Met[k] })
+		_, err := c.await(ctx, func(st status) bool { return st.Met })
 		return err == nil
 	}
 	again := func() {

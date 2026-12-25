@@ -962,6 +962,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 	if r == nil {
 		return nil, envelope.New(envelope.CodeInternal, "nil remote session")
 	}
+	r.transport.Prepare(route.Picture) // beside the call: the picture comes right behind the answer
 	st, resp, err := startRemoteRPC(r, ctx, "", rpcRequest{
 		Op: "open_screen", MaxSize: req.MaxSize, MaxFPS: req.MaxFPS, VideoBitRate: req.VideoBitRate,
 		RelayMaxFPS: req.RelayMaxFPS, RelayVideoBitRate: req.RelayVideoBitRate,

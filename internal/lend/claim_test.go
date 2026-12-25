@@ -590,7 +590,7 @@ func TestClaimOfferRefusesThePreviousALPN(t *testing.T) {
 		alpn string
 		ok   bool
 	}{{"device-slot-claim/1", false}, {"device-slot-claim/2", false}, {"device-slot-claim/2-relay", false}, {lend.ClaimALPN, true}} {
-		cfg, err := lend.PinnedClientTLS(key, sec.Offer.OfferPub, time.Now(), tc.alpn)
+		cfg, err := lend.PinnedClientTLS(key, sec.Offer.OfferPub, time.Now(), tc.alpn, lend.ConnProof{})
 		if err != nil {
 			t.Fatal(err)
 		}

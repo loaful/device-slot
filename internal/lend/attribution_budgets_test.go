@@ -1128,13 +1128,13 @@ func TestPreviousALPNsRejectedCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, old := range []string{"device-slot-data/6", "device-slot-data/7", "device-slot-lease/1-bulk"} {
+	for _, old := range []string{"device-slot-data/6", "device-slot-data/7", "device-slot-lease/1-interactive", "device-slot-lease/2-bulk"} {
 		t.Run("lease refuses "+old, func(t *testing.T) {
-			srvCfg, err := lend.PinnedServerTLS(hPriv, cPub, now, "device-slot-lease/1-interactive")
+			srvCfg, err := lend.PinnedServerTLS(hPriv, cPub, now, "device-slot-lease/2-interactive", lend.ConnProof{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			cliCfg, err := lend.PinnedClientTLS(cPriv, hPub, now, "device-slot-lease/1-interactive")
+			cliCfg, err := lend.PinnedClientTLS(cPriv, hPub, now, "device-slot-lease/2-interactive", lend.ConnProof{})
 			if err != nil {
 				t.Fatal(err)
 			}

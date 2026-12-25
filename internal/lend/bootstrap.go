@@ -47,7 +47,7 @@ const (
 	offerDeadlinePollInterval      = 25 * time.Millisecond
 )
 
-func selfSignedEd25519Cert(priv ed25519.PrivateKey, isServer bool, now time.Time) (tls.Certificate, error) {
+func selfSignedEd25519Cert(priv ed25519.PrivateKey, isServer bool, now time.Time, proof []byte) (tls.Certificate, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return tls.Certificate{}, envelope.New(envelope.CodeInternal, "invalid ed25519 private key size %d", len(priv))
 	}
@@ -70,6 +70,7 @@ func selfSignedEd25519Cert(priv ed25519.PrivateKey, isServer bool, now time.Time
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
+		SubjectKeyId:          proof,
 		Subject:               pkix.Name{CommonName: cn},
 		NotBefore:             now.Add(-10 * time.Minute),
 		NotAfter:              now.Add(20 * time.Minute),
@@ -159,7 +160,7 @@ func pinnedServerTLSConfig(alpns []string, priv ed25519.PrivateKey, expectedClie
 		return nil, envelope.New(envelope.CodeInvalidInput, "bootstrap TLS server requires a 32-byte client key pin")
 	}
 	pin := append(ed25519.PublicKey(nil), expectedClientPub...)
-	cert, err := selfSignedEd25519Cert(priv, true, now)
+	cert, err := selfSignedEd25519Cert(priv, true, now, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +196,7 @@ func pinnedClientTLSConfig(alpns []string, priv ed25519.PrivateKey, expectedServ
 		return nil, envelope.New(envelope.CodeInvalidInput, "bootstrap TLS client requires a 32-byte server key pin")
 	}
 	pin := append(ed25519.PublicKey(nil), expectedServerPub...)
-	cert, err := selfSignedEd25519Cert(priv, false, now)
+	cert, err := selfSignedEd25519Cert(priv, false, now, nil)
 	if err != nil {
 		return nil, err
 	}

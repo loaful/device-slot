@@ -131,14 +131,15 @@ func (k *Keys) putHeader(b []byte, s slot, h header) {
 }
 
 // open authenticates a frame that arrived on slot s and returns its header
-// and body.
+// and body. The interactive socket of the room also carries the packets of
+// another class, until that has a socket of its own.
 func (k *Keys) open(s slot, b []byte) (header, []byte, error) {
 	if len(b) < headerBytes || b[0]&frameMask != frameBase {
 		return header{}, nil, errFrame
 	}
 	h := header{typ: b[0] >> 4 & 3, class: Class(b[0] >> 2 & 3), ask: b[0]&flagAsk != 0, heard: b[0]&flagHeard != 0, counter: binary.BigEndian.Uint64(b[1:])}
 	body := b[headerBytes:]
-	if h.class >= Classes || h.typ > typeSignal || s.relay() && laneSlot(h.class) != s {
+	if h.class >= Classes || h.typ > typeSignal || s.relay() && laneSlot(h.class) != s && (s != slotRelay || h.typ != typeData) {
 		return header{}, nil, errFrame
 	}
 	var sum [sha256.Size]byte

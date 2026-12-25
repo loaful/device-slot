@@ -17,6 +17,7 @@ func TestPictureAcknowledgementsShareMessages(t *testing.T) {
 		}
 		s := New(Config{Caller: isCaller, Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return now }, Dial: func(Class, uint64) Dialing { return Dialing{Cancel: func() {}} }})
 		defer s.Close()
+		everyClass(s)
 		s.Tick()
 		if !s.RoomOpened(Interactive, s.lanes[Interactive].dial, &countingLink{}) || !s.RoomOpened(Picture, s.lanes[Picture].dial, &countingLink{}) {
 			t.Fatal("the sockets were not taken")
@@ -49,7 +50,7 @@ func TestPictureAcknowledgementsShareMessages(t *testing.T) {
 				t.Fatalf("caller %t: a packet of the start of the lease waited", isCaller)
 			}
 		}
-		s.Begun()
+		made(s)
 		now += time.Second
 		for next() != nil {
 		}

@@ -9,7 +9,6 @@ import (
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/roomroute"
-	"github.com/loaful/device-slot/internal/route"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -24,9 +23,9 @@ var leaseHook func(*leaseconn.Config)
 // UDP routes its rounds find and the lease's room at the broker.
 func openLease(cfg lend.LeaseConfig) (lend.Lease, error) { return openLeaseOver(cfg, roomTransport) }
 
-// roomAhead is one connection for each of the room's sockets and one for a
-// request that has to be made again.
-const roomAhead = int(route.Classes) + 1
+// roomAhead is one connection for the room socket that a lease begins with and
+// one for a request that has to be made again.
+const roomAhead = 2
 
 // openRelay is the lend.RelayOpener of this process: the lease's room sockets
 // go out on connections that are made at once.

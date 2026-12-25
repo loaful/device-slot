@@ -283,6 +283,9 @@ func (s *sim) cut(ev *scheduleEvidence, where string, kind Kind) {
 // socketDeath kills one room socket while the others carry traffic, and checks
 // that its lane carries packets both ways again.
 func (s *sim) socketDeath(ev *scheduleEvidence, where string, flooded bool) {
+	for c := range Class(Classes) {
+		s.side[0].offer(c) // it has a socket from then on
+	}
 	s.run(3 * time.Second)
 	c, i := Class(s.rnd.Intn(Classes)), s.rnd.Intn(2)
 	wait := time.Duration(0)

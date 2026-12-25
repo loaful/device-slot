@@ -1,6 +1,7 @@
-// Package leaseconn is the transport of one remote lease: three QUIC
-// connections (interactive, picture, bulk) between Caller and Host that live
-// as long as the lease does, over network routes that come and go below them.
+// Package leaseconn is the transport of one remote lease: up to three QUIC
+// connections between Caller and Host over network routes that come and go below
+// them. The interactive one is the lease. The picture and the bulk connection
+// are made when something needs them, and then live as long as the lease does.
 // A route change resets congestion control and sends again what was
 // outstanding; no stream ends for it.
 //
@@ -14,6 +15,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,8 +38,11 @@ const (
 	// otherIdle is above the longest lease: the picture and bulk connections
 	// may stay silent, and end with the interactive one.
 	otherIdle = 3 * time.Hour
-	// handshakeLimit bounds one connection's handshake.
+	// handshakeLimit is how long the interactive connection's handshake goes on
+	// without a word of the peer, and laneLimit that of the others, which are
+	// tried again: by then QUIC asks only every few seconds.
 	handshakeLimit = 20 * time.Second
+	laneLimit      = 5 * time.Second
 	// openWait is how long an open waits for the peer's stream credit, and
 	// how long what was opened waits for an answer while no route works.
 	openWait = 15 * time.Second
@@ -52,9 +57,9 @@ const (
 
 // alpns name the three connections, so that none can stand in for another.
 var alpns = [route.Classes]string{
-	route.Interactive: "device-slot-lease/1-interactive",
-	route.Picture:     "device-slot-lease/1-picture",
-	route.Bulk:        "device-slot-lease/1-bulk",
+	route.Interactive: "device-slot-lease/2-interactive",
+	route.Picture:     "device-slot-lease/2-picture",
+	route.Bulk:        "device-slot-lease/2-bulk",
 }
 
 // Room opens room sockets (internal/roomroute).
@@ -121,8 +126,9 @@ type Conn struct {
 	fellWake   chan struct{}
 	rounds     *rounds
 
-	connected  chan struct{} // closed once the three connections are there, or connectErr
+	connected  chan struct{} // closed once the interactive connection is there, or connectErr
 	connectErr error
+	leased     chan struct{} // closed once the lease is made
 
 	done     chan struct{}
 	doneOnce sync.Once
@@ -141,7 +147,7 @@ type Conn struct {
 }
 
 // New prepares the transport of a lease. It has no route yet: AddRoute and
-// UseRoom bring them, and Handshake makes the connections.
+// UseRoom bring them, and Handshake makes the lease.
 func New(cfg Config) (*Conn, error) {
 	if len(cfg.PeerKey) == 0 && cfg.Ticket != nil {
 		cfg.PeerKey = pinned(cfg.Ticket, cfg.Caller)
@@ -172,6 +178,7 @@ func New(cfg Config) (*Conn, error) {
 		fellWake:   make(chan struct{}, 1),
 		done:       make(chan struct{}),
 		connected:  make(chan struct{}),
+		leased:     make(chan struct{}),
 		termAck:    make(chan tunnel.CloseCause, 1),
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
@@ -193,7 +200,7 @@ func New(cfg Config) (*Conn, error) {
 	}
 	for i := range c.lanes {
 		pc := newPacketConn(route.Class(i), func(k route.Class, b []byte) error { return c.sel.Send(k, b) })
-		c.lanes[i] = &lane{pc: pc, tr: &quic.Transport{Conn: pc}}
+		c.lanes[i] = &lane{pc: pc, tr: &quic.Transport{Conn: pc}, ready: make(chan struct{})}
 	}
 	c.sel = route.New(rc)
 	c.wg.Add(2)
@@ -287,7 +294,7 @@ func (c *Conn) notify() {
 			}
 			same := next == c.status
 			if !same {
-				if c.timing.Began.IsZero() && (next.Met[route.Interactive] || next.Blind[route.Interactive]) {
+				if c.timing.Began.IsZero() && (next.Met || next.Blind) {
 					c.timing.Began = time.Now()
 				}
 				c.status = next
@@ -436,12 +443,12 @@ func udpKind(path tunnel.PathKind) route.Kind {
 }
 
 func (c *Conn) quicConfig(k route.Class) *quic.Config {
-	idle := otherIdle
+	idle, limit := otherIdle, laneLimit
 	if k == route.Interactive {
-		idle = interactiveIdle
+		idle, limit = interactiveIdle, handshakeLimit
 	}
 	return &quic.Config{
-		HandshakeIdleTimeout: handshakeLimit, MaxIdleTimeout: idle,
+		HandshakeIdleTimeout: limit, MaxIdleTimeout: idle,
 		InitialPacketSize: 1200, DisablePathMTUDiscovery: true,
 		InitialStreamReceiveWindow: 4 << 20, MaxStreamReceiveWindow: 8 << 20,
 		InitialConnectionReceiveWindow: 8 << 20, MaxConnectionReceiveWindow: 16 << 20,
@@ -449,9 +456,9 @@ func (c *Conn) quicConfig(k route.Class) *quic.Config {
 	}
 }
 
-// Begin starts to make the three connections over whatever route appears. Each
-// side proves its key in them, but until Handshake commits the lease nothing is
-// accepted on them.
+// Begin starts to make the interactive connection over whatever route appears.
+// Each side proves its key in it, but until Handshake commits the lease nothing
+// is accepted on it.
 func (c *Conn) Begin() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -460,7 +467,7 @@ func (c *Conn) Begin() {
 	}
 	c.begun = true
 	c.run(func() {
-		c.connectErr = c.connect(c.ctx)
+		c.connectErr = c.connectLane(c.ctx, route.Interactive)
 		c.mu.Lock()
 		if began := c.timing.Began; !began.IsZero() {
 			c.timing.QUIC = max(time.Since(began), 0)
@@ -470,7 +477,7 @@ func (c *Conn) Begin() {
 	})
 }
 
-// Handshake makes the three connections, unless they are being made already,
+// Handshake makes the interactive connection, unless it is being made already,
 // and commits the lease. After an error the lease has ended.
 func (c *Conn) Handshake(ctx context.Context) error {
 	c.mu.Lock()
@@ -519,9 +526,8 @@ func (c *Conn) Handshake(ctx context.Context) error {
 		return err
 	}
 	c.sel.Begun()
-	for i := range c.lanes {
-		c.run(func() { c.acceptLoop(route.Class(i)) })
-	}
+	close(c.leased)
+	c.run(func() { c.acceptLoop(route.Interactive) })
 	c.run(c.ctlLoop)
 	c.run(c.alive)
 	c.rounds.begin()
@@ -546,56 +552,115 @@ func (c *Conn) run(f func()) {
 	go func() { defer c.wg.Done(); f() }()
 }
 
-// connect makes the three connections, all at once.
-func (c *Conn) connect(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errs := make(chan error, route.Classes)
-	for i := range c.lanes {
-		go func() {
-			err := c.connectLane(ctx, route.Class(i))
-			if err != nil {
-				cancel()
-			}
-			errs <- err
-		}()
+// Prepare begins to make the connection of k. The Caller makes every one, so on
+// the Host it does nothing.
+func (c *Conn) Prepare(k route.Class) {
+	if c.cfg.Caller && k != route.Interactive {
+		c.want(k)
 	}
-	var first error
-	for range c.lanes {
-		if err := <-errs; err != nil && (first == nil || errors.Is(first, context.Canceled)) {
-			first = err
-		}
-	}
-	return first
 }
 
+// want makes the picture or the bulk connection, once, and serves it when the
+// lease is made. One that ends is the end of the lease.
+func (c *Conn) want(k route.Class) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l := c.lanes[k]
+	if l.wanted || c.dataClosed || c.ctx.Err() != nil {
+		return
+	}
+	l.wanted = true
+	c.run(func() {
+		if c.cfg.Caller && !c.awaitLease() {
+			return
+		}
+		for {
+			err := c.connectLane(c.access, k)
+			if err == nil {
+				break
+			}
+			var idle *quic.IdleTimeoutError
+			var slow *quic.HandshakeTimeoutError
+			switch {
+			case c.access.Err() != nil:
+				return
+			case errors.As(err, &idle), errors.As(err, &slow):
+				// Nothing came through. A new handshake asks at once, and this
+				// one would by now ask only every few seconds.
+			default:
+				c.end(tunnel.CauseTransportError)
+				return
+			}
+		}
+		if c.awaitLease() {
+			c.acceptLoop(k)
+		}
+	})
+}
+
+// awaitLease waits until the lease is made. false: it has ended.
+func (c *Conn) awaitLease() bool {
+	select {
+	case <-c.leased:
+		return true
+	case <-c.access.Done():
+		return false
+	}
+}
+
+// made returns the connection of k. It begins to make one that nobody needed
+// yet, and waits for it.
+func (c *Conn) made(ctx context.Context, k route.Class) (*quic.Conn, error) {
+	l := c.lanes[k]
+	c.Prepare(k)
+	select {
+	case <-l.ready:
+		return l.conn.Load(), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.access.Done():
+		return nil, io.EOF
+	}
+}
+
+// connectLane makes the connection of k. All but the interactive one need that
+// one first, to prove that they belong to it.
 func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
-	l, since := c.lanes[k], c.lanes[k].changes.Load()
 	var (
-		q   *quic.Conn
-		err error
+		l     = c.lanes[k]
+		since = l.changes.Load()
+		proof lend.ConnProof
+		q     *quic.Conn
+		err   error
 	)
+	if k != route.Interactive {
+		if proof, err = c.proof(k); err != nil {
+			return err
+		}
+	}
 	if c.cfg.Caller {
-		tlsCfg, terr := lend.PinnedClientTLS(c.cfg.Key, c.cfg.PeerKey, c.cfg.Now(), alpns[k])
+		tlsCfg, terr := lend.PinnedClientTLS(c.cfg.Key, c.cfg.PeerKey, c.cfg.Now(), alpns[k], proof)
 		if terr != nil {
 			return terr
 		}
-		st, err := c.await(ctx, func(st status) bool { return st.Met[k] || st.Blind[k] })
-		if err != nil {
-			return err
+		stop := func() {}
+		if k == route.Interactive {
+			st, err := c.await(ctx, func(st status) bool { return st.Met || st.Blind })
+			if err != nil {
+				return err
+			}
+			if !st.Met {
+				stop = c.repeatFlight()
+			}
 		}
 		since = l.changes.Load()
-		stop := func() {}
-		if !st.Met[k] {
-			stop = c.repeatFlight(k)
-		}
 		q, err = l.tr.Dial(ctx, laneAddr{k}, tlsCfg, c.quicConfig(k))
 		stop()
 		if err != nil {
 			return publicError(err)
 		}
 	} else {
-		tlsCfg, terr := lend.PinnedServerTLS(c.cfg.Key, c.cfg.PeerKey, c.cfg.Now(), alpns[k])
+		tlsCfg, terr := lend.PinnedServerTLS(c.cfg.Key, c.cfg.PeerKey, c.cfg.Now(), alpns[k], proof)
 		if terr != nil {
 			return terr
 		}
@@ -607,6 +672,9 @@ func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
 		if q, err = ln.Accept(ctx); err != nil {
 			return publicError(err)
 		}
+	}
+	if k != route.Interactive {
+		c.sel.Made(k)
 	}
 	l.established(q, since)
 	return nil

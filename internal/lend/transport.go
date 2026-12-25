@@ -3,6 +3,7 @@ package lend
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -723,7 +724,12 @@ type RelayOpener func(broker string) (open LeaseOpener, drop func())
 
 // --- TLS 1.3 pinning of a lease's QUIC connections (reusing bootstrap.go helpers, spec §2) ---
 
-func verifyDirectConnectionState(cs tls.ConnectionState, expectedPub ed25519.PublicKey, alpn string) error {
+// ConnProof ties a connection that a lease makes later to the one that the
+// lease was confirmed on: each side's certificate carries what only the two ends
+// of that one can compute. The zero value is for that one itself.
+type ConnProof struct{ Own, Peer []byte }
+
+func verifyDirectConnectionState(cs tls.ConnectionState, expectedPub ed25519.PublicKey, alpn string, proof []byte) error {
 	if cs.Version != tls.VersionTLS13 {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC requires TLS 1.3")
 	}
@@ -743,18 +749,21 @@ func verifyDirectConnectionState(cs tls.ConnectionState, expectedPub ed25519.Pub
 	if err := verifyPinnedEd25519Cert([][]byte{cs.PeerCertificates[0].Raw}, expectedPub); err != nil {
 		return err
 	}
+	if subtle.ConstantTimeCompare(cs.PeerCertificates[0].SubjectKeyId, proof) != 1 {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC connection belongs to another lease")
+	}
 	return nil
 }
 
 // PinnedServerTLS is the Host's TLS 1.3 config for one QUIC connection of a
-// lease, named by alpn: both ends pinned to the ticket's keys, no tickets, no
-// resumption, no early data.
-func PinnedServerTLS(hostPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time, alpn string) (*tls.Config, error) {
+// lease, named by alpn: both ends pinned to the ticket's keys and holding proof,
+// no tickets, no resumption, no early data.
+func PinnedServerTLS(hostPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time, alpn string, proof ConnProof) (*tls.Config, error) {
 	if len(expectedCallerPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC server requires 32-byte caller key pin C")
 	}
 	pin := append(ed25519.PublicKey(nil), expectedCallerPub...)
-	cert, err := selfSignedEd25519Cert(hostPriv, true, now)
+	cert, err := selfSignedEd25519Cert(hostPriv, true, now, proof.Own)
 	if err != nil {
 		return nil, err
 	}
@@ -769,18 +778,18 @@ func PinnedServerTLS(hostPriv ed25519.PrivateKey, expectedCallerPub ed25519.Publ
 			return verifyPinnedEd25519Cert(rawCerts, pin)
 		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyDirectConnectionState(cs, pin, alpn)
+			return verifyDirectConnectionState(cs, pin, alpn, proof.Peer)
 		},
 	}, nil
 }
 
 // PinnedClientTLS is the Caller's side of PinnedServerTLS.
-func PinnedClientTLS(callerPriv ed25519.PrivateKey, expectedHostPub ed25519.PublicKey, now time.Time, alpn string) (*tls.Config, error) {
+func PinnedClientTLS(callerPriv ed25519.PrivateKey, expectedHostPub ed25519.PublicKey, now time.Time, alpn string, proof ConnProof) (*tls.Config, error) {
 	if len(expectedHostPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC client requires 32-byte host key pin H")
 	}
 	pin := append(ed25519.PublicKey(nil), expectedHostPub...)
-	cert, err := selfSignedEd25519Cert(callerPriv, false, now)
+	cert, err := selfSignedEd25519Cert(callerPriv, false, now, proof.Own)
 	if err != nil {
 		return nil, err
 	}
@@ -799,7 +808,7 @@ func PinnedClientTLS(callerPriv ed25519.PrivateKey, expectedHostPub ed25519.Publ
 			return verifyPinnedEd25519Cert(rawCerts, pin)
 		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyDirectConnectionState(cs, pin, alpn)
+			return verifyDirectConnectionState(cs, pin, alpn, proof.Peer)
 		},
 	}, nil
 }
