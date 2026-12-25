@@ -762,7 +762,7 @@ func TestScreenServeIOSUnconfirmedTeardownParksWDACleanupAndUnparkRecovers(t *te
 	}
 	select {
 	case <-serveDone:
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("screen serve did not exit after failed-cleanup release")
 	}
 

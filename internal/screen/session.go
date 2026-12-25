@@ -440,6 +440,7 @@ type Session struct {
 	endMsg         string
 	lastFrameAt    time.Time
 	captureLost    bool     // the device side ended the capture, not a barrier
+	lostCause      string   // what the audit says of it
 	serverLog      []string // last scrcpy-server output lines (Host-local)
 
 	inputMu       sync.Mutex
@@ -1241,7 +1242,11 @@ func (s *Session) pumpVideo() {
 			if !lost {
 				s.RevokeDataBarrier(envelope.CodePreempted, "lease revoked")
 			} else if s.revokeDataBarrier(envelope.CodeSlotOffline, "scrcpy video stream ended", true) {
-				s.auditCaptureEnd("read video stream: " + err.Error())
+				// The server's last output, which says why, comes over a
+				// connection of its own: the cleanup hears it out.
+				s.mu.Lock()
+				s.lostCause = "read video stream: " + err.Error()
+				s.mu.Unlock()
 			}
 			return
 		}
@@ -1519,6 +1524,9 @@ func (s *Session) lostCapture() bool {
 }
 
 const (
+	// lastOutputWait bounds how long the wrapper may take to end by itself once
+	// its input has ended.
+	lastOutputWait   = 250 * time.Millisecond
 	serverLogLines   = 8
 	serverLogLineMax = 240
 )
@@ -1649,6 +1657,12 @@ func (s *Session) closePayload(reason envelope.Code) {
 
 func (s *Session) abortAndCleanDevice() error {
 	s.closeDeviceStreams()
+	s.mu.Lock()
+	lost := s.lostCause
+	s.mu.Unlock()
+	if lost != "" {
+		s.auditCaptureEnd(lost)
+	}
 	return s.verifyDeviceClean()
 }
 
@@ -1664,6 +1678,14 @@ func (s *Session) closeDeviceStreams() {
 	if s.wrapperStream != nil {
 		if cw, ok := s.wrapperStream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
+			if s.lostCapture() && s.wrapperDone != nil {
+				// What is on its way is still read. The server is gone, so the
+				// wrapper has nothing to wait for and ends at once.
+				select {
+				case <-s.wrapperDone:
+				case <-time.After(lastOutputWait):
+				}
+			}
 		}
 		_ = s.wrapperStream.Close()
 	}

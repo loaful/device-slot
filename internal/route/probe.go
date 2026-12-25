@@ -193,6 +193,12 @@ func (p *probe) silent(now time.Duration) bool {
 	return p.silence(now) > p.limit() || p.peerAge > p.limit()
 }
 
+// gone reports whether this side itself has nothing from the route: no socket,
+// an address that moved, or silence.
+func (p *probe) gone(now time.Duration) bool {
+	return p.link == nil || p.moved != never || p.silence(now) > p.limit()
+}
+
 // hears reports whether a frame sent now is an answer.
 func (p *probe) hears(now time.Duration) bool {
 	if p.slot.relay() {

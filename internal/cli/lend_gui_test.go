@@ -237,7 +237,7 @@ func guiGetState(t *testing.T, client *http.Client, origin, token string, waitVe
 func guiWaitPending(t *testing.T, client *http.Client, origin, token string) lendui.StateSnapshot {
 	t.Helper()
 	snap := guiGetState(t, client, origin, token, 0)
-	for i := 0; i < 20 && snap.Phase == lendui.PhaseConnecting; i++ {
+	for end := time.Now().Add(time.Minute); time.Now().Before(end) && snap.Phase == lendui.PhaseConnecting; {
 		if len(snap.Devices) != 0 || snap.CallerLabel != "" || snap.CallerFingerprint != "" || snap.AdvisoryCommand != "" {
 			t.Fatalf("connecting snapshot leaked pre-auth data: %+v", snap)
 		}

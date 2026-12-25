@@ -243,8 +243,8 @@ func (l *lab) load(cfg labLoadConfig) *labLoad {
 		}
 		select {
 		case <-w.v.first:
-		case <-time.After(15 * time.Second):
-			l.t.Fatal("no picture within 15 s")
+		case <-time.After(guard(15 * time.Second)):
+			l.t.Fatal("no picture in time")
 		}
 		if cfg.TapEvery == 0 {
 			cfg.TapEvery = 50 * time.Millisecond
@@ -458,8 +458,8 @@ func (w *labLoad) finish() labOutcome {
 	go func() { w.wg.Wait(); close(ended) }()
 	select {
 	case <-ended:
-	case <-time.After(20 * time.Second):
-		w.l.t.Error("the load did not end within 20 s")
+	case <-time.After(guard(20 * time.Second)):
+		w.l.t.Error("the load did not end in time")
 		w.l.release()
 		<-ended
 	}
@@ -493,23 +493,40 @@ func (w *labLoad) finish() labOutcome {
 
 // longestGap is the longest time without one of at that began before to and
 // ended after from.
-func longestGap(at []time.Duration, from, to time.Duration) (gap time.Duration) {
-	last := time.Duration(0)
-	for _, t := range append(append([]time.Duration(nil), at...), max(to, labNow())) {
-		if last != 0 && t > from && last < to {
-			gap = max(gap, t-last)
+func longestGap(at []time.Duration, from, to time.Duration) (gap span) {
+	for _, s := range gapsOver(at, from, to, 0) {
+		if s.long() > gap.long() {
+			gap = s
 		}
-		last = t
 	}
 	return gap
 }
 
+// gapsOver are all such times that are longer than most.
+func gapsOver(at []time.Duration, from, to, most time.Duration) (gaps []span) {
+	last := time.Duration(0)
+	for _, t := range append(append([]time.Duration(nil), at...), max(to, labNow())) {
+		if last != 0 && t > from && last < to && t-last > most {
+			gaps = append(gaps, span{last, t, most})
+		}
+		last = t
+	}
+	return gaps
+}
+
 // gaps are the longest times without a new picture and without an answered
 // input.
-func (v *labViewer) gaps(from, to time.Duration) (picture, input time.Duration) {
+func (v *labViewer) gaps(from, to time.Duration) (picture, input span) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return longestGap(v.shown, from, to), longestGap(v.answered, from, to)
+}
+
+// missed are all of them that are over their bounds.
+func (v *labViewer) missed(from, to, picture, input time.Duration) []span {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append(gapsOver(v.shown, from, to, picture), gapsOver(v.answered, from, to, input)...)
 }
 
 // latencies are how long the inputs answered in that time took.

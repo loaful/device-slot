@@ -814,7 +814,7 @@ func TestRegressionS1_1HeldSimctlLaunchStopKillsIndependentRunnerBeforeRevokeRet
 	pidFile := filepath.Join(dir, "held_runner.pid")
 	spawnedMarker := filepath.Join(dir, "spawned.ready")
 	fakeRunner := filepath.Join(dir, "WebDriverAgentRunner-Held")
-	if err := os.WriteFile(fakeRunner, []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+	if err := os.WriteFile(fakeRunner, []byte("#!/bin/sh\n[ -z \"$FIRST_RUN\" ] || exit 0\nexec sleep 60\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	pyBin, err := exec.LookPath("python3")
@@ -860,6 +860,14 @@ exit 0
 	lsofPath := filepath.Join(dir, "lsof")
 	if err := os.WriteFile(lsofPath, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
+	}
+
+	// macOS holds back the first run of a new program while it asks Apple about
+	// it, for 3 s when there is no answer. The times below are not about that.
+	for _, p := range []string{fakeRunner, xcrunPath, lsofPath} {
+		cmd := exec.Command(p)
+		cmd.Env = append(os.Environ(), "FIRST_RUN=1")
+		_ = cmd.Run()
 	}
 
 	gate := session.NewGate(nil)

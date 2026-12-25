@@ -33,12 +33,17 @@ func testBinaries(t *testing.T) (deviceSlotBin string) {
 			return
 		}
 		bin := filepath.Join(dir, "device-slot")
-		cmd := exec.Command("go", "build", "-o", bin, "../../cmd/device-slot")
+		args := []string{"build", "-o", bin}
+		if raceDetector {
+			args = append(args, "-race")
+		}
+		cmd := exec.Command("go", append(args, "../../cmd/device-slot")...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			builtBinErr = fmt.Errorf("go build failed: %v\n%s", err, out)
 			return
 		}
+		firstRuns(bin)
 		builtBinDir = dir
 	})
 	if builtBinErr != nil {
@@ -93,6 +98,19 @@ func TestMain(m *testing.M) {
 		_ = os.RemoveAll(builtBinDir)
 	}
 	os.Exit(code)
+}
+
+// firstRuns runs each program once and does not care how that ends. macOS holds
+// back the first run of a new program while it asks Apple about it, for 3 s
+// when there is no answer, and no bound on device-slot is about that.
+func firstRuns(programs ...string) {
+	var wg sync.WaitGroup
+	for _, p := range programs {
+		cmd := exec.Command(p)
+		cmd.Env = []string{"PATH=/usr/bin:/bin"} // no HOME: nothing of the user's is in reach
+		wg.Go(func() { _ = cmd.Run() })
+	}
+	wg.Wait()
 }
 
 type fakeADBOpts struct {
@@ -249,6 +267,9 @@ func (s *cliSandbox) envList(adbPath string, extra map[string]string) []string {
 		"XDG_CONFIG_HOME":       s.xdgConfig,
 		"PATH":                  s.xcrunDir + ":/usr/bin:/bin",
 		"DEVICE_SLOT_STATE_DIR": s.stateDir,
+	}
+	if n, ok := os.LookupEnv("GOMAXPROCS"); ok {
+		m["GOMAXPROCS"] = n // the processors of a run are those of its commands too
 	}
 	if adbPath != "" {
 		m["ADB_PATH"] = adbPath

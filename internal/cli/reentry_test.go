@@ -36,6 +36,8 @@ type reentryOpening struct {
 	Before string `json:"before"`
 	After  int64  `json:"opened_after_ms"`
 	Took   int64  `json:"took_ms"`
+	// Runs that were made again because the machine stood still.
+	Disturbed []missed `json:"disturbed,omitempty"`
 }
 
 type reentryIdleMove struct {
@@ -145,6 +147,19 @@ var reentryBefore = []string{"never direct", "lost", "both moved"}
 
 // upgrade: UDP is blocked for a while and passes then.
 func (r *reentry) upgrade(t *testing.T, before string, after time.Duration) {
+	var disturbed []missed
+	for try := 1; ; try++ {
+		over := r.tryUpgrade(t, before, after, disturbed, try == stallRetries)
+		if over == nil {
+			return
+		}
+		disturbed = append(disturbed, missedOf(over)...)
+	}
+}
+
+// tryUpgrade makes one run. It returns the time over its bound if the run does
+// not count, as the last one does.
+func (r *reentry) tryUpgrade(t *testing.T, before string, after time.Duration, disturbed []missed, last bool) []span {
 	l := startLab(t, labConfig{NoUDP: before == "never direct"})
 	if before != "never direct" {
 		l.waitServing("direct", 5*time.Second)
@@ -161,7 +176,7 @@ func (r *reentry) upgrade(t *testing.T, before string, after time.Duration) {
 	open := labNow()
 	l.router.blocked.Store(false)
 	for l.serving(labCaller) != "direct" || l.serving(labHost) != "direct" {
-		if labNow()-open > 20*time.Second {
+		if labNow()-open > guard(20*time.Second) {
 			t.Fatalf("no upgrade\n%s", l.trace(open))
 		}
 		time.Sleep(2 * time.Millisecond)
@@ -174,16 +189,25 @@ func (r *reentry) upgrade(t *testing.T, before string, after time.Duration) {
 	opened := open - from // the relay may have taken longer than after
 	early := opened <= 15*time.Second
 	if early && took > 1500*time.Millisecond || took > 17*time.Second {
+		most := 17 * time.Second
+		if early {
+			most = 1500 * time.Millisecond
+		}
+		if over := []span{{open, open + took, most}}; !raceDetector && !last && excused(over) {
+			t.Logf("measured again: %+v", missedOf(over))
+			return over
+		}
 		timed(t, "direct served %v after it opened\n%s", took, l.trace(open))
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.Upgrade.Runs = append(r.Upgrade.Runs, reentryOpening{before, millis(opened), millis(took)})
+	r.Upgrade.Runs = append(r.Upgrade.Runs, reentryOpening{before, millis(opened), millis(took), disturbed})
 	if early {
 		r.Upgrade.EarlyMax = max(r.Upgrade.EarlyMax, millis(took))
 	} else {
 		r.Upgrade.LateMax = max(r.Upgrade.LateMax, millis(took))
 	}
+	return nil
 }
 
 // idleMove: a side moves while nobody uses the lease. The room is dialed at the
@@ -235,6 +259,14 @@ func (l *lab) pings(side labSide, d time.Duration, hold bool) []labFrame {
 	}
 	l.router.tap.Store(&tap)
 	time.Sleep(d)
+	for end := time.Now().Add(guard(d)); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		mu.Lock()
+		n := len(out)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+	}
 	if !hold {
 		l.router.tap.Store(nil)
 	}

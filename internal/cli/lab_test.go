@@ -65,6 +65,8 @@ type labConfig struct {
 
 	Broker broker.Observer // sees the messages of the lease's room
 
+	RelayAfter time.Duration // until the borrower takes the relay beside a direct attempt; negative: never, default as shipped
+
 	OwnerErr  io.Writer     // the Owner's stderr
 	OwnerGate func()        // when the Owner clicks
 	HostRound func()        // when the Host's first round begins
@@ -146,8 +148,8 @@ func startLab(t testing.TB, cfg labConfig) *lab {
 	l := beginLab(t, cfg)
 	select {
 	case <-l.held:
-	case <-time.After(40 * time.Second):
-		t.Fatal("no lease within 40 s")
+	case <-time.After(guard(40 * time.Second)):
+		t.Fatal("no lease in time")
 	}
 	if l.holdErr != "" {
 		t.Fatalf("no lease: %s", l.holdErr)
@@ -184,6 +186,7 @@ func beginLab(t testing.TB, cfg labConfig) *lab {
 	if cfg.OwnerErr == nil {
 		cfg.OwnerErr = io.Discard
 	}
+	watchStalls()
 	l := &lab{
 		t: t, cfg: cfg, relay: leasetest.NewBroker(t, cfg.Broker),
 		granted: make(chan struct{}), held: make(chan struct{}),
@@ -299,7 +302,7 @@ func (l *lab) borrow(broker string) string {
 			args = append(args, "--relay-bit-rate", strconv.Itoa(l.cfg.RelayBitRate))
 		}
 		p := envProcess("device-slot", args, l.callerHome, l.callerEnv, envelope.Streams{In: strings.NewReader(""), Out: outW, Err: errW})
-		p.DirectProvider = l.direct(labCaller)
+		p.DirectProvider, p.RelayAfter = l.direct(labCaller), l.cfg.RelayAfter
 		if !l.cfg.HighMotion && l.cfg.Encoder == "" {
 			p.ScreenAsk = tunnel.ScreenOpenRequest{MaxSize: 1024, MaxFPS: 20, VideoBitRate: 1_000_000}
 		}
@@ -341,7 +344,7 @@ func (l *lab) borrow(broker string) string {
 	select {
 	case url := <-invite:
 		return url
-	case <-time.After(20 * time.Second):
+	case <-time.After(guard(20 * time.Second)):
 		l.t.Fatal("no invitation")
 		return ""
 	}
@@ -382,8 +385,8 @@ func (l *lab) release() {
 	for name, done := range map[string]chan struct{}{"borrow": l.callerDone, "lend accept": l.ownerDone} {
 		select {
 		case <-done:
-		case <-time.After(30 * time.Second):
-			l.t.Errorf("%s did not end within 30 s of the release", name)
+		case <-time.After(guard(30 * time.Second)):
+			l.t.Errorf("%s did not end in time after the release", name)
 		}
 	}
 }
@@ -424,6 +427,7 @@ func (l *lab) serving(s labSide) string {
 
 func (l *lab) waitServing(k string, d time.Duration) {
 	l.t.Helper()
+	d = guard(d)
 	for end := time.Now().Add(d); l.serving(labCaller) != k || l.serving(labHost) != k; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(end) {
 			l.t.Fatalf("the lease is on %v and %v, not on %s, after %v", l.serving(labCaller), l.serving(labHost), k, d)

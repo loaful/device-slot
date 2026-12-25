@@ -3,7 +3,6 @@ package screen_test
 import (
 	"encoding/json"
 	"os"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,15 +33,9 @@ func TestCaptureDeathRestartsOnTheSameLocalConnection(t *testing.T) {
 			up.SetContinuous(20*time.Millisecond, 512)
 			pair, lc := startStreaming(t, routes, up)
 
-			// The output and the video come over connections of their own, and
-			// only what the Host has read of the one when the other ends can be
-			// in its log.
-			up.LogScrcpyForTest(t, crashLine)
-			for end := time.Now().Add(10 * time.Second); !slices.Contains(pair.screen.ServerLogForTest(), crashLine); time.Sleep(time.Millisecond) {
-				if time.Now().After(end) {
-					t.Fatalf("the Host has read %q of the server's output", pair.screen.ServerLogForTest())
-				}
-			}
+			// The output and the video come over connections of their own: this
+			// line comes when the Host has seen the video end and cleans up.
+			up.LastWordsForTest(t, crashLine)
 			up.CrashScrcpyForTest(t)
 			recs, _ := waitLiveOn(lc, "2")
 
@@ -76,21 +69,25 @@ func TestCaptureDeathRestartsOnTheSameLocalConnection(t *testing.T) {
 
 func captureEndedAudit(t *testing.T, stateDir string) store.AuditEntry {
 	t.Helper()
-	raw, err := os.ReadFile(store.AuditLogPath(stateDir))
-	if err != nil {
-		t.Fatalf("read audit: %v", err)
-	}
-	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		var e store.AuditEntry
-		if err := json.Unmarshal([]byte(l), &e); err != nil {
-			t.Fatal(err)
+	for end := time.Now().Add(time.Minute); ; time.Sleep(5 * time.Millisecond) {
+		raw, err := os.ReadFile(store.AuditLogPath(stateDir))
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("read audit: %v", err)
 		}
-		if e.Event == "screen_capture_ended" {
-			return e
+		lines := strings.Split(string(raw), "\n")
+		for _, l := range lines[:len(lines)-1] { // what follows the last newline is still being written
+			var e store.AuditEntry
+			if err := json.Unmarshal([]byte(l), &e); err != nil {
+				t.Fatal(err)
+			}
+			if e.Event == "screen_capture_ended" {
+				return e
+			}
+		}
+		if time.Now().After(end) {
+			t.Fatalf("no screen_capture_ended entry in %s", raw)
 		}
 	}
-	t.Fatalf("no screen_capture_ended entry in %s", raw)
-	return store.AuditEntry{}
 }
 
 // A capture that keeps dying ends the screen with slot_offline instead of

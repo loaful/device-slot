@@ -759,9 +759,11 @@ func TestV100MatrixA3VirtualDeviceMutexRaceTable(t *testing.T) {
 	t.Run("concurrent_physical_vs_emulator_race", func(t *testing.T) {
 		for round := 0; round < 6; round++ {
 			stateDir := shortWorkerDir(t, "ds-a3-race-")
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 
 			holdCh := make(chan struct{})
+			// The slot is asked for by both: one has its device or its refusal.
+			settled := make(chan struct{}, 4)
 			var activeVirtual atomic.Int32
 			var activeRemote atomic.Int32
 			var overlapViolation atomic.Bool
@@ -779,6 +781,7 @@ func TestV100MatrixA3VirtualDeviceMutexRaceTable(t *testing.T) {
 					} else if activeVirtual.Load() > 0 {
 						overlapViolation.Store(true)
 					}
+					settled <- struct{}{}
 				},
 				onClose: func(tk *tunnel.Ticket) {
 					if lend.IsVirtualDevice(tk.DeviceKind, tk.Serial) {
@@ -856,11 +859,19 @@ func TestV100MatrixA3VirtualDeviceMutexRaceTable(t *testing.T) {
 					errs[i] = werr
 					opened[i] = werr == nil || !lend.IsVirtualMutexError(werr)
 					openMu.Unlock()
+					settled <- struct{}{}
 				}()
 			}
 
 			close(startGate)
-			time.Sleep(150 * time.Millisecond)
+			// The winner holds its device until the other was refused.
+			for range targets {
+				select {
+				case <-settled:
+				case <-ctx.Done():
+					t.Errorf("round %d: a worker neither opened its device nor ended", round)
+				}
+			}
 			close(holdCh)
 			cancel()
 			wg.Wait()

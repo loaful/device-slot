@@ -367,16 +367,17 @@ func cadence(onRelay bool) time.Duration {
 // pace fits the credit window to the route when that has changed.
 func (l *hostLane) pace(r *laneRun) {
 	on := l.lane.OnRelay()
+	// Under the lock: a subscription that takes over this one's window gets it
+	// with the note of its route, both from before the change or both from after.
 	r.mu.Lock()
-	sub, was := r.live, r.onRelay
-	r.onRelay = on
-	r.mu.Unlock()
-	if sub == nil || was == on {
+	defer r.mu.Unlock()
+	if r.live == nil || r.onRelay == on {
 		return
 	}
-	sub.SetCadence(cadence(on))
+	r.onRelay = on
+	r.live.SetCadence(cadence(on))
 	if rtt := l.lane.Link.RTT(); rtt > 0 {
-		sub.UpdateRTT(rtt)
+		r.live.UpdateRTT(rtt)
 	}
 }
 
@@ -609,7 +610,7 @@ type laneRun struct {
 	over     bool
 	live     hostSub
 	liveDone chan struct{}
-	onRelay  bool
+	onRelay  bool // the route that the credit window of live is made for
 	client   uint64
 	lastID   uint64
 }
@@ -727,8 +728,11 @@ func (r *laneRun) startLive(fresh bool) {
 	if err != nil {
 		return // the capture is over, which watch sees
 	}
-	on := r.l.lane.OnRelay()
+	r.mu.Lock()
+	on := r.onRelay // a window taken over is as it was, and pace changes it
+	r.mu.Unlock()
 	if prev == nil {
+		on = r.l.lane.OnRelay()
 		sub.SetCadence(cadence(on))
 		if rtt := r.l.lane.Link.RTT(); rtt > 0 {
 			sub.UpdateRTT(rtt)

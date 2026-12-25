@@ -239,3 +239,45 @@ func TestAnOverloadDuringASharperStart(t *testing.T) {
 		h.mu.Unlock()
 	}
 }
+
+// cadenceSub keeps the cadence its credit window is made for.
+type cadenceSub struct {
+	hostSub
+	now atomic.Int64
+}
+
+func (s *cadenceSub) SetCadence(d time.Duration)                 { s.now.Store(int64(d)) }
+func (*cadenceSub) next(context.Context) (subscriberEvent, bool) { return subscriberEvent{}, false }
+
+// resubscribed hands out next, which inherits the window of the one before.
+type resubscribed struct {
+	hostCapture
+	next      *cadenceSub
+	meanwhile func()
+}
+
+func (c resubscribed) unsubscribe(hostSub) {}
+func (c resubscribed) subscribe(_, _ bool, prev hostSub) (hostSub, error) {
+	c.next.SetCadence(time.Duration(prev.(*cadenceSub).now.Load()))
+	c.meanwhile()
+	return c.next, nil
+}
+
+// A second stream request takes the credit window over as it was. When the
+// route changed just before, the window still has to follow.
+func TestAWindowTakenOverFollowsTheRoute(t *testing.T) {
+	link := &movingLink{}
+	link.path.Store(tunnel.PathRelay) // by now
+	l := &hostLane{h: &HostScreen{src: tieredSource{}}, lane: &tunnel.ScreenLane{Link: link}, ctx: t.Context(), stream: true}
+	old, next, done := &cadenceSub{}, &cadenceSub{}, make(chan struct{})
+	close(done)
+	old.SetCadence(CreditCadenceDirect)
+	r := &laneRun{l: l, live: old, liveDone: done}
+	// The route is also looked at while no subscription runs.
+	r.c = resubscribed{next: next, meanwhile: func() { l.pace(r) }}
+	r.follow(true, false)
+	l.pace(r)
+	if got := time.Duration(next.now.Load()); got != CreditCadenceRelay {
+		t.Errorf("credits every %v on the relay, want %v", got, CreditCadenceRelay)
+	}
+}

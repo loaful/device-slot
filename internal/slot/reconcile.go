@@ -169,7 +169,7 @@ func (m *Manager) reconcileBeforeAcquire(
 				_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
 				_ = store.RemoveLeaseControlSocket(env.StateDir, rec.LeaseID)
 			} else if envelope.As(revErr).Code == envelope.CodeCleanupPending {
-				_ = markCleanupPendingForLeaseLocked(env.StateDir, cur, revErr.Error(), m.now())
+				_ = markCleanupPendingForLeaseLocked(env.StateDir, cur, envelope.As(revErr).Message, m.now())
 			}
 		}
 		_ = eh.Release()
@@ -377,6 +377,9 @@ func (m *Manager) RemoveReverseTarget(ctx context.Context, stateDir, serial, lea
 // and visible to the M1 virtual-device mutex even after lease removal.
 // If writing cleanup_pending/<serial>.json fails, that persistence error is
 // returned explicitly so callers never lose it (S4).
+// The session that ends and the release that ended it both come here. Once the
+// session has parked the slot and given up its lease record, its marker stands:
+// whoever comes later no longer finds what the marker has to say.
 func (m *Manager) MarkCleanupPendingForLease(ctx context.Context, stateDir, serial, leaseID string, fence uint64, detail string) error {
 	h, err := lock.Acquire(ctx, stateDir, m.lockTimeout())
 	if err != nil {
@@ -385,6 +388,13 @@ func (m *Manager) MarkCleanupPendingForLease(ctx context.Context, stateDir, seri
 	defer h.Release()
 	rec, ok, _ := store.ReadLeaseRaw(stateDir, serial)
 	if !ok || rec.LeaseID != leaseID || rec.Fence != fence {
+		parked, err := store.ReadCleanupPending(stateDir)
+		if err != nil {
+			return err
+		}
+		if cp, ok := parked[serial]; ok && cp.LeaseID == leaseID && cp.Fence == fence {
+			return nil
+		}
 		rec = store.LeaseRecord{
 			Serial:  serial,
 			LeaseID: leaseID,

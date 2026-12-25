@@ -834,6 +834,28 @@ func TestPictureTooBigForTheRoomWaitsOutTheHold(t *testing.T) {
 	}
 }
 
+// Each side says of its dial whether the route in use still answered it.
+func TestADialSaysWhoseSilenceItIsFor(t *testing.T) {
+	for deaf := range 2 {
+		s := newSim(t, int64(deaf), Auto, 100*ms, 400*ms)
+		s.direct(Direct)
+		s.command(time.Hour)
+		s.run(2 * time.Second)
+		at := s.now
+		s.udpCut[1-deaf] = true // what the other side sends
+		s.run(900 * ms)
+		for side, e := range s.side {
+			ev, ok := e.first("dial", at)
+			if !ok {
+				t.Fatalf("side %d did not dial\n%s", side, s.trace())
+			}
+			if want := side != deaf; ev.Peer != want {
+				t.Errorf("side %d of a path that is dead towards side %d says that it is answered: %v\n%s", side, deaf, ev.Peer, s.trace())
+			}
+		}
+	}
+}
+
 func TestSelectorAfterAnAddressChange(t *testing.T) {
 	for side := range 2 {
 		s := newSim(t, int64(side), Auto, 100*ms, 400*ms)

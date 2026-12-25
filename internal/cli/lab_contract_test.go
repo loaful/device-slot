@@ -42,8 +42,8 @@ func TestLabFirstPicture(t *testing.T) {
 			defer v.conn.Close()
 			select {
 			case <-v.first:
-			case <-time.After(15 * time.Second):
-				t.Fatal("no picture within 15 s")
+			case <-time.After(guard(15 * time.Second)):
+				t.Fatal("no picture in time")
 			}
 			v.mu.Lock()
 			took := v.shown[0] - l.clicked
@@ -101,23 +101,37 @@ func TestLabWrongCallerKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := beginLab(t, labConfig{Edit: func(c *leaseconn.Config) {
+	// The borrower also takes the relay when direct is slow, as it is on a busy
+	// machine. Without that, only the refusal could send it there.
+	l := beginLab(t, labConfig{RelayAfter: -1, Edit: func(c *leaseconn.Config) {
 		if c.Caller {
 			c.Key = rogue
 		}
 	}})
 	select {
 	case <-l.held:
-	case <-time.After(40 * time.Second):
-		t.Fatal("no answer within 40 s")
+	case <-time.After(time.Minute):
+		t.Fatal("no answer within a minute")
 	}
 	if l.holdErr != string(envelope.CodeApprovalBindingFailed) {
 		t.Errorf("borrow ended with %q, want %s", l.holdErr, envelope.CodeApprovalBindingFailed)
 	}
 	l.release()
-	if n := l.dials(); n != 0 {
-		t.Errorf("%d dials to the relay after a wrong key", n)
+	if n := l.relay.Caller.Dials.Load(); n != 0 {
+		t.Errorf("the borrower dialed the relay %d times after a wrong key", n)
 	}
+	// The Owner's side hears nothing more once the borrower has left. On a busy
+	// machine it may look for the room before it learns why, but only while its
+	// own direct route is silent.
+	l.mu.Lock()
+	direct := false
+	for _, e := range l.events[labHost] {
+		direct = direct || e.What == "serve" && e.Slot == "direct"
+		if e.What == "dial" && (e.Peer || !direct) {
+			t.Errorf("the Owner's side dialed the relay beside a direct route that answers: %+v", l.events[labHost])
+		}
+	}
+	l.mu.Unlock()
 	if h := l.history(); h.Path != "" || h.OwnerAttribution != nil && h.OwnerAttribution.FallbackReason != "" {
 		t.Errorf("the Owner's history says path %q, %+v", h.Path, h.OwnerAttribution)
 	}
@@ -186,7 +200,7 @@ func TestLabOwnerStopDuringSetup(t *testing.T) {
 				}
 				select {
 				case <-reached:
-				case <-time.After(20 * time.Second):
+				case <-time.After(guard(20 * time.Second)):
 					t.Fatalf("the lease never got to the %s", at)
 				}
 				if dead {
@@ -307,7 +321,7 @@ func TestLabAbandonedOpenNeverReachesThePhone(t *testing.T) {
 				}
 				select {
 				case <-waiting:
-				case <-time.After(10 * time.Second):
+				case <-time.After(guard(10 * time.Second)):
 					release()
 					t.Fatal("the Host never asked the phone")
 				}

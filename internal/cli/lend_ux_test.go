@@ -510,7 +510,7 @@ func TestLendGUIUnattendedPickerEndToEnd(t *testing.T) {
 
 		select {
 		case <-mac1.openedCh:
-		case <-time.After(5 * time.Second):
+		case <-time.After(time.Minute):
 			t.Fatal("timed out waiting for first lend page open")
 		}
 		// Do NOT poll /api/state -> first accept must silently cancel cleanly (zero alert dialog).
@@ -523,7 +523,7 @@ func TestLendGUIUnattendedPickerEndToEnd(t *testing.T) {
 			if gotCode != string(envelope.CodeLeaseNotApproved) {
 				t.Fatalf("first unattended accept code = %q, want %q", gotCode, envelope.CodeLeaseNotApproved)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(time.Minute):
 			t.Fatal("first unattended lend accept did not auto-cancel")
 		}
 		mac1.mu.Lock()
@@ -536,12 +536,15 @@ func TestLendGUIUnattendedPickerEndToEnd(t *testing.T) {
 		// Wait for Caller to re-enter /v1/lend on the exact same unconsumed rid after silent cancel.
 		select {
 		case <-reenteredCh:
-		case <-time.After(3 * time.Second):
+		case <-time.After(time.Minute):
 			t.Fatal("caller did not re-enter /v1/lend on the same rid after unattended silent cancel")
 		}
 
 		// Second lend accept --gui on the SAME link: rid is STILL re-enterable!
-		// Keep polling continuously for >2.5x timeout (400ms) -> MUST NOT cancel, then Grant succeeds!
+		// Polls that go on for longer than the timeout keep it open, then Grant succeeds.
+		// The timeout runs whenever no poll does, so it is far above what a busy
+		// machine needs between two; internal/lendui tests many timeouts in a row.
+		const unattended = 3 * time.Second
 		mac2 := newFakeGUIMacTools()
 		secondDone := make(chan int, 1)
 		go func() {
@@ -554,19 +557,18 @@ func TestLendGUIUnattendedPickerEndToEnd(t *testing.T) {
 				Cwd:                    hostHome,
 				ADB:                    hostADB,
 				Mac:                    mac2,
-				LendUIUnattendedPicker: &lendui.UnattendedPickerPolicy{Enabled: true, Timeout: 150 * time.Millisecond},
-				LendUILongPollMaxWait:  30 * time.Millisecond,
+				LendUIUnattendedPicker: &lendui.UnattendedPickerPolicy{Enabled: true, Timeout: unattended},
+				LendUILongPollMaxWait:  300 * time.Millisecond,
 				Streams:                envelope.Streams{In: strings.NewReader(linkEvt.DirectURL + "\n"), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
 			})
 		}()
 
 		launchURL2 := <-mac2.openedCh
-		browser := &http.Client{Timeout: 5 * time.Second}
+		browser := &http.Client{Timeout: time.Minute}
 		origin2, tok2 := guiExchangeBoot(t, browser, launchURL2)
 		snap2 := guiWaitPending(t, browser, origin2, tok2)
 
-		// Continue polling for 380ms (>2.5x the 150ms unattended timeout): MUST stay pending!
-		keepDeadline := time.Now().Add(380 * time.Millisecond)
+		keepDeadline := time.Now().Add(unattended + 500*time.Millisecond)
 		for time.Now().Before(keepDeadline) {
 			snap2 = guiGetState(t, browser, origin2, tok2, snap2.Version)
 			if snap2.Phase != lendui.PhasePending {

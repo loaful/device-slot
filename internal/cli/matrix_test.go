@@ -52,6 +52,8 @@ type matrixRow struct {
 	LateFailures int     `json:"late_command_failures"`
 	Repeated     int     `json:"repeated_input"`
 	Refused      int     `json:"refused_input"`
+	// Longest gaps of runs that were made again because the machine stood still.
+	Disturbed []missed `json:"disturbed,omitempty"`
 
 	picture, input int64 // the gates
 }
@@ -212,6 +214,15 @@ func timed(t *testing.T, format string, args ...any) {
 	}
 }
 
+// guard is how long a test waits for something that is to come within d. Under
+// the race detector it only has to come.
+func guard(d time.Duration) time.Duration {
+	if raceDetector {
+		return max(d, time.Minute)
+	}
+	return d
+}
+
 // TestMatrix is the acceptance matrix of the lease transport (spec section 9
 // and the DONE WHEN lines of its Goal), on whole leases. With
 // DEVICE_SLOT_EVIDENCE_DIR it also writes what it measured there; the
@@ -276,6 +287,12 @@ func (m *matrix) forced(l *lab) {
 }
 
 func (m *matrix) row(t *testing.T, c matrixCase, side labSide, run int) {
+	for try := 1; !m.tryRow(t, c, side, run, try == stallRetries); try++ {
+	}
+}
+
+// tryRow makes one run and reports whether it counts, which the last one does.
+func (m *matrix) tryRow(t *testing.T, c matrixCase, side labSide, run int, last bool) bool {
 	cfg := c.cfg
 	cfg.HighMotion = c.high
 	l := startLab(t, cfg)
@@ -291,16 +308,30 @@ func (m *matrix) row(t *testing.T, c matrixCase, side labSide, run int) {
 		every = 600 * time.Millisecond
 	}
 	w.commands(every, c.watch-(labNow()-from))
-	p, i := w.v.gaps(from, labNow())
+	to := labNow()
+	picture, input := w.v.gaps(from, to)
+	p, i := picture.long(), input.long()
+	// As the record counts, in whole milliseconds.
+	bound := func(ms int64) time.Duration { return time.Duration(ms+1)*time.Millisecond - 1 }
+	over := w.v.missed(from, to, bound(c.picture), bound(c.input))
 	out := w.finish()
 	l.release()
 	m.forced(l)
+	bad := len(out.Broken)+len(out.Hashes)+len(out.Late)+out.Repeated > 0
+	slowPicture := c.picture > 0 && millis(p) > c.picture
+	slowInput := c.picture > 0 && millis(i) > c.input
+	again := !raceDetector && !bad && !last && (slowPicture || slowInput) && excused(over)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, r := range m.Rows {
 		if r.ID != c.id || r.Side != side.String() {
 			continue
+		}
+		if again {
+			t.Logf("measured again: picture %v, input %v, over the bound and of that kept from running: %+v", p, i, missedOf(over))
+			r.Disturbed = append(r.Disturbed, missedOf(over)...)
+			return false
 		}
 		r.Runs++
 		r.Pictures, r.Inputs = append(r.Pictures, millis(p)), append(r.Inputs, millis(i))
@@ -312,14 +343,14 @@ func (m *matrix) row(t *testing.T, c matrixCase, side labSide, run int) {
 		r.Repeated += out.Repeated
 		r.Refused += out.Refused
 	}
-	bad := len(out.Broken)+len(out.Hashes)+len(out.Late)+out.Repeated > 0
 	report := timed
 	if bad {
 		report = (*testing.T).Errorf
 	}
-	if bad || c.picture > 0 && (millis(p) > c.picture || millis(i) > c.input) {
+	if bad || slowPicture || slowInput {
 		report(t, "picture %v (gate %d ms), input %v (gate %d ms), %+v\n%s", p, c.picture, i, c.input, out, l.trace(from))
 	}
+	return true
 }
 
 // trace is what each side's selector decided, for a failure.

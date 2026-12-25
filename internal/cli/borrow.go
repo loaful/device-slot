@@ -1234,6 +1234,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		STUNURI:          r.stunURI,
 		DisableSTUN:      r.noSTUN,
 		DirectTimeout:    r.directTimeout,
+		RelayAfter:       svc.relayAfter,
 		RelayDialTimeout: defaultBorrowDialTimeout,
 		LeaseDL:          leaseDL,
 		CtlDL:            ctlDL,

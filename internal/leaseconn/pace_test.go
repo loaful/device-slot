@@ -138,7 +138,7 @@ func TestAHeldBackWriterIsLetGo(t *testing.T) {
 				if (err == nil) != (name == "no route") {
 					t.Errorf("the write ended with %v", err)
 				}
-			case <-time.After(500 * time.Millisecond):
+			case <-time.After(hang): // it is held back for an hour
 				t.Error("the writer still waits")
 			}
 		})

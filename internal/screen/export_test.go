@@ -306,33 +306,16 @@ func (h *HostScreen) RunningForTest() bool {
 	return len(h.running) > 0
 }
 
-// ServerLogForTest is what the running captures have read of their servers'
-// output.
-func (h *HostScreen) ServerLogForTest() (lines []string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, c := range h.running {
-		if a, ok := c.(androidCapture); ok {
-			a.mu.Lock()
-			lines = append(lines, a.serverLog...)
-			a.mu.Unlock()
-		}
-	}
-	return lines
-}
-
-// LogScrcpyForTest makes the running scrcpy-server log line.
-func (f *FakeUpstreamForTest) LogScrcpyForTest(t *testing.T, line string) {
+// LastWordsForTest makes the running scrcpy-server's output end with line,
+// which is on its way only once the Host has ended the wrapper's input.
+func (f *FakeUpstreamForTest) LastWordsForTest(t *testing.T, line string) {
 	t.Helper()
 	f.inner.mu.Lock()
-	inst := f.inner.lastInst
-	f.inner.mu.Unlock()
-	if inst == nil {
-		t.Fatal("no scrcpy-server to log")
+	defer f.inner.mu.Unlock()
+	if f.inner.lastInst == nil {
+		t.Fatal("no scrcpy-server to say it")
 	}
-	if _, err := io.WriteString(inst.wrapperConn, line+"\n"); err != nil {
-		t.Fatal(err)
-	}
+	f.inner.lastInst.lastWords = line + "\n"
 }
 
 // CrashScrcpyForTest ends the running scrcpy-server the way a device-side
