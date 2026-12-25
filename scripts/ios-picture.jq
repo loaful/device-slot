@@ -27,7 +27,7 @@ def checks($picture): map(select(.picture == $picture)) as $all | ($all | map(.c
 | def every(f): ($c | length) > 0 and ($c | all(f));
 $whole[0] + {
 	recorder: "scripts/record-ios-picture.sh", recorded_at: $at, commit: $commit, runtime: $runtime, device_type: "iPhone 17 simulator",
-	definitions: ("drawn_fps: animation frames of the page that showed a new picture. mbit_per_s: the records of the screen that reached the page, so the picture and 5% of framing at most; link_mbit_per_s: all that the Host sent to the broker, in WebSocket, QUIC and record framing. "
+	definitions: ("drawn_fps: animation frames of the page that showed a new picture. mbit_per_s: the records of the screen that reached the page, headers included; link_mbit_per_s: all that the Host sent to the broker, in WebSocket, QUIC and record framing. "
 		+ "messages_per_s: what the broker forwarded, both ways. tap_ms: from the press on the page until the page shows its effect. fresh_shot_ok: screen shot after a tap on a still screen shows the screen after the tap. tcp_listeners: any network socket of the encoder. leaked_procs: encoders and WebDriverAgent after the lease. relay_400ms asks for 60 fps and 2 Mbit/s."),
 	sim_video: {lan: ($runs | sum("sim_video"; "lan")), relay_400ms: ($runs | sum("sim_video"; "relay_400ms")), checks: ($runs | checks("sim_video"))},
 	host_videotoolbox: {
