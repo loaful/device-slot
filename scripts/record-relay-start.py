@@ -16,7 +16,11 @@ of `borrow claim` on, whatever they are for, one in eight at random:
   silent     the socket opens, and then carries nothing either way
   cut        the connection ends during its TLS handshake
 A disturbed connection stays open until its client closes it, and then ends for
-the broker too. The row `cut` speaks real TLS to the path. For that its binaries
+the broker too. disturbed_connections counts them by what they asked for. A
+connection that is cut has not asked yet: there it counts whether the broker had
+paired the claim with the offer, before which the claim is made and after which
+the room; some of these are spare ones that nothing would have been asked on.
+The row `cut` speaks real TLS to the path. For that its binaries
 are built with one change, a certificate authority that they trust besides
 (--tls), and calm_ms_median is of the same binaries. slow_broker answers every
 request 11 s late, and gets every other one of them 11 s late as well.
@@ -25,7 +29,8 @@ After a start that failed, a second `borrow claim` of the same link from another
 state root shows whether the link was burnt: it gave no lease and gives none any
 more. leases_per_link counts the grants in the owner's audit log. requests are
 those that reached the end of the path, of both sides, from `borrow claim` to
-the lease.
+the lease. Medians and maxima are of the starts that did not fail; the time that
+95 of 100 stay within is of all of them, a failed one being over every time.
 
 The part `field` goes through the deployed broker with the phone on this machine,
 the versions in random order. There start_ms runs from the start of `borrow
@@ -64,7 +69,7 @@ class Line:
     def __init__(self, port, rtt_ms, fault="", tls=None):
         self.port, self.oneway, self.fault, self.tls = port, rtt_ms / 4000, fault, tls
         self.bad, self.t0, self.turn = False, 0, random.random() < 0.5
-        self.requests, self.faults, self.seen = {}, 0, {}
+        self.requests, self.faults, self.seen = {}, {}, {}
         self.tasks = set()
 
     async def start(self):
@@ -95,11 +100,11 @@ class Line:
             t.cancel()
         await asyncio.sleep(0)
 
-    def hit(self):
-        """Whether this connection is a disturbed one."""
+    def hit(self, what):
+        """Whether this connection, which is for what, is a disturbed one."""
         if not self.bad or random.randrange(ONE_IN):
             return False
-        self.faults += 1
+        self.faults[what] = self.faults.get(what, 0) + 1
         return True
 
     def step(self, name):
@@ -109,7 +114,7 @@ class Line:
     async def client_end(self, cr, cw):
         """The delay. With real TLS only the TCP connect has to be added."""
         ready = time.monotonic() + (2 if self.tls else 4) * self.oneway
-        cut = self.fault == "cut" and self.hit()
+        cut = self.fault == "cut" and self.hit("paired" if "claim_open" in self.seen else "unpaired")
         fr, fw = await asyncio.open_connection("127.0.0.1", self.far_port)
         try:
             if cut:  # the server's first flight never comes back
@@ -166,7 +171,7 @@ class Line:
         if self.bad:
             self.requests[what] = self.requests.get(what, 0) + 1
         self.step(what + "_asked")
-        fault = self.fault if self.fault in ("no-answer", "silent") and self.hit() else ""
+        fault = self.fault if self.fault in ("no-answer", "silent") and self.hit(what) else ""
         slow = self.fault == "slow" and self.bad
         self.turn = turn = not self.turn
         if slow and turn:
@@ -197,7 +202,6 @@ class Line:
     async def drain(self, r):
         while await r.read(65536):
             pass
-
     async def copy(self, r, w):
         while data := await r.read(65536):
             w.write(data)
@@ -314,18 +318,21 @@ STEPS = [  # of one start at a round trip of 400 ms, as the broker's end of the 
     ("host_room_asked", "the Host's first room request reaches the broker", lambda r: r["room-host_asked"][0]),
     ("room_open", "all six room sockets are open", lambda r: max(r["room-caller_open"] + r["room-host_open"])),
 ]
+COVERS = {"claim": ("claim", "unpaired"), "room": ("room-caller", "room-host", "paired")}
 median = lambda v: round(statistics.median(v), 1) if v else None
 now = lambda: datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def p95(v):
-    """The time that 95 of 100 stay within."""
-    return sorted(v)[-(-len(v) * 95 // 100) - 1] if v else None
+def p95(v, runs):
+    """The time that 95 of 100 runs stay within; v has those that did not fail.
+    With too many failures there is none, and a text is over every bound in jq."""
+    rank = -(-runs * 95 // 100)
+    return sorted(v)[rank - 1] if rank <= len(v) else "failed"
 
 
 def summary(rows, time_of="setup_ms"):
     ok = [r[time_of] for r in rows if time_of in r]
-    out = {"runs": len(rows), "failed": len(rows) - len(ok), time_of + "_median": median(ok), time_of + "_p95": p95(ok), time_of + "_max": max(ok, default=None)}
+    out = {"runs": len(rows), "failed": len(rows) - len(ok), time_of + "_median": median(ok), time_of + "_p95": p95(ok, len(rows)), time_of + "_max": max(ok, default=None)}
     if "requests" in rows[0]:
         out |= {"requests_median": statistics.median(r["requests"] for r in rows), "requests_max": max(r["requests"] for r in rows)}
     if errors := [r["failed"] for r in rows if "failed" in r]:
@@ -443,8 +450,12 @@ def record_bad(built, a):
         after = built.begin(["after"], 200, 10, 400, fault, tls=True)()["after"]
         before = built.begin(["before"], 30, 10, 400, fault, tls=True)()["before"]
         all_rows += after
-        bad.append({"id": fault, "covers": ["claim", "room"], "one_in": ONE_IN, "rtt_ms": 400, "calm_ms_median": summary(calm)["setup_ms_median"],
-                    "calm_requests_median": summary(calm)["requests_median"], "disturbed_connections": sum(r["faults"] for r in after),
+        hits = {}
+        for what, n in (x for r in after for x in r["faults"].items()):
+            hits[what] = hits.get(what, 0) + n
+        covers = [part for part, whats in COVERS.items() if any(hits.get(w) for w in whats)]
+        bad.append({"id": fault, "covers": covers, "one_in": ONE_IN, "rtt_ms": 400, "calm_ms_median": summary(calm)["setup_ms_median"],
+                    "calm_requests_median": summary(calm)["requests_median"], "disturbed_connections": hits,
                     "after": summary(after), "before": summary(before) | links(before)})
         print(fault, bad[-1]["after"], file=sys.stderr)
     return lambda out: out.update(bad=bad, claim=links(all_rows))
@@ -483,9 +494,14 @@ async def probe_line(url):
     return {k: v if isinstance(v, float) else None for k, v in zip(("small_ms", "large_ms"), got)}
 
 
-async def field_start(binary, sides, base, url, serial):
-    """One start through the deployed broker. Nothing of the broker's or the
-    phone's name gets into the result."""
+async def until(ends, what, limit):
+    """Waits for what, limit seconds at most and not after ends."""
+    return await asyncio.wait_for(what, max(0, min(limit, ends - asyncio.get_running_loop().time())))
+
+
+async def field_start(binary, sides, base, url, serial, limit=200):
+    """One start through the deployed broker, over within limit seconds. Nothing
+    of the broker's or the phone's name gets into the result."""
     hide = [url, urllib.parse.urlsplit(url).hostname, serial]
     out, envs = {"load": round(os.getloadavg()[0], 1)}, []
     for side, env in sides.items():
@@ -495,45 +511,52 @@ async def field_start(binary, sides, base, url, serial):
         with open(os.open(d + "/lend/config.json", os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
             json.dump({"version": 1, "brokers": [url], "transport": "relay"}, f)
         envs.append(env | {"DEVICE_SLOT_STATE_DIR": d})
-    own, worker, claim = base + "/owner", None, None
+    own, worker, claim, offer, t0 = base + "/owner", None, None, None, None
+    ends = asyncio.get_running_loop().time() + limit - 12  # the rest is for ending what still runs
     try:
         offer = await asyncio.create_subprocess_exec(binary, "--json", "lend", "offer", "--platform", "android", "--kind", "physical", "--device", serial, "--rights", "debug",
                                                      env=envs[0], stdout=PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
-        offered = json.loads((await asyncio.wait_for(offer.communicate(), 60))[0])
+        offered = json.loads((await until(ends, offer.communicate(), 60))[0])
         if not offered["ok"]:
             raise RuntimeError("offer: " + str(offered["error"]))
         with open(own + "/leases/" + serial + ".json") as f:
             worker = json.load(f).get("pid")
-        out["line"], _ = await asyncio.gather(probe_line(url), asyncio.sleep(1))
+        out["line"], _ = await until(ends, asyncio.gather(probe_line(url), asyncio.sleep(1)), 12)
         t0 = time.monotonic()
         claim = await asyncio.create_subprocess_exec(binary, "borrow", "claim", "--transport", "relay", "--", "adb", "shell", "getprop", "ro.build.version.sdk",
                                                      env=envs[1], stdin=PIPE, stdout=PIPE, stderr=PIPE, start_new_session=True)
         claim.stdin.write((offered["data"]["claim_url"] + "\n").encode())
         claim.stdin.close()
         said = asyncio.ensure_future(claim.stderr.read())
-        line = (await asyncio.wait_for(claim.stdout.readline(), 90)).decode().strip()
+        line = (await until(ends, claim.stdout.readline(), 90)).decode().strip()
         took = time.monotonic() - t0
-        await asyncio.wait_for(claim.wait(), 30)
-        if not line.isdigit():
-            raise RuntimeError("after %d ms, exit %s: %s" % (took * 1000, claim.returncode, (line + (await claim.stdout.read()).decode() + (await said).decode())[-300:]))
+        await until(ends, claim.wait(), 30)
+        end = {}
         for _ in range(100):
             if os.path.exists(own + "/lend/history.jsonl"):
+                with open(own + "/lend/history.jsonl") as f:
+                    end = json.loads(f.read().splitlines()[-1])
                 break
-            await asyncio.sleep(0.05)
-        with open(own + "/lend/history.jsonl") as f:
-            end = json.loads(f.read().splitlines()[-1])
+            await until(ends, asyncio.sleep(0.05), 1)
+        if report := end.get("caller_attribution"):
+            out["steps"] = {"negotiate_ms": report.get("negotiate_ms")} | (report.get("phases") or {})
+        if claim.returncode or not line.isdigit():
+            rest = await until(ends, asyncio.gather(claim.stdout.read(), said), 5)
+            raise RuntimeError("exit %s: %s" % (claim.returncode, (line + b"".join(rest).decode())[-300:]))
         if end.get("path") != "relay":
             raise RuntimeError("the path was " + str(end.get("path")))
-        report = end.get("caller_attribution") or {}
-        out |= {"start_ms": round(took * 1000, 1), "steps": {"negotiate_ms": report.get("negotiate_ms")} | (report.get("phases") or {})}
-    except (RuntimeError, ValueError, KeyError, TypeError, OSError, asyncio.TimeoutError) as err:
+        out["start_ms"] = round(took * 1000, 1)
+    except (RuntimeError, ValueError, KeyError, TypeError, IndexError, OSError, asyncio.TimeoutError) as err:
         out["failed"] = repr(err)[:400]
+        if t0:
+            out["failed_ms"] = round((time.monotonic() - t0) * 1000, 1)
         for h in hide:
             out["failed"] = out["failed"].replace(h, "<hidden>")
     finally:
-        if claim and claim.returncode is None:
-            claim.kill()
-            await claim.wait()
+        for p in (offer, claim):
+            if p and p.returncode is None:
+                p.kill()
+                await p.wait()
         for i in range(200):
             if not worker:
                 break
@@ -563,7 +586,8 @@ async def rehearse(a):
 
 
 def record_field(built, a):
-    """At most a.minutes of the phone; what is missing then is not recorded."""
+    """No start begins after a.minutes, and none lasts over a.minutes + 2; what is
+    missing then is not recorded."""
     with open(os.path.expanduser("~/.device-slot/lend/config.json")) as f:
         url = json.load(f)["brokers"][0]
     phones = [l.split()[0] for l in subprocess.run(["adb", "devices"], check=True, stdout=subprocess.PIPE, text=True).stdout.splitlines()[1:]
@@ -578,14 +602,14 @@ def record_field(built, a):
         for v in order:
             if time.monotonic() > end:
                 break
-            rows.append({"version": v, "at_s": round(time.monotonic() - end + a.minutes * 60, 1)} | asyncio.run(field_start(built.dir + "/" + v, {"owner": dict(os.environ), "caller": dict(os.environ)}, base, url, phones[0])))
+            rows.append({"version": v, "at_s": round(time.monotonic() - end + a.minutes * 60, 1)} | asyncio.run(field_start(built.dir + "/" + v, {"owner": dict(os.environ), "caller": dict(os.environ)}, base, url, phones[0], end + 120 - time.monotonic())))
             print(json.dumps(rows[-1]), file=sys.stderr, flush=True)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     field = {"broker": "deployed", "command": "adb shell getprop ro.build.version.sdk"}
     for v in ("before", "after"):
         mine = [r for r in rows if r["version"] == v]
-        steps = [r["steps"] for r in mine if "steps" in r]
+        steps = [r["steps"] for r in mine if "steps" in r and "start_ms" in r]
         field[v] = summary(mine, "start_ms") | {"steps_ms_median": {k: median([s[k] for s in steps if s.get(k) is not None]) for k in (steps[0] if steps else {})}}
     asked = [r["line"] for r in rows if "line" in r]
     field["line"] = {"what": "one round trip on a fresh connection just before each start, with a request of 1000 and one of 2000 bytes; null is none within 10 s"}
