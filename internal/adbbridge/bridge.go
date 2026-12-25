@@ -43,7 +43,7 @@ type Config struct {
 	// ExpectedUpstreamTransportID optionally pins every host-side ADB transport
 	// selection to the exact upstream transport_id observed at approval time so
 	// a disconnect/reconnect on the same serial is rejected fail-closed (S2-9).
-	// Zero preserves legacy serial-only selection.
+	// Zero selects by serial alone.
 	ExpectedUpstreamTransportID uint64
 	// DevToolsInspector optionally overrides /proc inspection in tests.
 	DevToolsInspector DevToolsInspector

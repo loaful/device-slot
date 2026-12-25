@@ -31,7 +31,7 @@ import (
 const (
 	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the lend
 	// bootstrap and post-Accept signaling channel.
-	LendALPN = "device-slot-lend/8"
+	LendALPN = "device-slot-lend/9"
 
 	defaultHandshakeTimeout        = 10 * time.Second
 	defaultAcceptTimeout           = 10 * time.Second
@@ -146,7 +146,7 @@ func verifyPinnedConnectionState(cs tls.ConnectionState, alpns []string, expecte
 
 // CallerServerTLSConfig builds the Caller's TLS 1.3 server config presenting a
 // self-signed cert for C and pinning the Provider's exact client key P=pub(I),
-// with exact ALPN device-slot-lend/8, no resumption, no 0-RTT, and no Web PKI.
+// with exact ALPN device-slot-lend/9, no resumption, no 0-RTT, and no Web PKI.
 func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	return pinnedServerTLSConfig([]string{LendALPN}, callerPriv, expectedRecipientPub, now)
 }
@@ -181,7 +181,7 @@ func pinnedServerTLSConfig(alpns []string, priv ed25519.PrivateKey, expectedClie
 
 // ProviderClientTLSConfig builds the Provider's TLS 1.3 client config
 // presenting a self-signed cert for P=pub(I) and pinning the Caller's exact
-// server key C, with exact ALPN device-slot-lend/8, no resumption, no 0-RTT,
+// server key C, with exact ALPN device-slot-lend/9, no resumption, no 0-RTT,
 // and no Web PKI fallback.
 func ProviderClientTLSConfig(recipientPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	return pinnedClientTLSConfig([]string{LendALPN}, recipientPriv, expectedCallerPub, now)
@@ -488,8 +488,8 @@ type BootstrapResult struct {
 	// nobody else.
 	Secret []byte
 
-	// begun is the lease's transport when it began beside the Grant
-	// (ClaimRelayALPN). Negotiate takes it over.
+	// begun is the lease's transport when it began beside the Grant. Negotiate
+	// takes it over.
 	begun Lease
 }
 
@@ -670,7 +670,7 @@ func runProviderDecision(
 			if denyReason != "" && IsClosedDenyReason(denyReason) {
 				return nil, envelope.New(envelope.CodeInternal, "invalid structured lend deny decision")
 			}
-			// Never transmit arbitrary free text on lend/8 Deny frames.
+			// Never transmit arbitrary free text on lend/9 Deny frames.
 			denyCode = envelope.CodeLeaseNotApproved
 			denyReason = ""
 		case envelope.CodeCapabilityUnsupported:
@@ -843,7 +843,7 @@ func runProviderDecision(
 		rollback()
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller Accept digest or binding mismatch; lease rolled back")
 	}
-	secret, err := leaseSecret(tlsConn, decision.Grant.Ticket)
+	secret, err := leaseSecret(tlsConn)
 	if err != nil {
 		rollback()
 		return nil, err
@@ -1328,7 +1328,7 @@ func (o *CallerOffer) ServeBootstrapConnWithSignaling(ctx context.Context, conn 
 		if claimed, alreadyConsumed := o.claimAccept(); !claimed {
 			return nil, alreadyConsumed, envelope.New(envelope.CodeSuperseded, "lend invitation rid already accepting or consumed")
 		}
-		secret, err := leaseSecret(tlsConn, g.Ticket)
+		secret, err := leaseSecret(tlsConn)
 		if err != nil {
 			o.releaseAccept()
 			return nil, false, err

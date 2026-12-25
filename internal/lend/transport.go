@@ -350,26 +350,18 @@ func (s *SignalingConn) RID() string {
 	return s.rid
 }
 
-// These labels name the export of the Grant exchange's TLS session that is the
-// lease secret: of the ticket, or on a ClaimRelayALPN session, where it is
-// needed before the ticket, of the session alone. That grants one lease at
-// most, and the lease's Hello binds the ticket.
-const (
-	leaseSecretLabel      = "EXPORTER-device-slot-lease-secret"
-	claimRelaySecretLabel = "EXPORTER-device-slot-claim-relay-secret"
-)
+// leaseSecretLabel names the export of the Grant exchange's TLS session that is
+// the lease secret.
+const leaseSecretLabel = "EXPORTER-device-slot-lease-secret/2"
 
-// leaseSecret derives the secret of the lease tk grants from the Grant
-// exchange itself, which only the two sides of that exchange can do. The keys
-// of the lease's route frames and its room at the broker come from it.
-func leaseSecret(conn *tls.Conn, tk *tunnel.Ticket) ([]byte, error) {
+// leaseSecret derives the lease secret from the Grant exchange itself, which
+// only the two sides of that exchange can do. The keys of the lease's route
+// frames and its room at the broker come from it. It is of the session alone,
+// because a lease may begin before its ticket is there: a session grants one
+// lease at most, and the lease's Hello binds the ticket.
+func leaseSecret(conn *tls.Conn) ([]byte, error) {
 	cs := conn.ConnectionState()
-	label, about := claimRelaySecretLabel, []byte(nil)
-	if cs.NegotiatedProtocol != ClaimRelayALPN {
-		digest := tunnel.TicketDigest(tk)
-		label, about = leaseSecretLabel, digest[:]
-	}
-	secret, err := cs.ExportKeyingMaterial(label, about, 32)
+	secret, err := cs.ExportKeyingMaterial(leaseSecretLabel, nil, 32)
 	if err != nil {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "lend TLS session cannot export the lease secret")
 	}
@@ -725,8 +717,8 @@ type LeaseOpener func(LeaseConfig) (Lease, error)
 
 // RelayOpener makes ready to open one lease whose room is at broker: it
 // connects there and asks for nothing yet. drop closes what the lease did not
-// take. Only a lease that begins over the relay for certain may have it, so
-// that none that is found direct leaves a connection at the broker.
+// take. A lease that does not begin over the relay for certain drops it at
+// once, so that none that is found direct leaves a connection at the broker.
 type RelayOpener func(broker string) (open LeaseOpener, drop func())
 
 // --- TLS 1.3 pinning of a lease's QUIC connections (reusing bootstrap.go helpers, spec §2) ---

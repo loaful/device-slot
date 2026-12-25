@@ -56,10 +56,6 @@ type rpcResponse struct {
 	Targets      []adbbridge.DevToolsTarget `json:"targets,omitempty"`
 	Allowed      bool                       `json:"allowed,omitempty"`
 	ScreenRights string                     `json:"screen_rights,omitempty"`
-
-	// What open_screen asked for the relay, from a Host that knows it.
-	RelayMaxFPS       int `json:"relay_max_fps,omitempty"`
-	RelayVideoBitRate int `json:"relay_video_bit_rate,omitempty"`
 }
 
 // HostSessionOptions configures ServeHostSession.
@@ -543,7 +539,7 @@ func handleHostOpenScreen(h *HostSession, ctx context.Context, st tunnel.Stream,
 		replyRPCErr(st, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", h.bridge.LeaseInfo().Serial))
 		return
 	}
-	if err := writeRPC(st, rpcResponse{OK: true, ScreenRights: h.screenRights, RelayMaxFPS: req.RelayMaxFPS, RelayVideoBitRate: req.RelayVideoBitRate}); err != nil {
+	if err := writeRPC(st, rpcResponse{OK: true, ScreenRights: h.screenRights}); err != nil {
 		return
 	}
 	_ = h.screen.Serve(ctx, &tunnel.ScreenLane{
@@ -973,7 +969,6 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 	if err != nil {
 		return nil, err
 	}
-	req.RelayMaxFPS, req.RelayVideoBitRate = resp.RelayMaxFPS, resp.RelayVideoBitRate
 	lane := &tunnel.ScreenLane{Control: st, Link: r.transport, Rights: resp.ScreenRights, Asked: req}
 	r.screen.Set(lane)
 	return lane, nil

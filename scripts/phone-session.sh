@@ -9,7 +9,7 @@
 #   phone-session.sh all       check, relay and field: about 40 minutes
 #   phone-session.sh relay     scripts/record-relay-picture-phone.py
 #   phone-session.sh field     scripts/record-field.py
-#   phone-session.sh field:picture-relay,old-host     some rows again (relay: the same way), for
+#   phone-session.sh field:picture-relay,relay-start  some rows again (relay: the same way), for
 #                              one that says it is spoiled by the load of this Mac, whatever it shows
 #
 # WORK        a scratch folder (default /tmp/agent-scratch/ds-phone-session)

@@ -245,16 +245,15 @@ class Bench(setup.Bench):
             await p.wait()
 
     async def lease(self, version, rtt_ms, fault):
-        """One start. version is a binary, or owner+caller."""
-        owner, _, caller = version.partition("+")
-        owner, caller = self.binaries[owner], self.binaries[caller or owner]
+        """One start, both sides of the same build."""
+        binary = self.binaries[version]
         line = await Line(self.brokers["broker"][1], rtt_ms, fault, self.tls).start()
         envs = [await self.state(s, line.url) for s in ("owner", "caller")]
         own = envs[0]["DEVICE_SLOT_STATE_DIR"]
         out = {"version": version, "rtt_ms": rtt_ms, "fault": fault}
         worker = claim = again = None
         try:
-            offer = await asyncio.create_subprocess_exec(owner, "--json", "lend", "offer", "--platform", "android", "--kind", "physical", "--rights", "debug", env=envs[0],
+            offer = await asyncio.create_subprocess_exec(binary, "--json", "lend", "offer", "--platform", "android", "--kind", "physical", "--rights", "debug", env=envs[0],
                                                          stdout=PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
             offered = json.loads((await asyncio.wait_for(offer.communicate(), 30))[0])
             link = offered["data"]["claim_url"]
@@ -262,13 +261,13 @@ class Bench(setup.Bench):
                 worker = json.load(f).get("pid")
             await asyncio.sleep(max(0.3, 6 * line.oneway))  # the offer waits at the broker
             line.bad, line.t0 = True, time.monotonic()
-            claim, held = await self.claim(caller, envs[1], link, 90)
+            claim, held = await self.claim(binary, envs[1], link, 90)
             took = time.monotonic() - line.t0
             out |= {"requests": sum(line.requests.values()), "faults": line.faults, "asked": line.requests, "steps": line.seen}
             line.bad = False
             if held and held["ok"] and held["data"].get("path") == "relay":
                 out["setup_ms"] = round(took * 1000, 1)
-                rel = await asyncio.create_subprocess_exec(caller, "--json", "borrow", "release", "--lease", held["data"]["device_slot_lease"], env=envs[1],
+                rel = await asyncio.create_subprocess_exec(binary, "--json", "borrow", "release", "--lease", held["data"]["device_slot_lease"], env=envs[1],
                                                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                 await asyncio.wait_for(rel.wait(), 20)
                 await asyncio.wait_for(claim.wait(), 20)
@@ -277,7 +276,7 @@ class Bench(setup.Bench):
                 out["failed_ms"] = round(took * 1000, 1)
                 await self.end(claim)
                 await asyncio.sleep(3)
-                again, held = await self.claim(caller, await self.state("again", line.url), link, 40)
+                again, held = await self.claim(binary, await self.state("again", line.url), link, 40)
                 out["burnt"] = not (held and held["ok"])
             with open(own + "/audit.jsonl") as f:
                 out["leases"] = f.read().count('"lend_granted"')
@@ -300,7 +299,7 @@ class Bench(setup.Bench):
 
 async def starts(a):
     bench = await Bench().start(dict(b.split("=", 1) for b in a.bin), a.broker, a.tls)
-    names = a.pair or list(bench.binaries)
+    names = list(bench.binaries)
     try:
         for i in range(a.runs):
             for v in names[i % len(names):] + names[: i % len(names)]:
@@ -310,7 +309,7 @@ async def starts(a):
 
 
 FILE = ROOT + "/docs/evidence/relay-start.json"
-REVS = {"before": "v2.4.0", "v230": "v2.3.0"}
+REVS = {"before": "v2.4.0"}
 STEPS = [  # of one start at a round trip of 400 ms, as the broker's end of the path sees it
     ("claim_asked", "the claim's request reaches the broker", lambda r: r["claim_asked"][0]),
     ("claim_open", "the broker has paired it with the offer", lambda r: r["claim_open"][0]),
@@ -396,12 +395,10 @@ class Built:
         return new + ".json"
 
     def begin(self, names, runs, benches, rtt, fault="", tls=False):
-        """Runs that many starts of each, or of each owner+caller, in turn; the result has them all."""
+        """Runs that many starts of each in turn; the result has them all."""
         cmd = [sys.executable, "-I", os.path.abspath(__file__), "starts", "--broker", self.dir + "/before", "--rtt", str(rtt), "--fault", fault]
-        for v in {x for n in names for x in n.split("+")}:
+        for v in names:
             cmd += ["--bin", "%s=%s/%s" % (v, self.dir, v + "-tls" if tls else v)]
-        for n in names:
-            cmd += ["--pair", n]
         if tls:
             certificate(self.dir)
             cmd += ["--tls", self.dir]
@@ -466,13 +463,6 @@ def record_slow(built, a):
     waits = [built.begin([v], n, n, 100, "slow") for v, n in (("after", 12), ("before", 4))]
     after, before = waits[0]()["after"], waits[1]()["before"]
     return lambda out: out.update(slow_broker={"answer_ms": SLOW_S * 1000, "rtt_ms": 100} | summary(after) | {"before": summary(before)})
-
-
-def record_mixed(built, a):
-    pairs = [x + "+" + y for v in ("before", "v230") for x, y in ((v, "after"), ("after", v))]
-    rows = built.begin(pairs, 10, 5, 100)()
-    name = lambda v: REVS.get(v, "after")
-    return lambda out: out.update(mixed=[{"owner": name(p.split("+")[0]), "caller": name(p.split("+")[1]), "rtt_ms": 100} | summary(rs) for p, rs in rows.items()])
 
 
 async def probe_line(url):
@@ -623,7 +613,7 @@ def record_field(built, a):
     return lambda out: out.update(field=field | {"starts": rows})
 
 
-PARTS = {"calm": record_calm, "bad": record_bad, "slow": record_slow, "mixed": record_mixed, "field": record_field}
+PARTS = {"calm": record_calm, "bad": record_bad, "slow": record_slow, "field": record_field}
 
 
 def record(a):
@@ -666,7 +656,6 @@ def main():
     s = sub.add_parser("starts")
     s.add_argument("--bin", action="append", required=True, help="version=path")
     s.add_argument("--broker", required=True, help="the binary that serves the broker")
-    s.add_argument("--pair", action="append", help="version, or owner+caller")
     s.add_argument("--rtt", type=int, default=400)
     s.add_argument("--runs", type=int, default=5)
     s.add_argument("--fault", default="", choices=["", "no-answer", "silent", "cut", "slow"])

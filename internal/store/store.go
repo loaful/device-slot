@@ -6,7 +6,6 @@ package store
 import (
 	"bytes"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -178,25 +177,6 @@ func RevSocketDir(stateDir string) string { return filepath.Join(stateDir, "rev"
 //
 //go:noinline
 func ControlSocketDir(stateDir string) string { return filepath.Join(stateDir, "ctl") }
-
-// LeaseControlSocket returns the legacy pre-v0.7.1 direct control socket path
-// <stateDir>/ctl/<leaseID>.sock. Active control servers now bind short
-// `/tmp/ds-ctl-<rand>/c.sock` sockets indexed by LeaseControlPointerFile.
-//
-//go:noinline
-func LeaseControlSocket(stateDir, leaseID string) string {
-	return filepath.Join(ControlSocketDir(stateDir), leaseID+".sock")
-}
-
-// RIDReopenSocket returns the legacy pre-v0.7.1 direct reopen socket path
-// <stateDir>/ctl/r-<22-char-base64url>. Active RID reopen servers now bind
-// short `/tmp/ds-ctl-<rand>/c.sock` sockets indexed by RIDReopenPointerFile.
-func RIDReopenSocket(stateDir, rid string) string {
-	if raw, err := hex.DecodeString(rid); err == nil && len(raw) == 16 {
-		return filepath.Join(ControlSocketDir(stateDir), "r-"+base64.RawURLEncoding.EncodeToString(raw))
-	}
-	return filepath.Join(ControlSocketDir(stateDir), "r-"+rid)
-}
 
 // LeaseFile returns <stateDir>/leases/<serial>.json.
 //
@@ -808,16 +788,8 @@ func reapOrphanControlSockets(stateDir string, liveIDs map[string]bool) {
 		if e.Type()&os.ModeSymlink != 0 || e.IsDir() {
 			continue
 		}
-		var leaseID string
-		switch {
-		case strings.HasSuffix(name, ".json"):
-			leaseID = strings.TrimSuffix(name, ".json")
-		case strings.HasSuffix(name, ".sock"):
-			leaseID = strings.TrimSuffix(name, ".sock")
-		default:
-			continue
-		}
-		if !strings.HasPrefix(leaseID, "sl-") || sanitize.Check(sanitize.ID, leaseID) != "" {
+		leaseID, ok := strings.CutSuffix(name, ".json")
+		if !ok || !strings.HasPrefix(leaseID, "sl-") || sanitize.Check(sanitize.ID, leaseID) != "" {
 			continue
 		}
 		if liveIDs[leaseID] {

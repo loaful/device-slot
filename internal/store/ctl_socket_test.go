@@ -364,34 +364,4 @@ func TestControlPointerStaleCleanupSymlinkDirAndCrossLeaseProtection(t *testing.
 	if _, err := os.Lstat(BorrowControlPointerFile(stateDir, liveID)); err != nil {
 		t.Fatalf("live bctl pointer was swept: %v", err)
 	}
-
-	// Case F: Legacy pre-v0.7.1 direct .sock fallback works ONLY when .json does not exist.
-	shortState, err := os.MkdirTemp("/tmp", "ds-leg-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(shortState) })
-	legCtlDir := ControlSocketDir(shortState)
-	if err := os.MkdirAll(legCtlDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	legID := "sl-legacy0000000001"
-	legSock := LeaseControlSocket(shortState, legID)
-	legLn, err := net.Listen("unix", legSock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chmod(legSock, 0o600)
-	t.Cleanup(func() { _ = legLn.Close() })
-	gotLeg, err := ResolveLeaseControlSocket(shortState, legID)
-	if err != nil || gotLeg != legSock {
-		t.Fatalf("legacy fallback ResolveLeaseControlSocket = (%q, %v), want (%q, nil)", gotLeg, err, legSock)
-	}
-	// If a spoofed .json pointer exists alongside legacy .sock, NEVER fall back!
-	if err := WriteControlPointerAtomic(legCtlDir, legID+".json", ControlPointer{Socket: sentinel, LeaseID: legID}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ResolveLeaseControlSocket(shortState, legID); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
-		t.Fatalf("spoofed .json fell back to legacy .sock! err=%v", err)
-	}
 }

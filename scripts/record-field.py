@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Records leases between two Macs with a real phone: `field` of docs/evidence/final-run.json.
 
-    old-host             the released build lends, the new one borrows
-    old-caller           the new build lends, the released one borrows
     picture-relay        the picture and commands over the deployed broker
     picture-direct       the same over the local network
     relay-start          from `borrow claim` to a lease that can be used, over the deployed broker
 
-The other Mac lends and this one borrows.
+The other Mac lends and this one borrows, both with the same build: the new one
+and the released one in turn.
 
     PHONE_HOST=<ssh target> PHONE_SERIAL=<its phone> PHONE_BROKER=<broker url> \\
         scripts/record-field.py --old <released device-slot> --new bin/device-slot [--rows ...] [--record]
@@ -46,23 +45,19 @@ from pathlib import Path
 HERE = Path(__file__).resolve()
 EVIDENCE = HERE.parent.parent / "docs/evidence/final-run.json"
 SLOW_START_MS = 1500  # so much after the fastest start of the row, a start is one of the slow ones
-# Each row's (lending build, borrowing build, --transport, seconds to watch) in
-# turn, and how often the turns go round.
+# Each row's (build of both sides, --transport, seconds to watch) in turn, and
+# how often the turns go round.
 ROWS = {
-    "old-host": ([("old", "new", "auto", 12), ("old", "new", "relay", 12)], 2),
-    "old-caller": ([("new", "old", "auto", 12), ("new", "old", "relay", 12)], 2),
-    "picture-relay": ([("new", "new", "relay", 15), ("old", "old", "relay", 15)], 3),
-    "picture-direct": ([("new", "new", "direct", 15), ("old", "old", "direct", 15)], 3),
-    "relay-start": ([("new", "new", "relay", 0), ("old", "old", "relay", 0)], 20),
+    "picture-relay": ([("new", "relay", 15), ("old", "relay", 15)], 3),
+    "picture-direct": ([("new", "direct", 15), ("old", "direct", 15)], 3),
+    "relay-start": ([("new", "relay", 0), ("old", "relay", 0)], 20),
 }
 GATES = {
-    "old-host": "every lease starts, shows the picture, answers and carries every command and upload",
-    "old-caller": "every lease starts, shows the picture, answers and carries every command and upload",
     "picture-relay": "at least 95 % of the pictures a second of the released build in the same session, nothing broken",
     "picture-direct": "at least 95 % of the pictures a second of the released build in the same session, nothing broken",
     "relay-start": "the median start is at most 5 % later than that of the released build in the same session, every lease starts",
 }
-RELEASED = "v2.3.0"
+RELEASED = "v2.4.0"
 LIMIT_MIN = 33  # then the session ends as after an error
 HELLO, VIDEO, ACK, CONTROL, END = 1, 2, 4, 5, 6
 
@@ -371,12 +366,12 @@ def lent(host):
 
 
 def lease(host, builds, state, broker, turn):
-    lends, borrows, transport, watch = turn
-    session, offer = lend(host, lends, broker, transport)
+    build, transport, watch = turn
+    session, offer = lend(host, build, broker, transport)
     try:
         if not offer["ok"]:
             return {"failed": "offer: " + offer["error"]["code"]}
-        got = borrow({"url": offer["data"]["claim_url"], "broker": broker, "binary": builds[borrows], "state": state, "transport": transport, "watch": watch})
+        got = borrow({"url": offer["data"]["claim_url"], "broker": broker, "binary": builds[build], "state": state, "transport": transport, "watch": watch})
         host.idle()
         return dict(got, route=lent(host))
     finally:
@@ -484,15 +479,15 @@ def main():
                 for turn in turns * (args.rounds or rounds):
                     for _ in range(2):  # one more try for a lease that did not start; the first stays on the record
                         got = {"failed": "the session ended"}
-                        released = turn[0] == turn[1] == "old"
+                        released = turn[0] == "old"
                         try:
                             got = lease(host, builds, str(scratch), broker, turn)
                         finally:
-                            print(f"{row} {turn[0]}>{turn[1]} {turn[2]}: {got}", file=sys.stderr, flush=True)
+                            print(f"{row} {turn[0]} {turn[1]}: {got}", file=sys.stderr, flush=True)
                             if "failed" in got:
                                 failures.append(("released build: " if released else "") + got["failed"])
                             else:
-                                (before if released else runs).append(dict(got, transport=turn[2], load=round(os.getloadavg()[0], 1)))
+                                (before if released else runs).append(dict(got, transport=turn[1], load=round(os.getloadavg()[0], 1)))
                         if "failed" not in got:
                             break
             finally:  # a row that was cut short is on the record too

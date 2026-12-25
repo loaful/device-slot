@@ -44,8 +44,7 @@ type ScreenOpenRequest struct {
 	MaxFPS       int
 	VideoBitRate int
 	// RelayMaxFPS and RelayVideoBitRate replace the defaults of the relay and
-	// of TURN, up to their ceilings. A direct picture does not follow them,
-	// and a Host up to v2.3 does not know them.
+	// of TURN, up to their ceilings. A direct picture does not follow them.
 	RelayMaxFPS       int
 	RelayVideoBitRate int
 }
@@ -66,8 +65,7 @@ type ScreenLane struct {
 	Control Stream
 	Link    ScreenLink
 	Rights  string
-	// Asked is what the Caller asked for, before the ceilings of the path; on
-	// the Caller's side, as far as the Host knows it.
+	// Asked is what the Caller asked for, before the ceilings of the path.
 	Asked ScreenOpenRequest
 
 	txBytes, rxBytes, txFrames, rxFrames atomic.Uint64

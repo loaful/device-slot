@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	// ProtocolVersion is the v8 click-to-lend bootstrap + post-Accept signaling
-	// wire protocol version (v1.0.0, ALPN device-slot-lend/8).
-	ProtocolVersion = 8
+	// ProtocolVersion is the click-to-lend bootstrap + post-Accept signaling
+	// wire protocol version (ALPN device-slot-lend/9).
+	ProtocolVersion = 9
 	// RightsVersion is the versioned rights schema carried in Request, Grant, and Ticket.
 	RightsVersion uint32 = tunnel.LendRightsVersion
 
@@ -246,7 +246,7 @@ func IsClosedDenyReason(reason string) bool {
 	}
 }
 
-// validateWireDeny strictly validates a (Code, Reason) pair on a lend/8 wire
+// validateWireDeny strictly validates a (Code, Reason) pair on a lend/9 wire
 // Deny frame and returns its normalized wire fields plus a locally authored
 // envelope error (never echoing peer-supplied text). Any unrecognized code,
 // free-text reason, or mismatched (Code, Reason) pair fails closed.

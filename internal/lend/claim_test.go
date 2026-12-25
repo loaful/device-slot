@@ -232,7 +232,7 @@ func TestClaimRequestMatchesOnlyItsFrozenOffer(t *testing.T) {
 	}
 }
 
-// claimPair runs both sides of device-slot-claim/2 over a loopback pair.
+// claimPair runs both sides of device-slot-claim/3 over a loopback pair.
 func claimPair(t *testing.T, sec *lend.OfferSecret, o lend.ClaimOffer, cr lend.ClaimRequest,
 	picker func(context.Context, lend.ClaimRequest) (lend.ProviderDecision, error),
 ) (*lend.BootstrapResult, error, *lend.BootstrapResult, error) {
@@ -273,9 +273,10 @@ func grantPicker(t *testing.T, spec lend.GrantSpec) func(context.Context, lend.C
 	}
 }
 
-func claimSpec(terms lend.OfferTerms) lend.GrantSpec {
+func claimSpec(sec *lend.OfferSecret, terms lend.OfferTerms) lend.GrantSpec {
 	return lend.GrantSpec{
-		Serial: "PIXEL9PRO001", LeaseID: "lease-claim-1", Fence: 7,
+		HostKey: sec.OfferPriv,
+		Serial:  "PIXEL9PRO001", LeaseID: "lease-claim-1", Fence: 7,
 		Platform: terms.Platform, DeviceKind: terms.DeviceKind, Rights: terms.Rights, TTL: terms.TTL,
 	}
 }
@@ -290,7 +291,7 @@ func TestClaimBootstrapGrantsTheFrozenOffer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ores, oerr, cres, cerr := claimPair(t, sec, o, cr, grantPicker(t, claimSpec(androidInteract)))
+	ores, oerr, cres, cerr := claimPair(t, sec, o, cr, grantPicker(t, claimSpec(sec, androidInteract)))
 	if oerr != nil || cerr != nil {
 		t.Fatalf("offer err %v, claim err %v", oerr, cerr)
 	}
@@ -422,10 +423,10 @@ func TestClaimGrantRefusesTermsOtherThanTheOffer(t *testing.T) {
 	sec := newTestOffer(t, "https://relay.example.com/slot", androidInteract)
 	cr, _, _ := lend.NewClaimRequest(sec.Offer, lend.TransportAuto, true, time.Now())
 	for name, spec := range map[string]lend.GrantSpec{
-		"narrower rights": func() lend.GrantSpec { s := claimSpec(androidInteract); s.Rights = lend.RightsView; return s }(),
-		"shorter ttl":     func() lend.GrantSpec { s := claimSpec(androidInteract); s.TTL = time.Minute; return s }(),
+		"narrower rights": func() lend.GrantSpec { s := claimSpec(sec, androidInteract); s.Rights = lend.RightsView; return s }(),
+		"shorter ttl":     func() lend.GrantSpec { s := claimSpec(sec, androidInteract); s.TTL = time.Minute; return s }(),
 		"other kind": func() lend.GrantSpec {
-			s := claimSpec(androidInteract)
+			s := claimSpec(sec, androidInteract)
 			s.DeviceKind = tunnel.DeviceKindEmulator
 			return s
 		}(),
@@ -435,7 +436,7 @@ func TestClaimGrantRefusesTermsOtherThanTheOffer(t *testing.T) {
 		}
 	}
 	// A lend grant for the same request fields never verifies as a claim grant.
-	g, _, _, err := lend.BuildSignedClaimGrant(cr, claimSpec(androidInteract))
+	g, _, _, err := lend.BuildSignedClaimGrant(cr, claimSpec(sec, androidInteract))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +480,7 @@ func TestClaimOverLoopbackBroker(t *testing.T) {
 	}
 	ch := make(chan out, 1)
 	go func() {
-		res, err := lend.RunOfferBootstrap(ctx, lend.WSToNetConn(ctx, offerWS), sec, lend.ProviderBootstrapOptions{}, grantPicker(t, claimSpec(androidInteract)))
+		res, err := lend.RunOfferBootstrap(ctx, lend.WSToNetConn(ctx, offerWS), sec, lend.ProviderBootstrapOptions{}, grantPicker(t, claimSpec(sec, androidInteract)))
 		ch <- out{res, err}
 	}()
 	cres, cerr := lend.RunClaimBootstrap(ctx, lend.WSToNetConn(ctx, claimWS), o, cr, lend.ClaimBootstrapOptions{})
@@ -588,7 +589,7 @@ func TestClaimOfferRefusesThePreviousALPN(t *testing.T) {
 	for _, tc := range []struct {
 		alpn string
 		ok   bool
-	}{{"device-slot-claim/1", false}, {lend.ClaimALPN, true}} {
+	}{{"device-slot-claim/1", false}, {"device-slot-claim/2", false}, {"device-slot-claim/2-relay", false}, {lend.ClaimALPN, true}} {
 		cfg, err := lend.PinnedClientTLS(key, sec.Offer.OfferPub, time.Now(), tc.alpn)
 		if err != nil {
 			t.Fatal(err)
@@ -627,7 +628,7 @@ func TestClaimAndLendGrantsNeverCrossVerify(t *testing.T) {
 	if _, err := lend.CanonicalRequestHash(asLend); err != nil {
 		t.Fatalf("the claim's request fields must form a valid lend request: %v", err)
 	}
-	spec := claimSpec(androidInteract)
+	spec := claimSpec(sec, androidInteract)
 	claimGrant, _, _, err := lend.BuildSignedClaimGrant(cr, spec)
 	if err != nil {
 		t.Fatal(err)

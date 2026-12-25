@@ -534,8 +534,7 @@ func resolveIOSTarget(env *registry.Env, in registry.Input) (iosTarget, error) {
 						callerOwner,
 					).WithNextAction(env.Program + " ls --platform ios")
 				}
-				// Backwards-compatible error code and hint when neither remote
-				// socket nor local iOS lease is present.
+				// Neither a remote socket nor a local iOS lease is present.
 				return iosTarget{}, envelope.New(
 					envelope.CodeInvalidInput,
 					"ios socket path or active local iOS lease is required: set DEVICE_SLOT_IOS_SOCKET (from `borrow --platform ios`), pass --socket, or acquire a local iOS lease (`lease --platform ios`)",

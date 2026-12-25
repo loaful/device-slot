@@ -1099,7 +1099,7 @@ func TestPreviousALPNsRejectedCleanly(t *testing.T) {
 			t.Fatalf("%s accepted: server %v, client %v", old, srv, cli)
 		}
 	}
-	for _, old := range []string{"device-slot-lend/5", "device-slot-lend/6", "device-slot-lend/7", "device-slot-claim/1", "device-slot-claim/2"} {
+	for _, old := range []string{"device-slot-lend/5", "device-slot-lend/6", "device-slot-lend/7", "device-slot-lend/8", "device-slot-claim/2", "device-slot-claim/3"} {
 		t.Run("lend refuses "+old, func(t *testing.T) {
 			sec, err := lend.NewCallerSecret("https://broker.example.test/slot", 5*time.Minute, now)
 			if err != nil {

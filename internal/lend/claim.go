@@ -14,7 +14,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,22 +27,19 @@ import (
 
 // Pre-authorized claim (spec §4.2, §4.3): a Provider mints one single-use
 // claim link for one reserved device and freezes its terms; whoever holds the
-// link claims that device as Caller over device-slot-claim/2. The offerer is
+// link claims that device as Caller over device-slot-claim/3. The offerer is
 // the TLS 1.3 server with the link's offer key h, pinning the client key
 // P = pub(i); the claimer is the TLS client with Psk from i, pinning h.
 
 const (
 	// ClaimALPN is the exact TLS 1.3 ALPN of the claim bootstrap and its
 	// post-Accept signaling channel. Direction 2 keeps LendALPN.
-	ClaimALPN = "device-slot-claim/2"
-	// ClaimRelayALPN is ClaimALPN for a claim whose lease begins over the relay
-	// for certain, because the Caller asks for nothing else. The messages are
-	// the same. Both sides take the lease's secret from the handshake alone and
-	// the link's offer key h as the lease's host key, so they come into the
-	// room and make the lease's connections while the Grant is still under way.
-	// The Caller offers it beside ClaimALPN; a side that does not know it
-	// carries on with that.
-	ClaimRelayALPN = "device-slot-claim/2-relay"
+	//
+	// The link's offer key h is the lease's host key, and the lease's secret
+	// comes from the handshake alone. So a claim that asks for nothing but the
+	// relay comes into the lease's room and makes its connection while the Grant
+	// is still under way.
+	ClaimALPN = "device-slot-claim/3"
 	// ClaimURLPrefix is the native claim link prefix; its fields ride in the
 	// fragment, never a query.
 	ClaimURLPrefix = "device-slot://claim#"
@@ -444,7 +440,7 @@ func (s *OfferSecret) Remaining(now time.Time) time.Duration {
 }
 
 // ClaimRequest is the claimer's first authenticated message inside the
-// device-slot-claim/2 TLS session. It embeds a Request (type claim_request)
+// device-slot-claim/3 TLS session. It embeds a Request (type claim_request)
 // carrying a fresh C and Xc and the echoed frozen terms, plus the exact
 // device kind, the offer key h, and C's signature over ClaimRequestHash.
 type ClaimRequest struct {
@@ -754,11 +750,12 @@ type ClaimBootstrapError struct {
 func (e *ClaimBootstrapError) Error() string { return e.Err.Error() }
 func (e *ClaimBootstrapError) Unwrap() error { return e.Err }
 
-// beginOnRelay opens the lease's transport on a session of ClaimRelayALPN and
-// lets it connect. It serves nothing before Negotiate has given it the Grant's
-// terms and both sides have confirmed them.
+// beginOnRelay opens the transport of a lease that is claimed for the relay
+// alone, on the claim's own TLS session, and lets it connect. It serves nothing
+// before Negotiate has given it the Grant's terms and both sides have confirmed
+// them.
 func beginOnRelay(conn *tls.Conn, open LeaseOpener, cfg LeaseConfig) (Lease, error) {
-	secret, err := leaseSecret(conn, nil)
+	secret, err := leaseSecret(conn)
 	if err != nil {
 		return nil, err
 	}
@@ -772,7 +769,7 @@ func beginOnRelay(conn *tls.Conn, open LeaseOpener, cfg LeaseConfig) (Lease, err
 }
 
 // RunOfferBootstrap runs the offerer (TLS 1.3 server, key Hb) side of
-// device-slot-claim/2 over a paired conn:
+// device-slot-claim/3 over a paired conn:
 //  1. the handshake pins P = pub(i) and ALPN; failure never consumes;
 //  2. the first ClaimRequest must verify and match the frozen offer; a
 //     mismatch gets an authenticated code-only Deny and never consumes;
@@ -783,8 +780,8 @@ func beginOnRelay(conn *tls.Conn, open LeaseOpener, cfg LeaseConfig) (Lease, err
 //  4. Grant, then a timely digest-matching Accept, as for Direction 2. Any
 //     failure after the seal consumes the offer.
 //
-// With opts.OpenRelay it also speaks ClaimRelayALPN, and the lease's transport
-// begins to connect between 2 and 3.
+// The transport of a claim for the relay alone begins to connect between 2 and
+// 3, with opts.OpenRelay.
 //
 // A *ClaimBootstrapError with Fresh=true reports an outcome that left the
 // offer claimable.
@@ -804,11 +801,7 @@ func RunOfferBootstrap(
 	if err != nil {
 		return nil, err
 	}
-	alpns := []string{ClaimALPN}
-	if opts.OpenRelay != nil {
-		alpns = []string{ClaimRelayALPN, ClaimALPN}
-	}
-	tlsCfg, err := pinnedServerTLSConfig(alpns, sec.OfferPriv, pPub, opts.now())
+	tlsCfg, err := pinnedServerTLSConfig([]string{ClaimALPN}, sec.OfferPriv, pPub, opts.now())
 	if err != nil {
 		return nil, err
 	}
@@ -820,19 +813,16 @@ func RunOfferBootstrap(
 			dropRelay()
 		}
 	}()
-	if opts.OpenRelay != nil {
-		tlsCfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			if openRelay == nil && slices.Contains(hello.SupportedProtos, ClaimRelayALPN) {
-				openRelay, dropRelay = opts.OpenRelay(o.BrokerURL)
-			}
-			return nil, nil
-		}
-	}
 	// The broker pairs silently: the handshake budget starts at the
 	// claimer's first byte, not while the offer waits for one.
 	conn, err = awaitClaimer(ctx, conn)
 	if err != nil {
 		return nil, fresh(wrapBootstrapErr("await claimer", err))
+	}
+	if opts.OpenRelay != nil {
+		// Only the ClaimRequest, a round trip from now, says whether the lease
+		// begins over the relay. To connect takes as long.
+		openRelay, dropRelay = opts.OpenRelay(o.BrokerURL)
 	}
 	tlsConn := tls.Server(conn, tlsCfg)
 	defer func() {
@@ -873,12 +863,7 @@ func RunOfferBootstrap(
 		writeClaimDeny(ctx, tlsConn, o.RID, opts)
 		return nil, fresh(err)
 	}
-	onRelay := tlsConn.ConnectionState().NegotiatedProtocol == ClaimRelayALPN
-	err = cr.MatchesOffer(o)
-	if err == nil && onRelay && cr.Transport != TransportRelay {
-		err = envelope.New(envelope.CodeApprovalBindingFailed, "claim request transport does not match its session")
-	}
-	if err != nil {
+	if err := cr.MatchesOffer(o); err != nil {
 		writeClaimDeny(ctx, tlsConn, o.RID, opts)
 		return nil, fresh(err)
 	}
@@ -887,7 +872,9 @@ func RunOfferBootstrap(
 	}
 
 	var begun Lease
-	if onRelay {
+	if cr.Transport != TransportRelay {
+		dropRelay()
+	} else if openRelay != nil {
 		if begun, err = beginOnRelay(tlsConn, openRelay, LeaseConfig{
 			Key: sec.OfferPriv, PeerKey: cr.CallerPub, Broker: o.BrokerURL, HTTPClient: opts.HTTPClient, Now: opts.Now,
 		}); err != nil {
@@ -974,7 +961,7 @@ type ClaimBootstrapOptions struct {
 	HandshakeTimeout time.Duration
 	DecisionTimeout  time.Duration // Grant/Deny wait after the request (default 20 s)
 	// OpenLease, when set, lets the transport of a lease that is claimed for
-	// the relay alone begin beside the Grant (ClaimRelayALPN). Key is C's.
+	// the relay alone begin beside the Grant. Key is C's.
 	OpenLease  LeaseOpener
 	Key        ed25519.PrivateKey
 	HTTPClient *http.Client
@@ -985,7 +972,7 @@ type ClaimBootstrapOptions struct {
 }
 
 // RunClaimBootstrap runs the claimer (TLS 1.3 client, key Psk) side of
-// device-slot-claim/2: pinned handshake to h, ClaimRequest, then a verified
+// device-slot-claim/3: pinned handshake to h, ClaimRequest, then a verified
 // Grant answered by Accept. It keeps the TLS session open as the
 // post-Accept signaling channel.
 func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr ClaimRequest, opts ClaimBootstrapOptions) (*BootstrapResult, error) {
@@ -1008,11 +995,7 @@ func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr Clai
 	if err != nil {
 		return nil, err
 	}
-	alpns := []string{ClaimALPN}
-	if opts.OpenLease != nil && cr.Transport == TransportRelay {
-		alpns = []string{ClaimRelayALPN, ClaimALPN}
-	}
-	tlsCfg, err := pinnedClientTLSConfig(alpns, pPriv, o.OfferPub, now())
+	tlsCfg, err := pinnedClientTLSConfig([]string{ClaimALPN}, pPriv, o.OfferPub, now())
 	if err != nil {
 		return nil, err
 	}
@@ -1040,7 +1023,7 @@ func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr Clai
 	defer stopWatch()
 
 	var begun Lease
-	if tlsConn.ConnectionState().NegotiatedProtocol == ClaimRelayALPN {
+	if opts.OpenLease != nil && cr.Transport == TransportRelay {
 		if begun, err = beginOnRelay(tlsConn, opts.OpenLease, LeaseConfig{
 			Caller: true, Key: opts.Key, PeerKey: o.OfferPub, Broker: o.BrokerURL, HTTPClient: opts.HTTPClient, Now: opts.Now,
 		}); err != nil {
@@ -1090,10 +1073,10 @@ func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr Clai
 		if err := VerifyClaimGrant(&g, cr, now()); err != nil {
 			return nil, err
 		}
-		if begun != nil && !o.OfferPub.Equal(ed25519.PublicKey(g.HostPubKey)) {
+		if !o.OfferPub.Equal(ed25519.PublicKey(g.HostPubKey)) {
 			return nil, envelope.New(envelope.CodeApprovalBindingFailed, "claim grant names another host key than the offer")
 		}
-		secret, err := leaseSecret(tlsConn, g.Ticket)
+		secret, err := leaseSecret(tlsConn)
 		if err != nil {
 			return nil, err
 		}
