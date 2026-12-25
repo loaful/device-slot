@@ -31,10 +31,6 @@ type stall struct {
 	used time.Duration // the process's processor time since the clock went to sleep
 }
 
-// outside is how much of it something else had the processors for certain: the
-// process used none of them in that time, though its clock was due.
-func (x stall) outside() time.Duration { return max(x.late-x.used, 0) }
-
 // processorTime is what the process has used of the processors.
 func processorTime() time.Duration {
 	var u syscall.Rusage
@@ -80,7 +76,10 @@ func stoodIn(seen []stall, s span) (sum time.Duration) {
 		if x.at-x.late >= s.to {
 			break
 		}
-		sum += max(min(x.outside(), min(x.at, s.to)-max(x.at-x.late, s.from)), 0)
+		// Something else had the processors for certain only while the clock was
+		// due and the process used none of them. What it did use it may have used
+		// in this part of the stall.
+		sum += max(min(x.at, s.to)-max(x.at-x.late, s.from)-x.used, 0)
 	}
 	return sum
 }
@@ -127,6 +126,9 @@ func TestStoodStill(t *testing.T) {
 		{101 * ms, 139 * ms, 0},
 		{250 * ms, 500 * ms, 10 * ms},
 		{450 * ms, 700 * ms, 0},
+		// The process may have used all of its 90 ms in the part that counts.
+		{350 * ms, 500 * ms, 0},
+		{305 * ms, 500 * ms, 5 * ms},
 	} {
 		if got := stoodIn(seen, span{from: c.from, to: c.to}); got != c.want {
 			t.Errorf("%v to %v: stood still for %v, want %v", c.from, c.to, got, c.want)

@@ -92,9 +92,10 @@ func OverdueAfter(took time.Duration) time.Duration {
 }
 
 // Prove pings ws, which somebody must read, and calls proven once the broker's
-// end answers. It returns pingAlone after the ping has gone out, so that it does
-// not share a packet with what is written next: that may be a large one, which
-// gets lost and says nothing about the socket (LargePacket).
+// end answers. It returns pingAlone later. By then the ping has gone out, unless
+// this machine is very busy, and shares no packet with what is written next:
+// that may be a large one, which gets lost and says nothing about the socket
+// (LargePacket). Where they do share one, the socket may be replaced for nothing.
 func Prove(ctx context.Context, ws *websocket.Conn, proven func()) {
 	began := make(chan struct{})
 	go func() {
