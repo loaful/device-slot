@@ -47,8 +47,9 @@ type Answers struct {
 }
 
 // Answered records that the request made at asked has its answer now.
-func (a *Answers) Answered(asked time.Time) {
-	took := time.Since(asked)
+func (a *Answers) Answered(asked time.Time) { a.answered(asked, time.Since(asked)) }
+
+func (a *Answers) answered(asked time.Time, took time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.asked.IsZero() || asked.Sub(a.asked) > answersFor {

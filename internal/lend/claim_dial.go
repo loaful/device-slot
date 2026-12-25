@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/coder/websocket"
@@ -119,6 +120,7 @@ type claimDial struct {
 	took    time.Duration // of the last answer
 	startAt time.Time     // when the next request is due; zero: when the last one is overdue
 	endAt   time.Time     // when the live ones have had their time after an "occupied"
+	missed  int           // requests since lost that came before the offer was back
 }
 
 type claimTry struct {
@@ -135,7 +137,7 @@ type claimOutcome struct {
 
 // lose says that the socket next returned is gone, unused.
 func (d *claimDial) lose(took time.Duration) {
-	d.lost = true
+	d.lost, d.missed = true, 0
 	// The broker tells the offer, which connects, two round trips, and asks. A
 	// request that comes half a round trip after that finds it.
 	d.startAt = time.Now().Add(min(7*took/2, maxRewait))
@@ -220,11 +222,14 @@ func (d *claimDial) next() (*websocket.Conn, time.Duration, error) {
 				d.start()
 			}
 		case r := <-d.outcomes:
-			for i, t := range d.live {
-				if t == r.try {
-					d.live = append(d.live[:i:i], d.live[i+1:]...)
+			i := slices.Index(d.live, r.try)
+			if i < 0 { // dropped meanwhile
+				if r.ws != nil {
+					_ = r.ws.CloseNow()
 				}
+				break
 			}
+			d.live = slices.Delete(d.live, i, i+1)
 			if r.err == nil {
 				// The context of a dial does not outlive it.
 				took := time.Since(r.try.asked)
@@ -267,7 +272,8 @@ func (d *claimDial) failed(r claimOutcome) bool {
 		}
 		return true
 	case code == envelope.CodeLendRouteOccupied || code == envelope.CodeNotFound:
-		return d.retryAfter(max(claimAgain, min(d.took, maxRewait)), d.lost)
+		d.missed++
+		return d.retryAfter(min(max(claimAgain, d.took)<<min(d.missed-1, 5), maxRewait), d.lost)
 	}
 	return false
 }

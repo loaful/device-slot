@@ -14,6 +14,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/lock"
+	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -38,7 +39,10 @@ const (
 )
 
 const (
-	offerPatience    = 2 * time.Second
+	// offerPatience is how long the offer's request to wait at the broker again
+	// may go without an answer before another one replaces it: four times as
+	// long each time, so that a slow broker gets one through.
+	offerPatience    = time.Second
 	offerPatienceMax = 20 * time.Second
 )
 
@@ -433,8 +437,9 @@ func offerEndDetail(err error) string {
 func redialClaimOffer(ctx context.Context, sec *OfferSecret, wc WorkerConfig) (*websocket.Conn, error) {
 	patience, backoff := offerPatience, 25*time.Millisecond
 	for {
-		actx, cancel := context.WithTimeout(ctx, patience)
-		ws, err := DialClaimOffer(actx, sec, wc.now(), wc.HTTPClient)
+		// The time counts from the request on, not for its connection.
+		actx, cancel := context.WithTimeout(ctx, offerPatienceMax)
+		ws, err := DialClaimOffer(relayproto.WithAsked(actx, func() { time.AfterFunc(patience, cancel) }), sec, wc.now(), wc.HTTPClient)
 		if err == nil {
 			cancel()
 			return ws, nil
