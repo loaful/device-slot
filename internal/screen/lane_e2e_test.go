@@ -347,9 +347,12 @@ func TestScreenLaneRelayCapabilityMatrix(t *testing.T) {
 			if err == nil || envelope.As(err).Code != envelope.CodeSuperseded {
 				break
 			}
-			// The shot asked for a new keyframe, and with it came a new epoch,
-			// which Hello names as soon as its record is here.
-			time.Sleep(5 * time.Millisecond)
+			// The keyframe that the shot asked for came after it was served, with
+			// a new epoch. A Caller that watches nothing hears of that with its
+			// next picture.
+			if _, serr := cl.Shot(ctx, false); serr != nil {
+				t.Fatalf("debug Shot of the new epoch: %v", serr)
+			}
 		}
 		if err != nil || !ack.OK {
 			t.Fatalf("debug SendInput: ack=%+v err=%v", ack, err)
