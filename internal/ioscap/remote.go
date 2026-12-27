@@ -212,15 +212,17 @@ func (r *RemoteSession) request(ctx context.Context, req Request, uploadSrc io.R
 	if err == nil && uploadSrc != nil {
 		_, err = writeChunkedStream(out, uploadSrc, uploadMax)
 	}
-	if err == nil || out.failed {
-		// The Host may answer, and close the stream, before it has read all of
-		// the request: then the write fails, and the answer says why.
-		if rerr := readJSONFrame(st, &resp); err == nil || rerr == nil {
-			err = rerr
+	if err == nil {
+		err = readJSONFrame(st, &resp)
+		if err == nil && !resp.OK {
+			err = decodeErrorResponse(resp)
 		}
-	}
-	if err == nil && !resp.OK {
-		err = decodeErrorResponse(resp)
+	} else if out.failed {
+		// The Host may refuse, and close the stream, before it has read all of
+		// the request: then the write fails, and the refusal says why.
+		if readJSONFrame(st, &resp) == nil && !resp.OK {
+			err = decodeErrorResponse(resp)
+		}
 	}
 	if err != nil {
 		stop()

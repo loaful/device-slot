@@ -515,7 +515,7 @@ func (l refusingLink) OpenStream(context.Context, route.Class) (tunnel.Stream, e
 // A Host refuses as soon as it knows enough, which may be before it has the
 // request or while an upload is on its way: the Caller hears why, not that a
 // stream was canceled.
-func TestAnAnswerBeforeTheEndOfTheRequestIsHeard(t *testing.T) {
+func TestARefusalBeforeTheEndOfTheRequestIsHeard(t *testing.T) {
 	const streamHeader, frame = 1, 2 // writes
 	for name, c := range map[string]struct {
 		takes  int
@@ -538,16 +538,24 @@ func TestAnAnswerBeforeTheEndOfTheRequestIsHeard(t *testing.T) {
 		})
 	}
 
-	// Without an answer the failed write is what there is to say, and an upload
-	// that fails at its source waits for no answer.
-	st := &refusingStream{takes: streamHeader}
-	r := &RemoteSession{session: refusingLink{st: st}, ctx: t.Context()}
-	if _, err := r.RoundTrip(t.Context(), Request{Op: OpUninstall}, nil, 0, nil); err == nil || err.Error() != "stream canceled by remote" {
-		t.Fatalf("err = %v, want the failed write", err)
+	// Without a refusal the failed write is what there is to say: a request that
+	// did not arrive whole was not carried out, whatever else the Host answers.
+	for name, answer := range map[string]*Response{"no answer": nil, "a yes": {OK: true}} {
+		st := &refusingStream{takes: streamHeader}
+		if answer != nil {
+			if err := writeJSONFrame(&st.answer, *answer); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := &RemoteSession{session: refusingLink{st: st}, ctx: t.Context()}
+		if _, err := r.RoundTrip(t.Context(), Request{Op: OpUninstall}, nil, 0, nil); err == nil || err.Error() != "stream canceled by remote" {
+			t.Fatalf("%s: err = %v, want the failed write", name, err)
+		}
 	}
-	st = &refusingStream{takes: 100}
+	// An upload that fails at its source waits for no answer.
+	st := &refusingStream{takes: 100}
 	_ = writeJSONFrame(&st.answer, encodeErrorResponse(envelope.New(envelope.CodeGuardRefused, "not granted")))
-	r = &RemoteSession{session: refusingLink{st: st}, ctx: t.Context()}
+	r := &RemoteSession{session: refusingLink{st: st}, ctx: t.Context()}
 	broken := errors.New("the file is gone")
 	if _, err := r.RoundTrip(t.Context(), Request{Op: OpInstall}, iotest.ErrReader(broken), 0, nil); !errors.Is(err, broken) {
 		t.Fatalf("err = %v, want the failure of the source", err)
