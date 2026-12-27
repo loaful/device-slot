@@ -341,9 +341,16 @@ func TestScreenLaneRelayCapabilityMatrix(t *testing.T) {
 		if _, err := cl.Shot(ctx, false); err != nil {
 			t.Fatalf("debug Shot: %v", err)
 		}
-		if ack, err := cl.SendInput(ctx, screen.InputMessage{
-			Op: "text", Epoch: cl.Hello().Epoch, Text: "hi",
-		}); err != nil || !ack.OK {
+		var ack screen.AckMessage
+		for range 4 {
+			ack, err = cl.SendInput(ctx, screen.InputMessage{Op: "text", Epoch: cl.Hello().Epoch, Text: "hi"})
+			if err == nil || envelope.As(err).Code != envelope.CodeSuperseded {
+				break
+			}
+			// The shot asked for a new keyframe, and with it came a new epoch,
+			// which Hello names by now.
+		}
+		if err != nil || !ack.OK {
 			t.Fatalf("debug SendInput: ack=%+v err=%v", ack, err)
 		}
 	})

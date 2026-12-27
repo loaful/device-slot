@@ -2944,10 +2944,15 @@ func (s *wsClientFrameSniffer) Read(p []byte) (int, error) {
 }
 
 func (s *wsClientFrameSniffer) Write(p []byte) (int, error) {
+	// Asked before the write: the answer to the request may be read before the
+	// write of the request returns, and the request holds no frames.
+	s.mu.Lock()
+	upgraded := s.upgraded
+	s.mu.Unlock()
 	n, err := s.Conn.Write(p)
 	if n > 0 {
 		s.mu.Lock()
-		if s.upgraded {
+		if upgraded {
 			s.writeBuf = append(s.writeBuf, p[:n]...)
 			s.parseFramesLocked()
 		}
