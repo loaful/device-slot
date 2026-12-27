@@ -737,9 +737,7 @@ func TestTheLastWaveNamesAnUnknownPeer(t *testing.T) {
 				pair = time.Now()
 				close(selected)
 			}
-			var waited time.Duration
 			g := granted(t, lend.TransportAuto, true)
-			begin := time.Now()
 			c, h := mustRound(t, g, caller, providerOn(topo.hostNet), tunnel.PathDirectP2P, edits(withSTUN(stunAt), func(role string, p *lend.RoundParams) {
 				p.Class, p.Timeout = tc.class, limit
 				if role == "caller" {
@@ -752,8 +750,7 @@ func TestTheLastWaveNamesAnUnknownPeer(t *testing.T) {
 					})
 				}
 			}))
-			// c.took began a moment after begin.
-			waited = max(0, begin.Add(c.took).Sub(pair))
+			waited := max(0, c.end.Sub(pair))
 			if waited < tc.wait[0] || waited > tc.wait[1] || c.took > limit+300*time.Millisecond {
 				t.Fatalf("the round took %v, %v of it after the pair, want %v", c.took, waited, tc.wait)
 			}

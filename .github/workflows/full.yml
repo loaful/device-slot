@@ -67,11 +67,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - name: put adb on PATH
-        run: echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/setup
       - name: make ${{ matrix.part }}
         env:
           PART: ${{ matrix.part }}

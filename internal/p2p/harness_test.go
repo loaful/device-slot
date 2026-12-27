@@ -134,6 +134,7 @@ type roundOut struct {
 	attr *tunnel.PathAttribution
 	err  error
 	took time.Duration
+	end  time.Time
 }
 
 // fallback is why the round found nothing, "" when its error is none of
@@ -167,7 +168,8 @@ func runRound(t *testing.T, ctx context.Context, g *grants, caller, host *p2p.Pr
 		}
 		begin := time.Now()
 		r, attr, err := pr.Round(ctx, p)
-		o := roundOut{r, attr, err, time.Since(begin)}
+		end := time.Now()
+		o := roundOut{r, attr, err, end.Sub(begin), end}
 		// Beside a route that has no way yet there is the reason why.
 		if r == nil && err == nil || r != nil && err != nil && o.fallback() == "" && ctx.Err() == nil {
 			t.Errorf("%s: route %v with error %v", b.Token.Role(), r, err)
