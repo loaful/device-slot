@@ -150,7 +150,7 @@ func ParseVersion(s string) (Version, bool) {
 
 // Compare orders versions: negative when a is older than b, 0 when equal,
 // positive when a is newer. Within one X.Y.Z, any prerelease sorts below the
-// release; prerelease labels of the same X.Y.Z compare as strings.
+// release, and prereleases sort by SemVer precedence (rc.2 before rc.10).
 func Compare(a, b Version) int {
 	for _, d := range [][2]int{{a.Major, b.Major}, {a.Minor, b.Minor}, {a.Patch, b.Patch}} {
 		if d[0] != d[1] {
@@ -164,9 +164,45 @@ func Compare(a, b Version) int {
 	case b.Pre == "":
 		return -1
 	default:
-		return strings.Compare(a.Pre, b.Pre)
+		if c := comparePrerelease(a.Pre, b.Pre); c != 0 {
+			return c
+		}
 	}
 	return sign(a.Ahead - b.Ahead)
+}
+
+// comparePrerelease compares two prerelease labels identifier by identifier:
+// numbers by value and below every word, words as strings. When all of the
+// shorter label's identifiers are equal, the longer label is newer.
+func comparePrerelease(a, b string) int {
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
+	for i := range min(len(as), len(bs)) {
+		numA, numB := isNumber(as[i]), isNumber(bs[i])
+		switch {
+		case numA && numB:
+			// Too long for an int is still a number, so compare the digits.
+			x, y := strings.TrimLeft(as[i], "0"), strings.TrimLeft(bs[i], "0")
+			if len(x) != len(y) {
+				return sign(len(x) - len(y))
+			}
+			if c := strings.Compare(x, y); c != 0 {
+				return c
+			}
+		case numA:
+			return -1
+		case numB:
+			return 1
+		default:
+			if c := strings.Compare(as[i], bs[i]); c != 0 {
+				return c
+			}
+		}
+	}
+	return sign(len(as) - len(bs))
+}
+
+func isNumber(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
 func sign(n int) int {
