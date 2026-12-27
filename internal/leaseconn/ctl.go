@@ -10,6 +10,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -167,8 +168,20 @@ func (c *Conn) commit(ctx context.Context) error {
 	if err != nil {
 		return publicError(err)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = st.SetDeadline(time.Unix(1, 0)) })
-	defer stop()
+	cut := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(cut)
+		_ = st.SetDeadline(time.Unix(1, 0))
+	})
+	// A cancel that comes with the last word leaves a lease whose control stream
+	// still has to say why it ends.
+	settle := sync.OnceFunc(func() {
+		if !stop() {
+			<-cut
+			_ = st.SetDeadline(time.Time{})
+		}
+	})
+	defer settle()
 	cfg := c.guardConfig()
 	cfg.HostPayload = false
 	cfg.CheckFence, cfg.CheckDeadline = c.cfg.CheckCtlFence, c.cfg.CheckCtlDeadline
@@ -227,10 +240,46 @@ func (c *Conn) commit(ctx context.Context) error {
 	if err := send(helloHost, path); err != nil {
 		return err
 	}
-	if _, err := receive(helloDone); err != nil {
-		return err
+	if _, err = receive(helloDone); err == nil {
+		err = c.permitted() // the wait may have been long
 	}
-	return c.permitted() // the wait may have been long
+	if err != nil {
+		settle()
+		why := err
+		if ctx.Err() != nil {
+			why = context.Cause(ctx)
+		}
+		c.takeBack(st, why)
+	}
+	return err
+}
+
+// takeBack tells the Caller why the Host makes no lease after it has answered:
+// the Caller may hold the lease from the answer on. Only a stop and the lease's
+// own end have a reason to tell; after anything else the transport has failed.
+func (c *Conn) takeBack(st *quic.Stream, why error) {
+	var cause tunnel.CloseCause
+	switch envelope.As(why).Code {
+	case envelope.CodePreempted:
+		cause = tunnel.CauseOwnerRevoked
+	case envelope.CodeLeaseExpired:
+		cause = tunnel.CauseExpired
+	default:
+		return
+	}
+	_ = st.SetDeadline(time.Now().Add(takeBackWait))
+	if c.sendCtl(message{Type: msgOwnerRevoked, LeaseID: c.cfg.Ticket.LeaseID, Fence: c.cfg.Ticket.Fence, Cause: cause}) != nil {
+		return
+	}
+	for { // its last word of the commit may come first
+		raw, err := c.ctl.ReadRecord(ctlMax)
+		if err != nil {
+			return
+		}
+		if m, err := decodeCtl(raw); err == nil && m.Type == msgTerminalAck && c.names(m) {
+			return
+		}
+	}
 }
 
 // message is one record of the control stream after the commit. The peer is

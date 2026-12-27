@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/loaful/device-slot/internal/leaseconn"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/store"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 // From the Owner's click to the first picture: 1.5 s on a direct route, 4.5 s
@@ -255,6 +257,82 @@ func TestLabOwnerStopDuringSetup(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A stop in the middle of the commit, where only the Caller holds the lease yet,
+// and one right after it, where the Host has served nothing: the Caller hears
+// that the Owner stopped it, as it does later.
+func TestLabOwnerStopAtTheCommit(t *testing.T) {
+	for _, tc := range []struct {
+		at     string
+		caller bool
+		check  int32 // the fence check of that side at which the Owner stops
+	}{
+		{"answered", true, 2},
+		{"committed", false, 3},
+	} {
+		t.Run(tc.at, func(t *testing.T) {
+			var (
+				l       *lab
+				made    = make(chan struct{})
+				ended   = make(chan struct{})
+				stopped = make(chan error, 1)
+				checks  atomic.Int32
+			)
+			l = beginLab(t, labConfig{Transport: lend.TransportRelay, Stopped: func() { close(ended) }, Edit: func(c *leaseconn.Config) {
+				if c.Caller != tc.caller {
+					return
+				}
+				check := c.CheckFence
+				c.CheckFence = func(id string, fence uint64) error {
+					var err error
+					if check != nil {
+						err = check(id, fence)
+					}
+					if checks.Add(1) == tc.check {
+						<-made
+						go func() {
+							ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+							defer cancel()
+							_, _, err := l.stop(ctx)
+							stopped <- err
+						}()
+						<-ended // the rest of the stop waits for this handshake
+					}
+					return err
+				}
+			}})
+			close(made)
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Fatalf("stop: %v", err)
+				}
+			case <-time.After(guard(20 * time.Second)):
+				t.Fatal("the lease never got to its commit")
+			}
+			select {
+			case <-l.callerDone:
+			case <-time.After(guard(20 * time.Second)):
+				t.Fatal("borrow went on after the stop")
+			}
+			l.release()
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			var ends []any
+			for _, ev := range l.stderr {
+				if ev["event"] == "borrow_ended" {
+					ends = append(ends, ev["cause"])
+				}
+			}
+			if len(ends) != 1 || ends[0] != string(tunnel.CauseOwnerRevoked) {
+				t.Errorf("the borrower was told %v; %q, %v", ends, l.holdErr, l.stderr)
+			}
+			if h := l.history(); h.Cause != lend.CauseOwnerRevoked {
+				t.Errorf("the Owner's history names %q", h.Cause)
+			}
+		})
 	}
 }
 

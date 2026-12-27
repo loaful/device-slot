@@ -502,6 +502,54 @@ func TestOwnerStopIsHeardAfterTheDataEnds(t *testing.T) {
 	}
 }
 
+// An Owner who stops once the Host has answered stops a lease that the Caller
+// may hold already: it hears why, and not that the transport failed.
+func TestAStopDuringTheCommitIsHeard(t *testing.T) {
+	t.Parallel()
+	for why, want := range map[envelope.Code]tunnel.CloseCause{
+		envelope.CodePreempted:    tunnel.CauseOwnerRevoked,
+		envelope.CodeLeaseExpired: tunnel.CauseExpired,
+	} {
+		t.Run(string(why), func(t *testing.T) {
+			t.Parallel()
+			ctx, stop := context.WithCancelCause(t.Context())
+			defer stop(nil)
+			asked := 0
+			p := newPair(t, lend.TransportRelay, func(c *Config) {
+				if c.Caller {
+					c.CheckFence = func(string, uint64) error {
+						if asked++; asked == 2 { // the Host has answered, and waits for the last word
+							stop(envelope.New(why, "stopped"))
+						}
+						return nil
+					}
+				}
+			})
+			shook := make(chan error, 1)
+			go func() { shook <- p.host.Handshake(ctx) }()
+			if err := p.caller.Handshake(t.Context()); err != nil {
+				t.Fatalf("the Caller has no lease: %v", err)
+			}
+			heard := make(chan tunnel.TerminalNotice, 1)
+			p.caller.OnTerminal(func(n tunnel.TerminalNotice) { heard <- n })
+			if err := <-shook; err == nil {
+				t.Fatal("the Host made the lease after the stop")
+			}
+			select {
+			case n := <-heard:
+				if n.Op != tunnel.CtlTypeOwnerRevoked || n.Cause != want {
+					t.Fatalf("notice = %+v", n)
+				}
+			case <-time.After(hang):
+				t.Fatal("the Caller never heard of the stop")
+			}
+			if got := p.caller.CloseReport().Cause; got != want {
+				t.Fatalf("cause = %q", got)
+			}
+		})
+	}
+}
+
 // A Caller that leaves right after it answered still counts as having heard.
 func TestLeavingConfirmsTheTerminalMessage(t *testing.T) {
 	t.Parallel()
