@@ -438,3 +438,33 @@ func TestProxyRelayPacingHoldsForArrivalsAndAcrossLocals(t *testing.T) {
 		t.Fatalf("only %d moves went out", len(sent))
 	}
 }
+
+// helloCapture is a capture of which only the hello is asked.
+type helloCapture struct {
+	hostCapture
+	gen string
+}
+
+func (c helloCapture) Info() HelloMessage { return HelloMessage{StreamGen: c.gen} }
+
+// A Caller may answer a hello the moment it has it: its first shot or tap finds
+// the capture of that hello, neither none nor the one before.
+func TestACaptureServesFromItsHelloOn(t *testing.T) {
+	lane, _, _ := NewPipeLaneForTest(tunnel.PathRelay)
+	for range 500 {
+		l := &hostLane{ctx: t.Context(), lane: lane, out: make(chan []byte)}
+		for _, gen := range []uint64{1, 2} {
+			name := FormatStreamGen(gen)
+			attached := make(chan struct{})
+			go func() {
+				defer close(attached)
+				l.attach(helloCapture{gen: name}, gen)
+			}()
+			<-l.out
+			if l.current().stale(name) {
+				t.Fatalf("a record that answers the hello of capture %s is taken for one of another", name)
+			}
+			<-attached
+		}
+	}
+}

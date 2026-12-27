@@ -589,8 +589,9 @@ func (l *hostLane) attach(c hostCapture, gen uint64) *laneRun {
 	r := &laneRun{l: l, c: c, gen: gen, ctx: ctx, cancel: cancel}
 	hello := c.Info()
 	r.pic = pictureWriter{link: l.lane.Link, lane: l.lane, ctx: ctx, hello: hello}
-	l.send(RecordHello, hello)
+	// As one step: what answers the hello finds the capture that it names.
 	l.mu.Lock()
+	l.send(RecordHello, hello)
 	l.run = r
 	l.mu.Unlock()
 	r.follow(false, false)
