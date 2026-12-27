@@ -173,6 +173,19 @@ func (r *RemoteSession) capForOp(op string) tunnel.CapID {
 	return tunnel.CapIOS
 }
 
+// requestWriter tells a stream that took no more from an upload that failed at
+// its source, about which the Host has nothing to say.
+type requestWriter struct {
+	w      io.Writer
+	failed bool
+}
+
+func (w *requestWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	w.failed = w.failed || err != nil
+	return n, err
+}
+
 // request opens a stream, sends req with what it uploads and reads the answer.
 // The stream is the caller's when that was a yes. It ends with ctx or the
 // session until stop is called, which reports whether neither had ended.
@@ -194,12 +207,17 @@ func (r *RemoteSession) request(ctx context.Context, req Request, uploadSrc io.R
 		cancel()
 		return live
 	}
-	err = writeJSONFrame(st, req)
+	out := &requestWriter{w: st}
+	err = writeJSONFrame(out, req)
 	if err == nil && uploadSrc != nil {
-		_, err = writeChunkedStream(st, uploadSrc, uploadMax)
+		_, err = writeChunkedStream(out, uploadSrc, uploadMax)
 	}
-	if err == nil {
-		err = readJSONFrame(st, &resp)
+	if err == nil || out.failed {
+		// The Host may answer, and close the stream, before it has read all of
+		// the request: then the write fails, and the answer says why.
+		if rerr := readJSONFrame(st, &resp); err == nil || rerr == nil {
+			err = rerr
+		}
 	}
 	if err == nil && !resp.OK {
 		err = decodeErrorResponse(resp)
