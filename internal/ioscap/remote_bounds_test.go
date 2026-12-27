@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -480,4 +482,82 @@ func TestHostSessionEnforcesScreenshotAndPullCaps(t *testing.T) {
 			t.Fatalf("Host OpPull valid = (%d, %q), want (10, hello-pull)", n, buf.String())
 		}
 	})
+}
+
+// refusingStream is a stream whose Host answered and closed after the header
+// and took of the request only the first few writes.
+type refusingStream struct {
+	tunnel.Stream
+	answer bytes.Buffer
+	takes  int
+}
+
+func (s *refusingStream) Read(p []byte) (int, error)  { return s.answer.Read(p) }
+func (s *refusingStream) SetDeadline(time.Time) error { return nil }
+func (s *refusingStream) Close() error                { return nil }
+func (s *refusingStream) Write(p []byte) (int, error) {
+	if s.takes == 0 {
+		return 0, errors.New("stream canceled by remote")
+	}
+	s.takes--
+	return len(p), nil
+}
+
+type refusingLink struct {
+	tunnel.LeaseLink
+	st *refusingStream
+}
+
+func (l refusingLink) OpenStream(context.Context, route.Class) (tunnel.Stream, error) {
+	return l.st, nil
+}
+
+// A Host refuses as soon as it knows enough, which may be before it has the
+// request or while an upload is on its way: the Caller hears why, not that a
+// stream was canceled.
+func TestARefusalBeforeTheEndOfTheRequestIsHeard(t *testing.T) {
+	const streamHeader, frame = 1, 2 // writes
+	for name, c := range map[string]struct {
+		takes  int
+		upload io.Reader
+	}{
+		"before the request": {takes: streamHeader},
+		"inside the request": {takes: streamHeader + 1},
+		"during the upload":  {takes: streamHeader + frame + 1, upload: bytes.NewReader(make([]byte, 3*StreamChunkBytes))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := &refusingStream{takes: c.takes}
+			if err := writeJSONFrame(&st.answer, encodeErrorResponse(envelope.New(envelope.CodeGuardRefused, "not granted"))); err != nil {
+				t.Fatal(err)
+			}
+			r := &RemoteSession{session: refusingLink{st: st}, ctx: t.Context()}
+			_, err := r.RoundTrip(t.Context(), Request{Op: OpInstall}, c.upload, 0, nil)
+			if envelope.As(err).Code != envelope.CodeGuardRefused {
+				t.Fatalf("err = %v, want the Host's guard_refused", err)
+			}
+		})
+	}
+
+	// Without a refusal the failed write is what there is to say: a request that
+	// did not arrive whole was not carried out, whatever else the Host answers.
+	for name, answer := range map[string]*Response{"no answer": nil, "a yes": {OK: true}} {
+		st := &refusingStream{takes: streamHeader}
+		if answer != nil {
+			if err := writeJSONFrame(&st.answer, *answer); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := &RemoteSession{session: refusingLink{st: st}, ctx: t.Context()}
+		if _, err := r.RoundTrip(t.Context(), Request{Op: OpUninstall}, nil, 0, nil); err == nil || err.Error() != "stream canceled by remote" {
+			t.Fatalf("%s: err = %v, want the failed write", name, err)
+		}
+	}
+	// An upload that fails at its source waits for no answer.
+	st := &refusingStream{takes: 100}
+	_ = writeJSONFrame(&st.answer, encodeErrorResponse(envelope.New(envelope.CodeGuardRefused, "not granted")))
+	r := &RemoteSession{session: refusingLink{st: st}, ctx: t.Context()}
+	broken := errors.New("the file is gone")
+	if _, err := r.RoundTrip(t.Context(), Request{Op: OpInstall}, iotest.ErrReader(broken), 0, nil); !errors.Is(err, broken) {
+		t.Fatalf("err = %v, want the failure of the source", err)
+	}
 }
