@@ -1199,7 +1199,7 @@ func serveGrantedHostSession(
 	}
 
 	if !hasChosen {
-		negCtx, cancelNeg := context.WithCancel(ctx)
+		negCtx, cancelNeg := context.WithCancelCause(ctx)
 		negStop := make(chan struct{})
 		negWatchDone := make(chan struct{})
 		var earlySig atomic.Pointer[termSignal]
@@ -1211,7 +1211,7 @@ func serveGrantedHostSession(
 				if leaseDL.IsExpired() {
 					s := termSignal{cause: CauseExpired, detail: "lease expired before path commit", code: envelope.CodeLeaseExpired}
 					earlySig.CompareAndSwap(nil, &s)
-					cancelNeg()
+					cancelNeg(envelope.New(s.code, "%s", s.detail))
 					return
 				}
 				select {
@@ -1220,12 +1220,12 @@ func serveGrantedHostSession(
 				case sig := <-termCh:
 					s := sig
 					earlySig.CompareAndSwap(nil, &s)
-					cancelNeg()
+					cancelNeg(envelope.New(s.code, "%s", s.detail))
 					return
 				case <-ctx.Done():
 					s := termSignal{cause: CauseOwnerRevoked, detail: "worker cancelled", code: envelope.CodePreempted}
 					earlySig.CompareAndSwap(nil, &s)
-					cancelNeg()
+					cancelNeg(envelope.New(s.code, "%s", s.detail))
 					return
 				case <-ticker.C:
 				}
@@ -1252,7 +1252,7 @@ func serveGrantedHostSession(
 			Now:               cfg.now,
 		})
 		close(negStop)
-		cancelNeg()
+		cancelNeg(nil)
 		<-negWatchDone
 
 		dialPhase, dialFallback, dialSetupDur = neg.Phase, neg.FallbackReason, neg.Setup
@@ -1297,12 +1297,17 @@ func serveGrantedHostSession(
 				})
 			} else {
 				// Stop passed the barrier snapshot while the lease was
-				// committing: it never serves.
-				_ = lease.Close()
+				// committing: it never serves. The Caller holds it and
+				// hears why it ends, as at any later stop.
 				chosen = termSignal{cause: CauseOwnerRevoked, detail: "stopped before serving", code: envelope.CodePreempted}
 				if sig := earlySig.Load(); sig != nil {
 					chosen = *sig
 				}
+				_ = gate.Revoke(chosen.code)
+				nctx, ncancel := context.WithTimeout(context.Background(), cfg.terminalNoticeTimeout())
+				_ = lease.SendTerminal(nctx, tunnel.CtlTypeOwnerRevoked, tunnel.CloseCause(chosen.cause))
+				ncancel()
+				_ = lease.Close()
 				hs, host = nil, nil
 				hasChosen = true
 			}

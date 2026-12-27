@@ -54,7 +54,10 @@ const (
 	maxGroups = 32
 	// goodbye bounds the attempt to tell the peer before the routes stop.
 	goodbye = 50 * time.Millisecond
-	tick    = 10 * time.Millisecond
+	// takeBackWait is how long a Host that was stopped during the commit waits
+	// for the Caller to confirm that it heard so.
+	takeBackWait = 250 * time.Millisecond
+	tick         = 10 * time.Millisecond
 )
 
 // alpns name the three connections, so that none can stand in for another.
