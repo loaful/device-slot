@@ -88,7 +88,7 @@ No timing test was moved to `make hil`, and no bound on the product was raised: 
 
 ### What the repeated runs found
 
-Five runs of a part failed. Every cause was found and fixed:
+Five runs of a part failed. The cause of each was found and fixed:
 
 | Test | Cause | Where |
 | --- | --- | --- |
@@ -98,6 +98,8 @@ Five runs of a part failed. Every cause was found and fixed:
 | `TestRoomReplacedPeerReleasesTheSender` | the test timed the 5 MiB behind the message it waits for; the wait itself is 60 to 100 ms, its bound is still 1 s | test |
 
 The same stress in a container showed that one more case of the ping test gave its peer only 35 ms to connect. It now gives 400 ms and holds the ping for 1.1 s instead of 0.1 s, so the proportion that the case is about stays.
+
+One gap in the product is worked around in a test and not fixed. A borrower that takes shots and does not stream is not told of a new geometry epoch, though `docs/screen-wire.md` says that a hello announces it: in `TestScreenLaneRelayCapabilityMatrix/debug` its text input was refused as `superseded` for 15 s, until the next shot. The test now takes that shot. v3.0.0 behaves the same.
 
 A stress run in a Linux container found the race of `lend stop` with the commit of a lease in the same way: 14 of 120 borrowers heard `transport_error` before, none of 180 after.
 
