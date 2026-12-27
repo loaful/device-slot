@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -15,6 +16,10 @@ func TestBuildVideoHelper(t *testing.T) {
 	stateDir, bin := t.TempDir(), t.TempDir()
 	xcrun := func(body string) {
 		t.Helper()
+		// A child that another test forks meanwhile would hold the open file for
+		// a moment, and Linux runs no file that is open for writing.
+		syscall.ForkLock.RLock()
+		defer syscall.ForkLock.RUnlock()
 		if err := os.WriteFile(filepath.Join(bin, "xcrun"), []byte("#!/bin/sh\n"+body), 0o700); err != nil {
 			t.Fatal(err)
 		}

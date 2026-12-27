@@ -338,7 +338,7 @@ func TestMatrixW5LoopbackGateKillsWildcardAndEmptyRunner(t *testing.T) {
 				t.Fatalf("mode %s: err = %v, want WDAFailureNotLoopback", mode, err)
 			}
 			rpid := readPIDFile(t, pidFile)
-			if pidAlive(rpid) {
+			if running(rpid) {
 				_ = syscall.Kill(rpid, syscall.SIGKILL)
 				t.Fatalf("mode %s: fake runner pid %d survived loopback gate refusal", mode, rpid)
 			}
@@ -413,7 +413,7 @@ func TestMatrixW4NoSurvivingRunnerAndStalePortMismatch(t *testing.T) {
 		if dur := time.Since(t0); dur > 500*time.Millisecond {
 			t.Fatalf("Owner Stop barrier took %s (> 500ms)", dur)
 		}
-		if pidAlive(rpid) {
+		if running(rpid) {
 			_ = syscall.Kill(rpid, syscall.SIGKILL)
 			t.Fatalf("runner pid %d survived Owner Stop barrier", rpid)
 		}
@@ -459,7 +459,7 @@ func TestMatrixW4NoSurvivingRunnerAndStalePortMismatch(t *testing.T) {
 			t.Fatalf("stale port err = %v, want udid_mismatch", err)
 		}
 		rpid := readPIDFile(t, pidFile)
-		if pidAlive(rpid) {
+		if running(rpid) {
 			_ = syscall.Kill(rpid, syscall.SIGKILL)
 			t.Fatalf("runner pid %d survived udid_mismatch failure", rpid)
 		}
@@ -547,7 +547,7 @@ time.sleep(60)
 		}
 		// Reap zombie in this test parent so pidAlive reflects exit.
 		_ = orphanCmd.Wait()
-		if pidAlive(orphanPID) {
+		if running(orphanPID) {
 			t.Fatalf("orphan runner pid %d survived crash-restart reap", orphanPID)
 		}
 		if c2, derr := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond); derr == nil {
@@ -632,7 +632,7 @@ func TestMatrixW3RunnerStopDuringStartupAndNoLateScreenReady(t *testing.T) {
 		t.Fatal("ScreenReady is true after Owner Stop")
 	}
 	rpid := readPIDFile(t, pidFile)
-	if pidAlive(rpid) {
+	if running(rpid) {
 		_ = syscall.Kill(rpid, syscall.SIGKILL)
 		t.Fatalf("runner pid %d survived Stop during verification", rpid)
 	}
@@ -935,7 +935,7 @@ exit 0
 	if dur := time.Since(t0); dur > 500*time.Millisecond {
 		t.Fatalf("Owner Stop barrier took %s (> 500ms)", dur)
 	}
-	if pidAlive(rpid) {
+	if running(rpid) {
 		t.Fatalf("independent runner pid %d survived Gate.Revoke() return!", rpid)
 	}
 	if serr := <-startDone; serr == nil {
@@ -1196,7 +1196,7 @@ exit 2
 		t.Fatalf("fake lsof was never invoked before startup timeout: %v", serr)
 	}
 	rpid := readPIDFile(t, pidFile)
-	if pidAlive(rpid) {
+	if running(rpid) {
 		_ = syscall.Kill(rpid, syscall.SIGKILL)
 		t.Fatalf("runner pid %d survived incomplete lsof failure", rpid)
 	}

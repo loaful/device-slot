@@ -465,6 +465,9 @@ func TestIOSSelectorValidation(t *testing.T) {
 }
 
 func TestIOSDeviceSetStrictScopingAndCrossPlatformExportEnvSwitching(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 13 s")
+	}
 	sb := newSandbox(t)
 	wantedSet := filepath.Join(sb.tmp, "wanted's set")
 	configuredSet := filepath.Join(sb.tmp, "configured-set")

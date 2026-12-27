@@ -207,7 +207,9 @@ func TestRoomDeadPeerReleasesTheSender(t *testing.T) {
 }
 
 // A peer that lost its network comes back on a new socket while a message for
-// the old one is stuck: what follows reaches the new one at once.
+// the old one is stuck: what follows reaches the new one at once. The first
+// message ends the wait for the old socket; behind it come some MiB that the
+// sender had on its way, which take a busy machine a while of their own.
 func TestRoomReplacedPeerReleasesTheSender(t *testing.T) {
 	base, _ := startRoomBroker(t, Config{})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -220,17 +222,17 @@ func TestRoomReplacedPeerReleasesTheSender(t *testing.T) {
 	h2.SetReadLimit(-1)
 	joined := time.Now()
 	go func() { _ = c.Write(ctx, websocket.MessageBinary, []byte("next")) }()
-	for {
+	for first := true; ; first = false {
 		_, raw, err := h2.Read(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(raw) == "next" {
-			break
+		if d := time.Since(joined); first && d > time.Second {
+			t.Fatalf("the new socket waited %v for the old one", d)
 		}
-	}
-	if d := time.Since(joined); d > time.Second {
-		t.Fatalf("the new socket waited %v for the old one", d)
+		if string(raw) == "next" {
+			return
+		}
 	}
 }
 

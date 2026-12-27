@@ -30,7 +30,9 @@ missing then is not recorded.
 
 `record` builds both versions from git, runs the session and records it.
 `rehearse` runs the same with a fake phone, over the deployed broker, and prints
-it. Run with python3 -I.
+it. `check` (make hil) runs a short session of one built binary, records nothing,
+and exits 1 when a lease failed; with --fake-phone it needs no phone. Run with
+python3 -I.
 """
 import argparse, asyncio, contextlib, importlib.util, json, os, random, shutil, signal, ssl, statistics, subprocess, sys, tempfile, time, urllib.parse
 
@@ -322,8 +324,8 @@ async def session(a, builds, sides, serial):
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         asyncio.get_running_loop().add_signal_handler(sig, task.cancel)
     s = Session(builds, sides, broker(), serial, a.minutes)
-    pictures = [(v, w) for v in ("before", "after") for w, n in (("at_once", a.smooth), ("later", a.later)) for _ in range(n)]
-    starts = [(v, "start") for v in ("before", "after")] * a.starts
+    pictures = [(v, w) for v in builds for w, n in (("at_once", a.smooth), ("later", a.later)) for _ in range(n)]
+    starts = [(v, "start") for v in builds] * a.starts
     for jobs in (pictures, starts):
         random.SystemRandom().shuffle(jobs)
     try:
@@ -337,13 +339,36 @@ async def session(a, builds, sides, serial):
         s.close()
 
 
-def record(a):
-    if start.git("status", "--porcelain"):
-        sys.exit("commit first: the record names its commit")
+def plugged_in():
+    """The serial of the one phone."""
     listed = subprocess.run([sys.executable, "-I", ROOT + "/scripts/adb-socket.py", "devices", "-l"], check=True, stdout=PIPE, text=True).stdout
     phones = [l.split()[0] for l in listed.splitlines()[1:] if l.split()[1:2] == ["device"] and not l.startswith("emulator-")]
     if len(phones) != 1:
         sys.exit("%d phones are connected, want one" % len(phones))
+    return phones[0]
+
+
+def check(a):
+    builds = {"after": os.path.realpath(a.bin)}
+    said = subprocess.run([builds["after"], "--json", "version"], check=True, stdout=PIPE, text=True).stdout
+    print("device-slot %s, commit %.12s" % (json.loads(said)["data"]["version"], json.loads(said)["data"]["commit"]), flush=True)
+    if a.fake_phone:
+        rows, stopped = asyncio.run(on_fake_phone(a, builds))
+    else:
+        rows, stopped = asyncio.run(session(a, builds, {"owner": dict(os.environ), "caller": dict(os.environ)}, plugged_in()))
+        for r in rows:
+            if r.get("smooth", {}).get("swipe_fps") == 0:  # the fake phone's picture never moves
+                r["smooth"]["failed"] = "the picture did not move"
+    failed = sum("failed" in r or "failed" in r.get("smooth", {}) for r in rows)
+    want = a.starts + a.smooth + a.later
+    print("%d of %d leases ran on %s, %d failed%s" % (len(rows), want, "a fake phone" if a.fake_phone else "the phone", failed, "; stopped: " + stopped if stopped else ""))
+    sys.exit(1 if failed or stopped or len(rows) != want else 0)
+
+
+def record(a):
+    if start.git("status", "--porcelain"):
+        sys.exit("commit first: the record names its commit")
+    serial = plugged_in()
     work = os.path.realpath(tempfile.mkdtemp(prefix="ds-phone-builds-", dir="/tmp"))
     try:
         for name, rev in (("before", RELEASED), ("after", "HEAD")):
@@ -352,7 +377,7 @@ def record(a):
             subprocess.run(["go", "build", "-trimpath", "-o", work + "/" + name, "./cmd/device-slot"], cwd=work + "/src-" + name, check=True)
         if a.build_only:
             return
-        rows, stopped = asyncio.run(session(a, {v: work + "/" + v for v in ("before", "after")}, {"owner": dict(os.environ), "caller": dict(os.environ)}, phones[0]))
+        rows, stopped = asyncio.run(session(a, {v: work + "/" + v for v in ("before", "after")}, {"owner": dict(os.environ), "caller": dict(os.environ)}, serial))
     finally:
         shutil.rmtree(work, ignore_errors=True)
     commits = {v: start.git("rev-parse", r + "^{commit}").decode().strip() for v, r in (("before", RELEASED), ("after", "HEAD"))}
@@ -368,12 +393,16 @@ def record(a):
 
 
 async def rehearse(a):
+    rows, stopped = await on_fake_phone(a, dict(b.split("=", 1) for b in a.bin))
+    print(json.dumps(evidence(rows, stopped), indent=1))
+
+
+async def on_fake_phone(a, builds):
     first = script("record-first-picture")
     phone, bench = await first.Phone().start(), await start.setup.Bench().start({})
     try:
         env = bench.base_env | {"DEVICE_SLOT_ADB_PORT": str(phone.port)}
-        rows, stopped = await session(a, dict(b.split("=", 1) for b in a.bin), {"owner": env, "caller": env | {"PATH": os.path.dirname(shutil.which("adb")) + ":/usr/bin:/bin"}}, first.SERIAL)
-        print(json.dumps(evidence(rows, stopped), indent=1))
+        return await session(a, builds, {"owner": env, "caller": env | {"PATH": os.path.dirname(shutil.which("adb")) + ":/usr/bin:/bin"}}, first.SERIAL)
     finally:
         print("left on the phone: %d jars, %d servers" % (len(phone.jars), len(phone.servers)))
         await bench.close()
@@ -383,13 +412,16 @@ async def rehearse(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(required=True)
-    for name, do in (("record", record), ("rehearse", lambda a: asyncio.run(rehearse(a)))):
+    for name, do, (starts, smooth, later, minutes) in (("record", record, (22, 6, 5, 27)), ("rehearse", lambda a: asyncio.run(rehearse(a)), (22, 6, 5, 27)), ("check", check, (3, 2, 1, 8))):
         p = sub.add_parser(name)
-        p.add_argument("--starts", type=int, default=22, help="leases of each version for relay_start")
-        p.add_argument("--smooth", type=int, default=6, help="for first_picture and smooth_relay")
-        p.add_argument("--later", type=int, default=5, help="for first_picture.later")
-        p.add_argument("--minutes", type=float, default=27, help="when no other lease begins")
-        if name == "rehearse":
+        p.add_argument("--starts", type=int, default=starts, help="leases of each version for relay_start")
+        p.add_argument("--smooth", type=int, default=smooth, help="for first_picture and smooth_relay")
+        p.add_argument("--later", type=int, default=later, help="for first_picture.later")
+        p.add_argument("--minutes", type=float, default=minutes, help="when no other lease begins")
+        if name == "check":
+            p.add_argument("--bin", required=True, help="the device-slot to check, such as the candidate's")
+            p.add_argument("--fake-phone", action="store_true", help="see that the check itself works")
+        elif name == "rehearse":
             p.add_argument("--bin", action="append", required=True, help="before=path and after=path")
         else:
             p.add_argument("--build-only", action="store_true", help="only see that both versions build and one phone is there")

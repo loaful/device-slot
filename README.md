@@ -337,11 +337,11 @@ Before removing old `adb-slot` files or aliases, stop older writers, let active 
 
 ```sh
 make build
-make test
-make gate
+make check   # before every merge, under 5 minutes
+make gate    # the full suite, about 40 minutes
 make dist
 ```
 
-`make gate` runs `gofmt`, `go vet`, `go test -race -count=1 ./...`, and the black-box CLI contract gate. It requires Go 1.27+, Bash 4.2+ (the Makefile auto-detects Homebrew Bash ahead of macOS `/bin/bash` 3.2, or pass `BASH=/path/to/bash`), `perl`, `python3`, and a real `adb` binary on `PATH` or standard Android SDK paths.
+`make check` runs `gofmt`, `go vet`, the race tests under `-short`, and the black-box CLI contract gate. `make gate` runs all of `go test -race -count=1 ./...` and times the leases again without the race detector. GitHub Actions runs `make check` on every pull request, and `make gate` every night and on each release candidate (`vX.Y.Z-rc.N`). A release publishes the files of its last candidate unchanged. Both targets require Go 1.27+, Bash 4.2+ (the Makefile auto-detects Homebrew Bash ahead of macOS `/bin/bash` 3.2, or pass `BASH=/path/to/bash`), `perl`, `python3`, and a real `adb` binary on `PATH` or standard Android SDK paths.
 
 Automated tests are hermetic. They use ephemeral loopback fake servers, fake `adb`/`xcrun` shims, and temporary state directories, and never touch `~/.device-slot`, TCP port 5037, the default CoreSimulator device set, or a paired iPhone. For manual macOS GUI acceptance on a logged-in Mac, run `scripts/macos-lend-acceptance.sh` (results go to `docs/evidence/macos-lend-acceptance.md`).

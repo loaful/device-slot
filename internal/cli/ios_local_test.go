@@ -228,6 +228,9 @@ exit 99
 }
 
 func TestIOSLocalDefaultReadOnlyAndOptInBootLifecycle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 13 s")
+	}
 	sb := newSandbox(t)
 	simSet := filepath.Join(sb.tmp, "sim-set")
 	simContainer := filepath.Join(sb.tmp, "sim-data")
@@ -448,6 +451,9 @@ func TestIOSLocalDefaultReadOnlyAndOptInBootLifecycle(t *testing.T) {
 }
 
 func TestIOSLocalVerbsSimulatorAndPhysical(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 24 s")
+	}
 	sb := newSandbox(t)
 	simSet := filepath.Join(sb.tmp, "sim-set")
 	simContainer := filepath.Join(sb.tmp, "sim-container")

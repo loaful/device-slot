@@ -1,0 +1,15 @@
+name: set up
+description: What the tests need of a GitHub machine, after the checkout.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+    - name: a real adb on PATH, and lsof where macOS has it
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+        [ -x /usr/sbin/lsof ] || sudo ln -s "$(command -v lsof)" /usr/sbin/lsof

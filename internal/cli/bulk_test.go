@@ -12,6 +12,9 @@ import (
 // An upload at full speed shares the direct way with the inputs. It must fill
 // the link and still keep them short of a long queue, however long it lasts.
 func TestInputBesideAnUploadOnDirect(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes half a minute")
+	}
 	for _, c := range []struct {
 		mbps  float64
 		added time.Duration
@@ -87,6 +90,9 @@ func TestDownloadAfterAnUpload(t *testing.T) {
 // Short transfers on a long way beside a watched screen: each begins with what
 // the last one found out about the link and does not feel its way up again.
 func TestTransfersInTurnWhileWatched(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 12 s")
+	}
 	const (
 		mbps = 50
 		name = "/data/local/tmp/turn"
@@ -142,6 +148,9 @@ func TestTransfersInTurnWhileWatched(t *testing.T) {
 // Somebody opens the screen while a transfer runs: the transfer lets its queue
 // drain and goes on, it does not start again from nothing.
 func TestUploadGoesOnWhenTheScreenOpens(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 12 s")
+	}
 	const mbps = 50
 	l := startLab(t, labConfig{RTT: 200 * time.Millisecond, Mbps: mbps})
 	up, err := l.startUpload()

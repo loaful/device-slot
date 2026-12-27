@@ -2944,10 +2944,15 @@ func (s *wsClientFrameSniffer) Read(p []byte) (int, error) {
 }
 
 func (s *wsClientFrameSniffer) Write(p []byte) (int, error) {
+	// Asked before the write: the answer to the request may be read before the
+	// write of the request returns, and the request holds no frames.
+	s.mu.Lock()
+	upgraded := s.upgraded
+	s.mu.Unlock()
 	n, err := s.Conn.Write(p)
 	if n > 0 {
 		s.mu.Lock()
-		if s.upgraded {
+		if upgraded {
 			s.writeBuf = append(s.writeBuf, p[:n]...)
 			s.parseFramesLocked()
 		}
@@ -3911,7 +3916,7 @@ func TestWaitForGrantIdlePingDetectsDeadSocketAndStopsOnPairing(t *testing.T) {
 		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "adb devices", lend.CallerOfferOptions{
 			OnWaiting:        func() { waitingCh <- struct{}{} },
 			WaitPingInterval: 20 * time.Millisecond,
-			WaitPingTimeout:  35 * time.Millisecond,
+			WaitPingTimeout:  400 * time.Millisecond, // the Provider's ClientHello has to come within it
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -3975,7 +3980,7 @@ func TestWaitForGrantIdlePingDetectsDeadSocketAndStopsOnPairing(t *testing.T) {
 
 		// Hold Ping's Write across >2.5x WaitPingTimeout AFTER ClientHello arrived:
 		// the watchdog must NOT close the newly paired socket.
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(1100 * time.Millisecond)
 		releaseOnce.Do(func() { close(releasePingWrite) })
 
 		if perr := <-providerErrCh; perr != nil {

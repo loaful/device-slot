@@ -420,6 +420,9 @@ func (m *relayPicture) messages(t *testing.T, c *relayMessages, cfg labConfig, s
 // for scripts/record-relay-picture.sh, which runs it again and again with
 // another DEVICE_SLOT_EVIDENCE_RUN and judges all runs together.
 func TestRelayPicture(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes half a minute")
+	}
 	const swipes, span = 3, 4 * time.Second
 	m := &relayPicture{}
 	dir := os.Getenv("DEVICE_SLOT_EVIDENCE_DIR")
