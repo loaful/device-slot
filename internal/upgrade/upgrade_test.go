@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -66,7 +67,7 @@ func TestCompareOrdersPrereleases(t *testing.T) {
 			if !okA || !okB {
 				t.Fatalf("ParseVersion(%q), ParseVersion(%q) = %v, %v", older, newer, okA, okB)
 			}
-			if got, want := Compare(a, b), sign(i-j); got != want {
+			if got, want := cmp.Compare(Compare(a, b), 0), cmp.Compare(i, j); got != want {
 				t.Errorf("Compare(%q, %q) = %d, want %d", older, newer, got, want)
 			}
 		}
