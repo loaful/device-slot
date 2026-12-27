@@ -225,7 +225,7 @@ func Negotiate(ctx context.Context, p NegotiateParams) (Negotiated, error) {
 			relayGone = time.After(relayWait)
 		}
 		select {
-		case err := <-shook:
+		case err := <-shook: // which also comes soon after nctx has ended
 			if err != nil {
 				return n.failed(n.phase(), n.why(ctx, nctx, err))
 			}
@@ -301,9 +301,6 @@ func Negotiate(ctx context.Context, p NegotiateParams) (Negotiated, error) {
 
 		case <-relayGone:
 			return n.failed(tunnel.PhaseRelayDial, envelope.New(envelope.CodeBrokerUnreachable, "relay did not connect in time"))
-
-		case <-nctx.Done():
-			return n.failed(n.phase(), n.why(ctx, nctx, nctx.Err()))
 		}
 	}
 }
