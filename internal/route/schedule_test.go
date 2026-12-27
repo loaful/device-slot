@@ -45,14 +45,19 @@ const scheduleRuns = 1200
 
 // TestRandomSchedules drives both selectors through random commands, viewers,
 // idle times, moves and cuts on direct, TURN and relay routes, and judges when
-// each side suspected its route against what the network did.
+// each side suspected its route against what the network did. A short run takes
+// a sixth of the schedules.
 func TestRandomSchedules(t *testing.T) {
+	runs := scheduleRuns
+	if testing.Short() {
+		runs /= 6
+	}
 	ev := &scheduleEvidence{}
 	t.Run("run", func(t *testing.T) {
 		for w := range 12 {
 			t.Run(fmt.Sprint(w), func(t *testing.T) {
 				t.Parallel()
-				for i := w; i < scheduleRuns; i += 12 {
+				for i := w; i < runs; i += 12 {
 					schedule(t, ev, i)
 				}
 			})
@@ -61,7 +66,7 @@ func TestRandomSchedules(t *testing.T) {
 	for kind, first := range ev.first {
 		t.Errorf("%s: %d; first: %s", kind, ev.failed[kind], first)
 	}
-	if ev.Runs < 1000 || ev.BusyRelayRuns < 10 || ev.ForcedRelayRuns == 0 || ev.Cuts == 0 || ev.SingleSocketDeaths == 0 || ev.BusySocketDeaths == 0 {
+	if ev.Runs < runs*5/6 || ev.BusyRelayRuns < runs/120 || ev.ForcedRelayRuns == 0 || ev.Cuts == 0 || ev.SingleSocketDeaths == 0 || ev.BusySocketDeaths == 0 {
 		t.Errorf("the schedules covered too little: %+v", ev.Runs)
 	}
 	b, err := json.MarshalIndent(ev, "", "  ")

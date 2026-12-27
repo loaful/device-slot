@@ -1,4 +1,4 @@
-.PHONY: build test check gate static gate-race gate-timing contract install dist clean
+.PHONY: build test check check-cli check-packages gate gate-parts static gate-race gate-timing contract hil install dist clean
 
 # install puts the binary at $(DESTDIR)$(BINDIR)/device-slot.
 PREFIX ?= $(HOME)/.local
@@ -21,14 +21,26 @@ test:
 	go test -race ./...
 
 # check is the commit stage, run before every land and by ci.yml: build, format,
-# vet, the race suite without the tests that say testing.Short() leaves them
-# out, and the CLI contract.
+# vet, the CLI contract, and the race suite without what a short run leaves out
+# (testing.Short). The tests of internal/cli run one after the other and mostly
+# wait, so they go into several processes, beside the other packages.
+CHECK_SHARDS ?= 6
 check: static contract
-	go test -short -race -count=1 -timeout 10m ./...
+	$(MAKE) -j2 check-cli check-packages
+
+check-cli:
+	scripts/test-shards.sh $(CHECK_SHARDS) ./internal/cli -short -race -count=1 -timeout 10m
+
+check-packages:
+	go test -short -race -count=1 -timeout 10m $$(go list ./... | grep -v '/internal/cli$$')
 
 # gate is the full suite. full.yml runs its parts on a release candidate and at
-# night, each on a machine of its own.
-gate: static contract gate-race gate-timing
+# night, each on a machine of its own, and learns them from gate-parts.
+GATE_PARTS := static contract gate-race gate-timing
+gate: $(GATE_PARTS)
+
+gate-parts:
+	@printf '%s\n' $(GATE_PARTS) | jq -Rnc '[inputs]'
 
 static:
 	test -z "$$(gofmt -l .)"
@@ -47,6 +59,14 @@ gate-timing:
 contract: build
 	@test -n "$(BASH)" || { echo "the CLI contract requires Bash 4.2+ (install Homebrew bash, put it first on PATH, or pass BASH=/path/to/bash)" >&2; exit 2; }
 	$(BASH) scripts/verify-cli-contract.sh --profile tests/device-slot.env bin/device-slot
+
+# hil leases the one phone that is plugged in and looks at its screen over the
+# saved broker, about 5 minutes. A release needs it on the candidate's files:
+# make hil BIN=<the unpacked candidate>/device-slot
+BIN ?= bin/device-slot
+hil:
+	@test -x "$(BIN)" || { echo "hil: no program at $(BIN); run make build, or pass BIN=" >&2; exit 2; }
+	python3 -I scripts/record-phone.py check --bin "$(BIN)"
 
 # dist builds cross-compiled tarballs (device-slot + README + SKILL docs)
 # and verifies SHA256SUMS from a clean git tree.

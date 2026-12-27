@@ -384,6 +384,9 @@ func TestExecRelativePATHAndPassthroughSchema(t *testing.T) {
 }
 
 func TestExecCleanupNotBlockedBySlowConcurrentUnknownRelease(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 11 s")
+	}
 	sb := newSandbox(t)
 	childReady := filepath.Join(sb.tmp, "child-ready")
 	adbEntered := filepath.Join(sb.tmp, "adb-entered")

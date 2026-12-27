@@ -1303,6 +1303,9 @@ func shortLinkGrace(t *testing.T) {
 // within the release budget, return confirmed=false ("release unconfirmed"), and
 // leave zero sockets behind.
 func TestBorrowHoldLostTerminalFrameReportsReleaseUnconfirmed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes a minute")
+	}
 	shortLinkGrace(t)
 	t.Run("before_the_loss_is_detected", func(t *testing.T) { runBorrowReleaseOverBlackhole(t, false) })
 	t.Run("while_reconnecting", func(t *testing.T) { runBorrowReleaseOverBlackhole(t, true) })
@@ -1734,6 +1737,9 @@ func TestBorrowOfferWaitEnforcesSplitWallMonotonicDeadlines(t *testing.T) {
 // borrow_ended with cause=owner_revoked (distinct from disconnected, no
 // release_confirmed field) while still propagating child exit status.
 func TestBorrowCommandModeReportsDisconnectedAndOwnerRevokedDistinctly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes half a minute")
+	}
 	shortLinkGrace(t)
 	runCase := func(t *testing.T, triggerOwnerStop bool) (int, borrowEndedEvent) {
 		t.Helper()

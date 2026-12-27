@@ -230,6 +230,9 @@ func testInstallScriptAsks(t *testing.T, scriptPath string, env func(t *testing.
 		}
 	})
 	t.Run("giving_up_on_the_broker_keeps_the_install", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("takes 23 s")
+		}
 		t.Parallel()
 		for _, shell := range []string{"/bin/sh", "/bin/dash", "/bin/bash"} {
 			if _, err := os.Stat(shell); err != nil {

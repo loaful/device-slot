@@ -287,6 +287,9 @@ func TestLendOfferHoldsNoCallerDescriptor(t *testing.T) {
 // phase: a stale --fence is fence_mismatch and touches nothing; an unclaimed
 // offer releases at claim expiry with `offer_expired`, keeping the fence.
 func TestLendOfferStopExpiryAndStaleFence(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 11 s")
+	}
 	s := newOfferSandbox(t)
 	d := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical", "--claim-ttl", "10s"))
 	lease := d["lease_id"].(string)

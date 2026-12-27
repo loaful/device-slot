@@ -1,0 +1,75 @@
+# Publishes the files that the highest release candidate built and tested.
+# Nothing is rebuilt here.
+name: release
+
+on:
+  push:
+    tags: ["v*", "!v*-*"]
+
+permissions:
+  contents: read
+
+env:
+  BINARY: device-slot
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+    outputs:
+      run_id: ${{ steps.verify.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: scripts/verify-promote.sh --ci "$TAG" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: candidate
+          path: dist
+          run-id: ${{ needs.verify.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: check the checksums and the version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          mkdir "$RUNNER_TEMP/smoke"
+          tar -C "$RUNNER_TEMP/smoke" -xzf dist/*_linux_amd64.tar.gz
+          bin=$(find "$RUNNER_TEMP/smoke" -type f -name "$BINARY")
+          said=$("$bin" version)
+          echo "$said"
+          version=${TAG#v}
+          grep -Eq "(^|[^0-9.])${version//./\\.}([^0-9.-]|\$)" <<<"$said"
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # checkout can leave the tag lightweight, without its message
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git tag -l "$TAG" --format='%(contents:body)' > notes.md
+          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-file notes.md

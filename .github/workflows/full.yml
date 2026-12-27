@@ -1,0 +1,107 @@
+# The full suite: release candidates, nightly, and by hand. A candidate also
+# builds the files that release.yml later publishes unchanged. This workflow
+# stays read-only and uses no secret, so a candidate cannot publish anything.
+name: full
+
+on:
+  push:
+    tags: ["v*-*"]
+  schedule:
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      skip: ${{ steps.plan.outputs.skip }}
+      parts: ${{ steps.parts.outputs.parts }}
+    steps:
+      - id: plan
+        name: check the tag, or skip a commit that is already green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = tag ]; then
+            re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$'
+            if ! [[ $REF_NAME =~ $re ]]; then
+              echo "::error::$REF_NAME is not a candidate tag (vX.Y.Z-rc.N)"
+              exit 1
+            fi
+            echo "version=${REF_NAME%-rc.*}" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT" = schedule ]; then
+            green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/full.yml/runs?head_sha=$SHA&status=success&per_page=1" --jq .total_count)
+            if [ "$green" -gt 0 ]; then
+              echo "::notice::$SHA is already green"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - uses: actions/checkout@v7
+      - id: parts
+        name: read the parts of make gate
+        run: |
+          set -euo pipefail
+          parts=$(make -s gate-parts)
+          jq -e 'length > 0' <<<"$parts"
+          echo "parts=$parts" >> "$GITHUB_OUTPUT"
+
+  gate:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.plan.outputs.parts) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: put adb on PATH
+        run: echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - name: make ${{ matrix.part }}
+        env:
+          PART: ${{ matrix.part }}
+        run: make "$PART"
+
+  # Runs beside gate, so the device tests can start on the candidate early.
+  candidate:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # The files carry the final version number, vX.Y.Z without -rc.N.
+      - name: build
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          make dist VERSION="$VERSION"
+          cd dist && sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: candidate
+          path: dist/
+          if-no-files-found: error
+          overwrite: true # a rerun of this job replaces its own upload
+          retention-days: 90

@@ -24,6 +24,9 @@ import (
 // From the Owner's click to the first picture: 1.5 s on a direct route, 4.5 s
 // over the relay, whether it was asked for or UDP does not pass.
 func TestLabFirstPicture(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 11 s")
+	}
 	for name, c := range map[string]struct {
 		cfg   labConfig
 		paths string
@@ -95,6 +98,9 @@ func TestLabScreenNobodyOpens(t *testing.T) {
 // A direct route that only comes late does not keep the lease waiting, and it
 // is taken when it is there.
 func TestLabLateDirectRoute(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 17 s")
+	}
 	for _, late := range []time.Duration{710 * time.Millisecond, 2 * time.Second, 5 * time.Second} {
 		t.Run(late.String(), func(t *testing.T) {
 			begun := make(chan struct{})
@@ -185,6 +191,9 @@ func TestLabOwnerStopDuringSetup(t *testing.T) {
 	for _, at := range []string{"round", "route", "handshake", "screen", "running"} {
 		for _, dead := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/dead=%t", at, dead), func(t *testing.T) {
+				if testing.Short() && at == "handshake" {
+					t.Skip("takes 22 s")
+				}
 				reached := make(chan struct{})
 				var once sync.Once
 				hit := func() { once.Do(func() { close(reached) }) }
@@ -331,6 +340,9 @@ func TestLabLendStopWaitsForTheCleanup(t *testing.T) {
 // Whoever asks for a service and leaves before the answer gets nothing done on
 // the phone, whether or not some input came first.
 func TestLabAbandonedOpenNeverReachesThePhone(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 10 s")
+	}
 	for _, tr := range []lend.TransportMode{lend.TransportDirect, lend.TransportRelay} {
 		t.Run(string(tr), func(t *testing.T) {
 			l := startLab(t, labConfig{Transport: tr})

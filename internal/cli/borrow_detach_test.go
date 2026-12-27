@@ -224,6 +224,9 @@ func TestBorrowDetachLifecycle(t *testing.T) {
 // TestBorrowDetachPendingOutcomes: release while pending cancels, a denial
 // and a dead worker are told apart, and an unknown id is not_found.
 func TestBorrowDetachPendingOutcomes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 15 s")
+	}
 	r := newBorrowDetachRig(t)
 
 	// Release while pending; $(...) shape for the timing.
