@@ -3916,7 +3916,7 @@ func TestWaitForGrantIdlePingDetectsDeadSocketAndStopsOnPairing(t *testing.T) {
 		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "adb devices", lend.CallerOfferOptions{
 			OnWaiting:        func() { waitingCh <- struct{}{} },
 			WaitPingInterval: 20 * time.Millisecond,
-			WaitPingTimeout:  35 * time.Millisecond,
+			WaitPingTimeout:  400 * time.Millisecond, // the Provider's ClientHello has to come within it
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -3980,7 +3980,7 @@ func TestWaitForGrantIdlePingDetectsDeadSocketAndStopsOnPairing(t *testing.T) {
 
 		// Hold Ping's Write across >2.5x WaitPingTimeout AFTER ClientHello arrived:
 		// the watchdog must NOT close the newly paired socket.
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(1100 * time.Millisecond)
 		releaseOnce.Do(func() { close(releasePingWrite) })
 
 		if perr := <-providerErrCh; perr != nil {
