@@ -203,9 +203,11 @@ func (f *cliFakeScreenUpstream) handle(conn net.Conn) {
 		case strings.HasPrefix(req, "localabstract:scrcpy_"):
 			scid := strings.TrimPrefix(req, "localabstract:scrcpy_")
 			f.mu.Lock()
-			f.accepts[scid]++
-			acc := f.accepts[scid]
 			sec := f.secondCh[scid]
+			if sec != nil { // before its server listens, a phone refuses and counts nothing
+				f.accepts[scid]++
+			}
+			acc := f.accepts[scid]
 			rst := f.resetCh[scid]
 			f.mu.Unlock()
 			if sec == nil || acc > 2 {
