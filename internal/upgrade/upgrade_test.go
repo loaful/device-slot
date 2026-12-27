@@ -49,6 +49,30 @@ func TestParseVersionAndNewer(t *testing.T) {
 	}
 }
 
+// TestCompareOrdersPrereleases walks one X.Y.Z from its oldest prerelease to
+// the release; every version is older than each one after it.
+func TestCompareOrdersPrereleases(t *testing.T) {
+	order := []string{
+		"v3.0.0-1", "v3.0.0-2", "v3.0.0-10",
+		"v3.0.0-alpha", "v3.0.0-alpha.1", "v3.0.0-alpha.beta", "v3.0.0-beta.2",
+		"v3.0.0-rc.1", "v3.0.0-rc.2", "v3.0.0-rc.2-3-gabcdef0", "v3.0.0-rc.10",
+		"v3.0.0-rc.99999999999999999999", "v3.0.0-rc.100000000000000000000",
+		"v3.0.0",
+	}
+	for i, older := range order {
+		for j, newer := range order {
+			a, okA := ParseVersion(older)
+			b, okB := ParseVersion(newer)
+			if !okA || !okB {
+				t.Fatalf("ParseVersion(%q), ParseVersion(%q) = %v, %v", older, newer, okA, okB)
+			}
+			if got, want := Compare(a, b), sign(i-j); got != want {
+				t.Errorf("Compare(%q, %q) = %d, want %d", older, newer, got, want)
+			}
+		}
+	}
+}
+
 func TestDetectInstallHomebrewCellarAndStandalone(t *testing.T) {
 	root := t.TempDir()
 	keg := filepath.Join(root, "Cellar", "device-slot", "0.1.0", "bin")
