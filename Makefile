@@ -1,4 +1,4 @@
-.PHONY: build test gate install dist clean
+.PHONY: build test check gate static gate-race gate-timing contract install dist clean
 
 # install puts the binary at $(DESTDIR)$(BINDIR)/device-slot.
 PREFIX ?= $(HOME)/.local
@@ -20,18 +20,33 @@ build:
 test:
 	go test -race ./...
 
-# gate is the full pre-merge check: format, vet, race test suite, the lease
-# matrix, the gaps at its transport, bulk beside input, the end of a lease and
-# the start of an offer again without the race detector, which measures their
-# times (about 15 minutes), and the unmodified
-# black-box CLI contract gate against a fresh build.
-gate: build
+# check is the commit stage, run before every land and by ci.yml: build, format,
+# vet, the race suite without the tests that say testing.Short() leaves them
+# out, and the CLI contract.
+check: static contract
+	go test -short -race -count=1 -timeout 10m ./...
+
+# gate is the full suite. full.yml runs its parts on a release candidate and at
+# night, each on a machine of its own.
+gate: static contract gate-race gate-timing
+
+static:
 	test -z "$$(gofmt -l .)"
 	go vet ./...
+
+gate-race:
 	go test -race -count=1 -timeout 30m ./...
+
+# gate-timing runs the lease matrix, the gaps at its transport, bulk beside
+# input, the end of a lease and the start of an offer again without the race
+# detector, which measures their times (about 15 minutes).
+gate-timing:
 	go test -count=1 -p 1 -timeout 30m -run '^(TestMatrix|TestReentry|TestRelayPicture|TestGapsAtTheTransport|TestInputBesideAnUploadOnDirect|TestDownloadAfterAnUpload|TestTransfersInTurnWhileWatched|TestUploadGoesOnWhenTheScreenOpens|TestOwnerStopIsHeardAfterTheDataEnds|TestLeavingConfirmsTheTerminalMessage|TestCloseDoesNotWaitForAStalledRoute|TestLendOfferOneCommandEveryDeviceKind|TestLendOfferHoldsNoCallerDescriptor|TestScreenServeDetachWithUI|TestBorrowDetachPendingOutcomes)$$' ./internal/leaseconn ./internal/cli
-	@test -n "$(BASH)" || { echo "gate requires Bash 4.2+ (install Homebrew bash, put it first on PATH, or pass BASH=/path/to/bash)" >&2; exit 2; }
-	$(BASH) $(HOME)/.agents/skills/agent-cli-design/scripts/verify-cli-contract.sh --profile tests/device-slot.env bin/device-slot
+
+# contract is the unmodified black-box CLI contract check against a fresh build.
+contract: build
+	@test -n "$(BASH)" || { echo "the CLI contract requires Bash 4.2+ (install Homebrew bash, put it first on PATH, or pass BASH=/path/to/bash)" >&2; exit 2; }
+	$(BASH) scripts/verify-cli-contract.sh --profile tests/device-slot.env bin/device-slot
 
 # dist builds cross-compiled tarballs (device-slot + README + SKILL docs)
 # and verifies SHA256SUMS from a clean git tree.
