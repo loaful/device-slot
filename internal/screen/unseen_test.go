@@ -6,7 +6,10 @@ package screen_test
 
 import (
 	"context"
+	"net"
+	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -347,6 +350,98 @@ func TestTextAfterATurnThatEndedTheCapture(t *testing.T) {
 			}
 			if err := c.text(); err != nil {
 				t.Errorf("the second text after the turn: %v", err)
+			}
+		})
+	}
+}
+
+// toldConn is the proxy's end of a connection whose reader is as fast as one can
+// be: told runs when the record that shows the turn is in the socket, before the
+// proxy gets back from the write.
+type toldConn struct {
+	*net.UnixConn
+	shows screen.RecordType
+	once  sync.Once
+	told  func()
+}
+
+func (c *toldConn) Write(b []byte) (int, error) {
+	n, err := c.UnixConn.Write(b) // one record
+	if err == nil && screen.RecordType(b[4]) == c.shows {
+		c.once.Do(c.told)
+	}
+	return n, err
+}
+
+func (c *toldConn) SyscallConn() (syscall.RawConn, error) {
+	raw, err := c.UnixConn.SyscallConn()
+	return toldRawConn{raw, c}, err
+}
+
+type toldRawConn struct {
+	syscall.RawConn
+	c *toldConn
+}
+
+// Write is for the records that show something alone.
+func (r toldRawConn) Write(f func(fd uintptr) bool) error {
+	err := r.RawConn.Write(f)
+	if err == nil {
+		r.c.once.Do(r.c.told)
+	}
+	return err
+}
+
+// Whoever has read a refusal or a picture may type for it at once, over a
+// connection of their own, however soon that is.
+func TestWhoeverHasReadTheAnswerIsNotRefusedForIt(t *testing.T) {
+	turned := ofGen("1", 2, 200, 120)
+	for _, tc := range []struct {
+		name  string
+		shows screen.RecordType
+		do    func(h *answeringHost, c *localScreenConn)
+	}{
+		{"a refusal", screen.RecordAck, func(_ *answeringHost, c *localScreenConn) {
+			c.send(screen.RecordInput, text(1, turned, "hi"))
+		}},
+		{"a shot", screen.RecordVideo, func(_ *answeringHost, c *localScreenConn) {
+			c.send(screen.RecordControl, screen.ControlMessage{Op: "shot", StreamGen: "1"})
+		}},
+		{"a picture", screen.RecordVideo, func(h *answeringHost, c *localScreenConn) {
+			c.send(screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"})
+			h.asked("stream")
+			h.group(turned, 9, 0)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startAnsweringHost(t, ofGen("1", 1, 120, 200))
+			c := commands{t, h.proxy}
+			c.shot()
+			h.show(turned)
+			c.knows(turned)
+
+			ln, err := net.Listen("unix", filepath.Join(screen.ShortTmpDirForTest(t), "s"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			reader := dialLocalScreen(t, ln.Addr().String())
+			defer reader.conn.Close()
+			conn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := make(chan error, 1)
+			go h.proxy.ServeLocalForTest(&toldConn{UnixConn: conn.(*net.UnixConn), shows: tc.shows, told: func() { next <- c.text() }})
+			reader.waitFor(5*time.Second, "a hello", func(r []screen.RawRecord) bool { return len(hellosOf(r)) == 1 })
+			tc.do(h, reader)
+			select {
+			case err := <-next:
+				if err != nil {
+					t.Fatalf("text after %s that was read: %v", tc.name, err)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatalf("%s was not written", tc.name)
 			}
 		})
 	}

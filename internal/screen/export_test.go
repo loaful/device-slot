@@ -179,6 +179,9 @@ func ShortTmpDirForTest(t *testing.T) string {
 	return dir
 }
 
+// ServeLocalForTest serves conn as a connection of the screen.sock.
+func (p *RemoteProxy) ServeLocalForTest(conn net.Conn) { handleProxyLocalConn(p, conn) }
+
 func (p *RemoteProxy) ActiveLaneForTest() *tunnel.ScreenLane {
 	p.laneMu.Lock()
 	defer p.laneMu.Unlock()

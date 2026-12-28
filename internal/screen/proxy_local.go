@@ -289,9 +289,12 @@ func runProxyLocalWriter(p *RemoteProxy, l *proxyLocal, ctx context.Context, can
 				l.taken.Store(binary.BigEndian.Uint64(r.Body[4:12]))
 			}
 			var err error
-			if r.Type == RecordHello {
+			switch {
+			case r.Type == RecordHello:
 				err = l.writeHello(r)
-			} else {
+			case isKeyFrame(r):
+				err = p.show(l, r, nil)
+			default:
 				err = writeConnRaw(&l.writeMu, l.conn, r)
 			}
 			if err != nil {
@@ -304,9 +307,6 @@ func runProxyLocalWriter(p *RemoteProxy, l *proxyLocal, ctx context.Context, can
 					l.written.Store(binary.BigEndian.Uint64(r.Body[4:12]))
 					signalProxyQueue(p.creditKick)
 				}
-				if f, err := DecodeVideoRecord(r.Body); err == nil && f.Flags&FlagVideoKeyFrame != 0 {
-					p.saw(l.knows())
-				}
 			case RecordEnd:
 				cancel()
 				_ = l.conn.Close()
@@ -316,6 +316,14 @@ func runProxyLocalWriter(p *RemoteProxy, l *proxyLocal, ctx context.Context, can
 			return
 		}
 	}
+}
+
+func isKeyFrame(r RawRecord) bool {
+	if r.Type != RecordVideo {
+		return false
+	}
+	f, err := DecodeVideoRecord(r.Body)
+	return err == nil && f.Flags&FlagVideoKeyFrame != 0
 }
 
 func writeConnJSON(mu *sync.Mutex, conn net.Conn, typ RecordType, v any) error {

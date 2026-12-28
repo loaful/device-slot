@@ -479,16 +479,18 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fres
 		if err := l.writeHello(helloRecord(s.hello)); err != nil {
 			return err
 		}
-		for _, rec := range s.frames {
-			if err := writeConnRaw(&l.writeMu, l.conn, rec); err != nil {
+		for i, rec := range s.frames {
+			var err error
+			if i < len(s.frames)-1 {
+				err = writeConnRaw(&l.writeMu, l.conn, rec)
+			} else {
+				err = p.show(l, rec, &s.hello)
+			}
+			if err != nil {
 				return err
 			}
 		}
-		if err := writeConnJSON(&l.writeMu, l.conn, RecordEnd, EndMessage{Code: "ok"}); err != nil {
-			return err
-		}
-		p.saw(s.hello)
-		return nil
+		return writeConnJSON(&l.writeMu, l.conn, RecordEnd, EndMessage{Code: "ok"})
 	case <-ctx.Done():
 		return ctx.Err()
 	}

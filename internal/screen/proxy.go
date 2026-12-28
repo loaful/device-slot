@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -565,14 +566,56 @@ func (p *RemoteProxy) learnLocked(hello HelloMessage) bool {
 	return true
 }
 
-// saw notes that somebody who uses the lease knows of h: a picture of it, or a
-// refusal because of it, has been written to a connection.
-func (p *RemoteProxy) saw(h HelloMessage) {
-	p.seenMu.Lock()
-	defer p.seenMu.Unlock()
-	if h.after(p.seen) {
-		p.seen = h
+// show writes rec to l, a picture of h or a refusal because of it, and notes h as
+// seen in one step with its last byte: whoever has read rec may act on it at once,
+// over a connection of their own, and what was not written in full shows nothing.
+// Without h it is the geometry that l knows by then. No lock but that of l is held
+// while l does not read.
+func (p *RemoteProxy) show(l *proxyLocal, rec RawRecord, h *HelloMessage) error {
+	buf, err := encodeRawRecordBytes(rec.Type, rec.Body)
+	if err != nil {
+		return err
 	}
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+	if h == nil {
+		h = &l.hello
+	}
+	sock, ok := l.conn.(syscall.Conn)
+	if !ok {
+		return errors.New("a screen connection is not a socket")
+	}
+	raw, err := sock.SyscallConn()
+	if err != nil {
+		return err
+	}
+	// The socket does not block: when it is full, raw waits until it takes more.
+	write := func(fd uintptr) error {
+		p.seenMu.Lock()
+		defer p.seenMu.Unlock()
+		n, err := syscall.Write(int(fd), buf)
+		buf = buf[max(n, 0):]
+		if len(buf) == 0 && h.after(p.seen) {
+			p.seen = *h
+		}
+		return err
+	}
+	var failed error
+	if err := raw.Write(func(fd uintptr) bool {
+		for len(buf) > 0 && failed == nil {
+			switch err := write(fd); err {
+			case nil, syscall.EINTR:
+			case syscall.EAGAIN:
+				return false
+			default:
+				failed = err
+			}
+		}
+		return true
+	}); err != nil {
+		return err
+	}
+	return failed
 }
 
 // unseen reports whether in is meant for a screen that nobody has seen, as far as
