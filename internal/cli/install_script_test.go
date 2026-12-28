@@ -48,6 +48,9 @@ func TestInstallScript(t *testing.T) {
 		shellBin = "/bin/dash"
 	}
 
+	// A test that fails shows each of its runs in full. After "Segmentation fault"
+	// a Mac has a report in ~/Library/Logs/DiagnosticReports that names the program:
+	// it was dash itself, in a subshell, the one time that this was seen.
 	runPiped := func(t *testing.T, env []string, args ...string) (string, string, error) {
 		t.Helper()
 		shArgs := []string{}
@@ -64,6 +67,11 @@ func TestInstallScript(t *testing.T) {
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		err := cmd.Run()
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("%s %q: %v\nstdout:\n%s\nstderr:\n%s", shellBin, args, err, &stdout, &stderr)
+			}
+		})
 		return stdout.String(), stderr.String(), err
 	}
 

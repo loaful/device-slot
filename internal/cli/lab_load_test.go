@@ -20,9 +20,11 @@ import (
 	"github.com/loaful/device-slot/internal/screen"
 )
 
-// service opens one adb service on the borrower's side.
+// service opens one adb service on the borrower's side. The dial has no time-out:
+// the kernel takes it or refuses it at once, whether or not anybody accepts, so one
+// could only run out while this process gets no processor.
 func (l *lab) service(name string) (net.Conn, error) {
-	c, err := net.DialTimeout("unix", strings.TrimPrefix(l.hold.ADBServerSocket, "localfilesystem:"), time.Second)
+	c, err := net.Dial("unix", strings.TrimPrefix(l.hold.ADBServerSocket, "localfilesystem:"))
 	if err != nil {
 		return nil, err
 	}
