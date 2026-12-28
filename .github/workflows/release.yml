@@ -33,8 +33,33 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: scripts/verify-promote.sh --ci "$TAG" >> "$GITHUB_OUTPUT"
 
-  publish:
+  # A rerun of full.yml keeps the run's id and replaces its files. So name the
+  # upload itself, and only then see that its run is still green: files
+  # replaced after that are gone, and publish fails.
+  files:
     needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      artifact_id: ${{ steps.files.outputs.artifact_id }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.verify.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          id=$(gh api "$run/artifacts?name=candidate&per_page=100" --jq '[.artifacts[] | select(.expired | not)] | max_by(.created_at) | .id // empty')
+          [ -n "$id" ] || { echo "run $RUN_ID has no candidate files left" >&2; exit 1; }
+          said=$(gh api "$run" --jq '"\(.status) \(.conclusion)"')
+          [ "$said" = "completed success" ] || { echo "run $RUN_ID is now: $said" >&2; exit 1; }
+          echo "artifact_id=$id" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [verify, files]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -46,7 +71,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
-          name: candidate
+          artifact-ids: ${{ needs.files.outputs.artifact_id }}
           path: dist
           run-id: ${{ needs.verify.outputs.run_id }}
           github-token: ${{ github.token }}

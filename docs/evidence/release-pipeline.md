@@ -36,7 +36,7 @@ $ git diff --name-only a796e60 3a1bc54
 .github/workflows/full.yml
 ```
 
-`release.yml` publishes these files and builds none.
+These files are from a trial and were never published. For a real version, `release.yml` builds nothing: it publishes the files that the green `full.yml` run of the highest candidate uploaded. It names that upload by its id and then sees that the run is still green. So the files of a run that was started again are published only when it is green again, and files that are replaced during the release make it fail.
 
 ## The promotion check
 
