@@ -2,6 +2,7 @@ package screen
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"sync"
 	"time"
@@ -482,11 +483,16 @@ func runProxyAckResponder(ctx context.Context, p *RemoteProxy, inflight <-chan p
 		} else {
 			ack.ID, ack.EchoNonce = fl.origID, 0
 		}
-		if writeConnJSON(&l.writeMu, l.conn, RecordAck, ack) != nil {
+		var err error
+		if ack.Code == envelope.CodeSuperseded {
+			raw, _ := json.Marshal(ack)
+			err = p.show(l, RawRecord{Type: RecordAck, Body: raw}, nil)
+		} else {
+			err = writeConnJSON(&l.writeMu, l.conn, RecordAck, ack)
+		}
+		if err != nil {
 			dead = true
 			_ = l.conn.Close()
-		} else if ack.Code == envelope.CodeSuperseded {
-			p.saw(l.knows())
 		}
 	}
 }

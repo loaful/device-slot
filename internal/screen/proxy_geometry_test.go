@@ -3,7 +3,9 @@ package screen
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"net"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -17,6 +19,24 @@ func videoRecord(epoch uint32, seq uint64) RawRecord {
 	return RawRecord{Type: RecordVideo, Body: append(b, make([]byte, 16)...)}
 }
 
+// unixPair is a connection of a screen.sock: its end at the proxy, and the reader's.
+func unixPair(t *testing.T) (near, far net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("unix", filepath.Join(ShortTmpDirForTest(t), "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if far, err = net.Dial("unix", ln.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	if near, err = ln.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = near.Close(), far.Close() })
+	return near, far
+}
+
 // watcher is a connection that watches a picture of epoch 1 while the picture of
 // epoch 2 has just been chosen, before its writer runs.
 func watcher(t *testing.T) (*RemoteProxy, *proxyLocal, net.Conn) {
@@ -26,8 +46,7 @@ func watcher(t *testing.T) (*RemoteProxy, *proxyLocal, net.Conn) {
 	p := newBareProxy(ctx, cancel, RemoteProxyConfig{})
 	p.lane, _ = captureLane(tunnel.PathRelay)
 	p.pacer = NewCreditPacer(nil)
-	near, far := net.Pipe()
-	t.Cleanup(func() { _, _ = near.Close(), far.Close() })
+	near, far := unixPair(t)
 	l := newProxyLocal(near)
 	beginCaptureLocked(p, HelloMessage{
 		Protocol: WireProtocol, Rights: RightsInteract, Codec: CodecH264, Platform: PlatformAndroid, DeviceKind: DeviceKindPhysical,
@@ -134,5 +153,50 @@ func TestFramesBeforeAShotAreNotCreditedWhileTheyWait(t *testing.T) {
 	l.noteWatermarkLocked(10, time.Now())
 	if w := proxyWatermarkLocked(p); w != 12 || len(l.out) != 0 {
 		t.Fatalf("watermark %d with %d frames of the old geometry queued, want 12 and none", w, len(l.out))
+	}
+}
+
+// A picture of which the reader has only a part shows nothing, and the one who does
+// not read holds up nobody else. It is seen as soon as the last of it was read, and
+// not when the connection ended before.
+func TestAPictureIsSeenOnceItWasReadInFull(t *testing.T) {
+	for _, whole := range []bool{true, false} {
+		p, l, far := watcher(t)
+		next := p.hello
+		next.Epoch, next.Width, next.Height = 2, 200, 120
+		p.hello, l.hello = next, next
+		rec := videoRecord(2, 1)
+		rec.Body[20] = FlagVideoKeyFrame
+		rec.Body = append(rec.Body, make([]byte, 4<<20)...) // more than a socket holds
+		refused := func() bool {
+			c := newProxyLocal(nil)
+			greetProxyLocal(p, c)
+			return p.unseen(c, &InputMessage{Op: "text"}) != nil
+		}
+		wrote := make(chan error, 1)
+		go func() { wrote <- p.show(l, rec, nil) }()
+		_ = far.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.ReadFull(far, make([]byte, 5)); err != nil {
+			t.Fatal(err)
+		}
+		if !refused() {
+			t.Fatal("a picture counts as seen before it was written in full")
+		}
+		if whole {
+			if _, err := io.ReadFull(far, make([]byte, len(rec.Body))); err != nil {
+				t.Fatal(err)
+			}
+			if refused() {
+				t.Fatal("a picture that was read does not count as seen")
+			}
+		} else {
+			_ = far.Close()
+		}
+		if err := <-wrote; (err == nil) != whole {
+			t.Fatalf("whole %v: the write ended with %v", whole, err)
+		}
+		if refused() == whole {
+			t.Fatalf("whole %v: refused %v after the write", whole, !whole)
+		}
 	}
 }

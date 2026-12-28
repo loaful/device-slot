@@ -60,7 +60,7 @@ A connection hears of each `epoch` at most once and never of an older one. The f
 
 **A screen that nobody has seen.** A caller that makes a connection for each command is told nothing of a turn between two of them, so its first input after it is refused, once:
 
-- The `screen.sock` keeps the size that was seen last: in a keyframe of a stream or a complete `shot` that was written to any connection, or by a `RecordAck` that refused an input as `superseded`. The first size of a lease counts as seen. A new connection, a `RecordHello` and an `interrupted` answer show nobody anything.
+- The `screen.sock` keeps the size that was seen last: in a keyframe of a stream or a complete `shot` that was written to any connection, or by a `RecordAck` that refused an input as `superseded`. The first size of a lease counts as seen. A new connection, a `RecordHello` and an `interrupted` answer show nobody anything. Such a record counts from the moment its last byte can be read, so whoever has read it may type at once, over a new connection too; one that was not written in full does not count.
 - On a connection that was made while the picture had another size than that, an input is answered `RecordAck{ok: false, code: "superseded"}` and reaches no device, until the size has been seen.
 - A capture that ends and starts again, before, with or after the turn (§4.8), changes nothing about this.
 - A new capture may bring the same picture in another scale, for another route. Then `text`, keys and buttons go on, and only an input that names a place (`touch`, `scroll`, `tap`, `swipe`, `long_press`) is refused: its place is of the picture before.
