@@ -127,6 +127,7 @@ func init() {
 		if c.Caller {
 			side, link = labCaller, &l.relay.Caller
 		}
+		link.Wanted = func() bool { return l.inRoom(side) }
 		c.Room, c.Grace = link.Room(l.t, c.Secret, c.Caller), l.cfg.Grace
 		if l.cfg.Edit != nil {
 			l.cfg.Edit(c)
@@ -440,6 +441,28 @@ func (l *lab) dials() int64 { return l.relay.Caller.Dials.Load() + l.relay.Host.
 
 // open counts both sides' connections to the broker.
 func (l *lab) open() int64 { return l.relay.Caller.Open.Load() + l.relay.Host.Open.Load() }
+
+// unwanted counts both sides' connections to the broker that were made after
+// their dials had been given up.
+func (l *lab) unwanted() int64 {
+	return l.relay.Caller.Unwanted.Load() + l.relay.Host.Unwanted.Load()
+}
+
+// inRoom reports whether side s dials the room, or has a socket there.
+func (l *lab) inRoom(s labSide) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	last := map[string]string{}
+	for _, e := range l.events[s] {
+		last[e.Slot] = e.What
+	}
+	for slot, what := range last {
+		if strings.HasPrefix(slot, "relay") && what != "dial_given_up" && what != "room_left" {
+			return true
+		}
+	}
+	return false
+}
 
 func (l *lab) link(s labSide) *leasetest.Link { return l.relay.Links()[s] }
 

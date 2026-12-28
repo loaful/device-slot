@@ -27,12 +27,39 @@ const (
 // DialFunc opens one TCP connection.
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
+// Transport makes the connections of requests to a broker. An http.Transport goes
+// on with the connect of a request that was given up, for a later one to use;
+// this one ends it, because no connection here serves another request.
+type Transport struct{ *http.Transport }
+
+type requestKey struct{}
+
+// RoundTrip implements http.RoundTripper.
+func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	return t.Transport.RoundTrip(req.WithContext(context.WithValue(ctx, requestKey{}, ctx)))
+}
+
+// whileWanted ends dial with the request that it is for: the context that an
+// http.Transport dials with has the values of the request's, and not its end.
+func whileWanted(dial DialFunc) DialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if request, ok := ctx.Value(requestKey{}).(context.Context); ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(request, cancel)()
+		}
+		return dial(ctx, network, addr)
+	}
+}
+
 // NewBrokerTransport returns the HTTP transport of every outbound broker
 // WebSocket: hedged connects and TLS session tickets. It keeps no connection
 // that nobody asked for or that a cancelled dial left behind, so while a direct
 // route serves a lease has no connection to the broker at all. tlsConfig may be
 // nil.
-func NewBrokerTransport(tlsConfig *tls.Config) *http.Transport {
+func NewBrokerTransport(tlsConfig *tls.Config) *Transport {
 	return newBrokerTransport(tlsConfig, dialTCP)
 }
 
@@ -42,7 +69,7 @@ const roomWriteBuffer = 64 << 10
 
 // NewRoomTransport is NewBrokerTransport for a lease's room sockets. dial is
 // nil outside of tests.
-func NewRoomTransport(tlsConfig *tls.Config, dial DialFunc) *http.Transport {
+func NewRoomTransport(tlsConfig *tls.Config, dial DialFunc) *Transport {
 	if dial == nil {
 		dial = dialTCP
 	}
@@ -55,7 +82,7 @@ func NewRoomTransport(tlsConfig *tls.Config, dial DialFunc) *http.Transport {
 	})
 }
 
-func newBrokerTransport(tlsConfig *tls.Config, dial DialFunc) *http.Transport {
+func newBrokerTransport(tlsConfig *tls.Config, dial DialFunc) *Transport {
 	tr := &http.Transport{}
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
 		tr = dt.Clone()
@@ -73,11 +100,11 @@ func newBrokerTransport(tlsConfig *tls.Config, dial DialFunc) *http.Transport {
 	d := &brokerDialer{cfg: cfg, dial: dial, hedgeDelay: brokerHedgeDelay}
 	tr.TLSClientConfig = cfg
 	tr.DisableKeepAlives = true
-	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	tr.DialContext = whileWanted(func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return hedge(ctx, d.hedgeDelay, func(ctx context.Context) (net.Conn, error) { return d.dial(ctx, network, addr) })
-	}
-	tr.DialTLSContext = d.dialTLS
-	return tr
+	})
+	tr.DialTLSContext = whileWanted(d.dialTLS)
+	return &Transport{tr}
 }
 
 // dialTCP resolves with its own Resolver: the shared one merges concurrent
