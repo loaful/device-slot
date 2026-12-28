@@ -171,7 +171,6 @@ func showProxyFrame(p *RemoteProxy, lane *tunnel.ScreenLane, g tunnel.Group, at 
 	}
 	if delivered && key {
 		p.laneMu.Lock()
-		p.sawLocked(hello)
 		live := p.lane == lane && p.awaitLive
 		if live {
 			p.awaitLive = false
@@ -474,12 +473,9 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fres
 		if l.past(s.hello) {
 			return errShotSuperseded // it watches too, and has seen the turn
 		}
-		p.laneMu.Lock()
 		p.muxMu.Lock()
 		l.from = max(l.from, s.hello.Epoch) // what it watches
 		p.muxMu.Unlock()
-		p.sawLocked(s.hello)
-		p.laneMu.Unlock()
 		if err := l.writeHello(helloRecord(s.hello)); err != nil {
 			return err
 		}
@@ -488,7 +484,11 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fres
 				return err
 			}
 		}
-		return writeConnJSON(&l.writeMu, l.conn, RecordEnd, EndMessage{Code: "ok"})
+		if err := writeConnJSON(&l.writeMu, l.conn, RecordEnd, EndMessage{Code: "ok"}); err != nil {
+			return err
+		}
+		p.saw(s.hello)
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}

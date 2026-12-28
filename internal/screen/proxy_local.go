@@ -19,8 +19,7 @@ import (
 type proxyLocal struct {
 	writeMu sync.Mutex
 	conn    net.Conn
-	epoch   uint32 // geometry epoch of the last Hello written, under writeMu
-	gen     uint64 // stream generation of the last Hello written, under writeMu
+	hello   HelloMessage // the last one written, under writeMu
 	// shooting: a shot of this connection is under way (muxMu). It may be of the
 	// geometry before the newest, which is told only after it.
 	shooting bool
@@ -304,6 +303,9 @@ func runProxyLocalWriter(p *RemoteProxy, l *proxyLocal, ctx context.Context, can
 					l.written.Store(binary.BigEndian.Uint64(r.Body[4:12]))
 					signalProxyQueue(p.creditKick)
 				}
+				if f, err := DecodeVideoRecord(r.Body); err == nil && f.Flags&FlagVideoKeyFrame != 0 {
+					p.saw(l.knows())
+				}
 			case RecordEnd:
 				cancel()
 				_ = l.conn.Close()
@@ -348,10 +350,10 @@ func (l *proxyLocal) writeHello(r RawRecord) error {
 	gen, _ := ParseStreamGen(h.StreamGen)
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
-	if gen < l.gen || gen == l.gen && h.Epoch <= l.epoch {
+	if known, _ := ParseStreamGen(l.hello.StreamGen); gen < known || gen == known && h.Epoch <= l.hello.Epoch {
 		return nil
 	}
-	l.gen, l.epoch = gen, h.Epoch
+	l.hello = h
 	return WriteRawRecord(l.conn, r.Type, r.Body)
 }
 
@@ -365,8 +367,11 @@ func greetProxyLocal(p *RemoteProxy, l *proxyLocal) {
 	defer p.laneMu.Unlock()
 	p.muxMu.Lock()
 	defer p.muxMu.Unlock()
-	if p.seen.Width != p.hello.Width || p.seen.Height != p.hello.Height {
-		l.enqueueLocked(helloRecord(p.seen))
+	p.seenMu.Lock()
+	seen := p.seen
+	p.seenMu.Unlock()
+	if seen.Width != p.hello.Width || seen.Height != p.hello.Height {
+		l.enqueueLocked(helloRecord(seen))
 	}
 	l.enqueueLocked(helloRecord(p.hello))
 	l.greeted = true
@@ -377,11 +382,17 @@ func greetProxyLocal(p *RemoteProxy, l *proxyLocal) {
 	}
 }
 
-// past reports whether l knows a later geometry of the same capture than h.
-func (l *proxyLocal) past(h HelloMessage) bool {
+// knows returns the last Hello that l was written.
+func (l *proxyLocal) knows() HelloMessage {
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
-	return h.StreamGen == FormatStreamGen(l.gen) && h.Epoch < l.epoch
+	return l.hello
+}
+
+// past reports whether l knows a later geometry of the same capture than h.
+func (l *proxyLocal) past(h HelloMessage) bool {
+	known := l.knows()
+	return h.StreamGen == known.StreamGen && h.Epoch < known.Epoch
 }
 
 // tellBeforeRefusal gives l what its next input needs before it reads that this
@@ -394,16 +405,8 @@ func tellBeforeRefusal(p *RemoteProxy, l *proxyLocal) {
 	cur, later := p.hello, watches || l.shooting || p.suspended || !p.hasHello
 	p.muxMu.Unlock()
 	p.laneMu.Unlock()
-	if later {
-		return
-	}
-	l.writeMu.Lock()
-	same := cur.StreamGen == FormatStreamGen(l.gen)
-	l.writeMu.Unlock()
-	if same && l.writeHello(helloRecord(cur)) == nil {
-		p.laneMu.Lock()
-		p.sawLocked(cur)
-		p.laneMu.Unlock()
+	if !later && cur.StreamGen == l.knows().StreamGen {
+		_ = l.writeHello(helloRecord(cur))
 	}
 }
 

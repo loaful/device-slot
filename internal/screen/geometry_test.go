@@ -364,6 +364,34 @@ func TestTheCommandAfterAnOutrunShotIsRefusedOnce(t *testing.T) {
 	}
 }
 
+// Nor does a shot count that nobody received: its command was gone.
+func TestAShotThatNobodyReceivedShowsNothing(t *testing.T) {
+	h := startScriptedHost(t)
+	go func() { _ = screen.WriteJSONRecord(h.conn, screen.RecordHello, scriptedHello(1, 120, 200)) }()
+	gone := dialLocalScreen(t, h.proxy.SocketPath())
+	gone.waitFor(5*time.Second, "a hello", func(r []screen.RawRecord) bool { return len(hellosOf(r)) == 1 })
+	gone.send(screen.RecordControl, screen.ControlMessage{Op: "shot", StreamGen: "1"})
+	c := h.asked("shot")
+	_ = gone.conn.Close()
+	h.send(screen.RecordHello, scriptedHello(2, 200, 120))
+	g := h.group(scriptedHello(2, 200, 120), 1, screen.FlagVideoSnapshot)
+	if err := screen.WriteJSONRecord(g, screen.RecordAck, screen.AckMessage{OK: true, Code: "ok", Seq: 1, EchoNonce: c.Nonce, StreamGen: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = g.Finish()
+	// A shot begins once the one before it is over.
+	next := dialLocalScreen(t, h.proxy.SocketPath())
+	next.waitFor(5*time.Second, "a hello", func(r []screen.RawRecord) bool { return len(hellosOf(r)) > 0 })
+	next.send(screen.RecordControl, screen.ControlMessage{Op: "shot", StreamGen: "1"})
+	h.waitFor(5*time.Second, "the second shot", func(r []screen.RawRecord) bool { return countType(r, screen.RecordControl) == 2 })
+
+	last := dialLocalScreen(t, h.proxy.SocketPath())
+	recs := last.waitFor(5*time.Second, "both hellos", func(r []screen.RawRecord) bool { e := hellosOf(r); return len(e) > 0 && e[len(e)-1] == 2 })
+	if e := hellosOf(recs); e[0] != 1 {
+		t.Fatalf("a new connection starts from epoch %d, want 1: nobody received the shot of epoch 2", e[0])
+	}
+}
+
 // Whatever comes first, the group or the hello on the control stream, a
 // connection that watches hears of a geometry once, before its first frame, and
 // the picture before it goes on until then.

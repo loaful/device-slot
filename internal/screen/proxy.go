@@ -74,12 +74,14 @@ type RemoteProxy struct {
 	laneWriteMu sync.Mutex
 	picMu       sync.Mutex // orders what reaches the local connections
 
+	seenMu sync.Mutex   // taken last, and by the writers of the connections
+	seen   HelloMessage // the newest geometry that somebody got a picture of, or a refusal for
+
 	laneMu     sync.Mutex
 	lane       *tunnel.ScreenLane
 	laneCancel context.CancelFunc
 	hello      HelloMessage // the newest geometry that the Host has named
 	shown      HelloMessage // of the picture that is shown
-	seen       HelloMessage // the newest one that a picture showed to somebody, or a refusal told of
 	said       uint32       // the epoch of the last hello on the control stream
 	hasHello   bool
 	streamGen  uint64
@@ -432,7 +434,10 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 // and credits start again (laneMu and muxMu held).
 func beginCaptureLocked(p *RemoteProxy, hello HelloMessage) {
 	p.hello, p.hasHello, p.suspended = hello, true, false
-	p.shown, p.seen, p.said = hello, hello, hello.Epoch
+	p.shown, p.said = hello, hello.Epoch
+	p.seenMu.Lock()
+	p.seen = hello
+	p.seenMu.Unlock()
 	p.streamGen, _ = ParseStreamGen(hello.StreamGen)
 	p.rxSeq = 0
 	p.pacer.Reset()
@@ -554,8 +559,11 @@ func (p *RemoteProxy) learnLocked(hello HelloMessage) bool {
 	return true
 }
 
-// sawLocked notes that somebody who uses the lease knows of h (laneMu held).
-func (p *RemoteProxy) sawLocked(h HelloMessage) {
+// saw notes that somebody who uses the lease knows of h: a picture of it, or a
+// refusal because of it, has been written to a connection.
+func (p *RemoteProxy) saw(h HelloMessage) {
+	p.seenMu.Lock()
+	defer p.seenMu.Unlock()
 	if h.StreamGen == p.seen.StreamGen && h.Epoch > p.seen.Epoch {
 		p.seen = h
 	}

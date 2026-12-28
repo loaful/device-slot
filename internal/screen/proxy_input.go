@@ -479,6 +479,8 @@ func runProxyAckResponder(ctx context.Context, p *RemoteProxy, inflight <-chan p
 		if writeConnJSON(&l.writeMu, l.conn, RecordAck, ack) != nil {
 			dead = true
 			_ = l.conn.Close()
+		} else if ack.Code == envelope.CodeSuperseded {
+			p.saw(l.knows())
 		}
 	}
 }
