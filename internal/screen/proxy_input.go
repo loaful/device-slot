@@ -468,7 +468,9 @@ func runProxyAckResponder(ctx context.Context, p *RemoteProxy, inflight <-chan p
 				continue
 			}
 		}
-		syncProxyHello(p, l)
+		if ack.Code == envelope.CodeSuperseded {
+			tellBeforeRefusal(p, l)
+		}
 		if fl.echo {
 			ack.ID, ack.EchoNonce = 0, fl.origID
 		} else {

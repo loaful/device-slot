@@ -271,6 +271,7 @@ func (l *hostLane) watch(r *laneRun, tier PathClass) (captureEnd, startedCapture
 			}
 		case now := <-t.C:
 			l.pace(r)
+			l.tell(r)
 			r.pic.dropStale(now)
 			path := l.lane.Link.Path()
 			overloaded := r.overloaded(tier == PathRelay && tunnel.RelayTier(path))
@@ -347,6 +348,20 @@ func (l *hostLane) pace(r *laneRun) {
 	r.live.SetCadence(cadence(on))
 	if rtt := l.lane.Link.RTT(); rtt > 0 {
 		r.live.UpdateRTT(rtt)
+	}
+}
+
+// tell sends the hello of r again when its geometry has changed since the last
+// one. The picture says so too, but only to a Caller that asked for one.
+func (l *hostLane) tell(r *laneRun) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r == nil || l.run != r {
+		return // the next capture has said its own
+	}
+	if h := r.c.Info(); h.Epoch > r.told {
+		r.told, h.InitialCredits = h.Epoch, 0
+		l.send(RecordHello, h)
 	}
 }
 
@@ -428,6 +443,9 @@ func (l *hostLane) writeAcks() {
 			}
 			if !ack.OK && a.run != nil && a.run.lost() {
 				ack = AckMessage{ID: ack.ID, Interrupted: true, StreamGen: FormatStreamGen(a.run.gen)}
+			}
+			if ack.Code == envelope.CodeSuperseded {
+				l.tell(a.run) // what the next try needs comes before the refusal
 			}
 			if a.continuous && ack.OK {
 				if held == nil {
@@ -574,6 +592,7 @@ type laneRun struct {
 	wg     sync.WaitGroup // shots
 	shotMu sync.Mutex     // one shot at a time
 	liveMu sync.Mutex     // one change of the subscription at a time
+	told   uint32         // the epoch of its last hello on the control stream, under l.mu
 
 	mu       sync.Mutex
 	over     bool
@@ -586,8 +605,8 @@ type laneRun struct {
 
 func (l *hostLane) attach(c hostCapture, gen uint64) *laneRun {
 	ctx, cancel := context.WithCancel(l.ctx)
-	r := &laneRun{l: l, c: c, gen: gen, ctx: ctx, cancel: cancel}
 	hello := c.Info()
+	r := &laneRun{l: l, c: c, gen: gen, ctx: ctx, cancel: cancel, told: hello.Epoch}
 	r.pic = pictureWriter{link: l.lane.Link, lane: l.lane, ctx: ctx, hello: hello}
 	// As one step: what answers the hello finds the capture that it names.
 	l.mu.Lock()

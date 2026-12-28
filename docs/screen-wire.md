@@ -50,7 +50,13 @@ Unknown record types MUST be rejected by consumers; on `c2h`, the host responds 
 
 ### 4.1 `RecordHello` (`0x01`, `h2c`, JSON)
 
-Sent immediately upon connection accept and again whenever the geometry or encoder configuration `epoch` changes.
+Sent immediately upon connection accept and again whenever the geometry or encoder configuration `epoch` changes, whatever the connection asked for:
+
+- A connection that streams gets it with the picture: before the first frame of the new `epoch`.
+- Any other connection (one that only takes shots, only sends input, or is idle) gets it as soon as the host knows (within 50 ms on the host), without asking for a picture. During a `shot` it waits for the shot's `RecordEnd`, because the shot may still be of the geometry before; that shot is delivered whole.
+- An input that names the old `epoch` is refused with `superseded`. On a connection that does not stream, the new `RecordHello` comes before that `RecordAck`, so it is refused once and the next try needs no other picture. (An input sent while a `shot` of the same connection is under way may be refused before that shot's `RecordEnd`, and the `RecordHello` follows the `RecordEnd`.)
+
+A connection hears of each `epoch` at most once and never of an older one. On a lease, a connection that is made after the picture got another size, which no connection has been told of, gets the `RecordHello` of the size before and the current one right behind it. So a caller that makes a connection for each command is refused once as well, instead of typing for a screen that it has not seen.
 
 ```json
 {
@@ -231,7 +237,7 @@ A remote lease has one screen lane: a control stream (records in both directions
 3. The Caller keeps `screen.sock` and every local connection open. It answers every input or echo it still owes as `interrupted` (an unconfirmed outcome, §4.4), ends a `shot` in flight or issued during the gap at once with `RecordEnd{code: "superseded"}` (retry after the next `RecordHello`), and drops video still queued from the old capture. Each local connection has its own bounded queue: one that stops reading drops media or is closed alone and never delays another.
 4. The new capture advances `stream_gen` and sends `RecordHello`. A streaming connection then receives the config and a fresh IDR first (never a replay of the old GOP), then `RecordStatus{state: "live"}`. The wish to stream belongs to the lane: a client does not ask again. Consumers restart decoding on the new generation and keep new input held until a frame of that generation is presented (on a video element: a presentation submitted after that generation's first draw began).
 
-**Picture groups.** Between Host and Caller a group is complete in itself: a `RecordHello` that names its capture and geometry, a keyframe, and the deltas that follow it, or a shot and its answer. The Host cancels a group whose delta has been blocked for 100 ms while a newer keyframe waits, never a keyframe under way. The Caller shows groups in order and drops what a newer one overtook. Local connections see records in one stream, as in §3.
+**Picture groups.** Between Host and Caller a group is complete in itself: a `RecordHello` that names its capture and geometry, a keyframe, and the deltas that follow it, or a shot and its answer. The Host cancels a group whose delta has been blocked for 100 ms while a newer keyframe waits, never a keyframe under way. The Caller shows groups in order and drops what a newer one overtook. The Host also sends the `RecordHello` of a new `epoch` on the control stream, whether or not anybody streams, and before any `RecordAck` that refuses an input as `superseded`. It may come before or after a group that names the same `epoch`, and before a group of an older one: neither is an error, and the newest `epoch` counts. On the control stream itself the `epoch` of one `stream_gen` never goes back; a Caller ends a lane on which it does. Local connections see records in one stream, as in §3.
 
 A first open that fails for the network before the Host answers is tried again for 2 min, and the waiting local connection gets its `RecordHello` when it succeeds. An answer from the Host (a refusal, or a `RecordEnd`) is final.
 
@@ -241,7 +247,7 @@ A first open that fails for the network before the Host answers is tried again f
 
 ### 5.1 Epoch and Keyframe Rules
 
-1. **Epoch transitions:** A session starts at `epoch = 1`. The host increments `epoch` whenever `scrcpy-server` emits a new session meta packet (orientation change, resize, or `RESET_VIDEO` restart) or when SPS/PPS bytes change after frames were already emitted in the current epoch. An iOS encoder answers a request for a keyframe within the epoch: a `shot` with `fresh` gets the first keyframe after the request that was made for it. On every epoch advance, live subscribers receive an updated `RecordHello` with the new `epoch`, `width`, and `height`, and enter `awaitingKeyframe` state until the new epoch's keyframe arrives.
+1. **Epoch transitions:** A session starts at `epoch = 1`. The host increments `epoch` whenever `scrcpy-server` emits a new session meta packet (orientation change, resize, or `RESET_VIDEO` restart) or when SPS/PPS bytes change after frames were already emitted in the current epoch. An iOS encoder answers a request for a keyframe within the epoch: a `shot` with `fresh` gets the first keyframe after the request that was made for it. On every epoch advance, every connection receives an updated `RecordHello` with the new `epoch`, `width`, and `height` (§4.1), and live subscribers enter `awaitingKeyframe` state until the new epoch's keyframe arrives.
 2. **SPS/PPS prepend guarantee:** The host caches current-epoch SPS/PPS Annex-B bytes and prepends them to **every** forwarded keyframe (`FlagVideoKeyFrame`) unless already prefixed. Old IDRs are never replayed ahead of mismatched deltas.
 3. **Contiguous GOP cache:** The host caches up to `2 MiB` (`2,097,152` bytes) starting from the current epoch's latest IDR. Overflow or any discontinuity invalidates the cache so late joiners and `shot` callers never receive a gapped GOP.
 

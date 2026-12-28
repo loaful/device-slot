@@ -341,18 +341,14 @@ func TestScreenLaneRelayCapabilityMatrix(t *testing.T) {
 		if _, err := cl.Shot(ctx, false); err != nil {
 			t.Fatalf("debug Shot: %v", err)
 		}
-		var ack screen.AckMessage
-		for {
-			ack, err = cl.SendInput(ctx, screen.InputMessage{Op: "text", Epoch: cl.Hello().Epoch, Text: "hi"})
-			if err == nil || envelope.As(err).Code != envelope.CodeSuperseded {
-				break
-			}
-			// The keyframe that the shot asked for came after it was served, with
-			// a new epoch. A Caller that watches nothing hears of that with its
-			// next picture.
-			if _, serr := cl.Shot(ctx, false); serr != nil {
-				t.Fatalf("debug Shot of the new epoch: %v", serr)
-			}
+		text := func() (screen.AckMessage, error) {
+			return cl.SendInput(ctx, screen.InputMessage{Op: "text", Epoch: cl.Hello().Epoch, Text: "hi"})
+		}
+		ack, err := text()
+		if err != nil && envelope.As(err).Code == envelope.CodeSuperseded {
+			// The keyframe that the shot asked for came after it was served, with a
+			// new epoch. Its Hello is here before the refusal.
+			ack, err = text()
 		}
 		if err != nil || !ack.OK {
 			t.Fatalf("debug SendInput: ack=%+v err=%v", ack, err)

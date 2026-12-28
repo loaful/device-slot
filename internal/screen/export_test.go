@@ -6,12 +6,14 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/loaful/device-slot/internal/adbbridge"
+	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/tunnel"
 	"github.com/loaful/device-slot/internal/wda"
 )
@@ -383,6 +385,84 @@ func (f *FakeUpstreamForTest) CrashScrcpyForTest(t *testing.T) {
 	}
 	f.inner.mu.Unlock()
 	inst.stop()
+}
+
+// TurnForTest gives the display another size, as a turned device does: the
+// server that runs begins a new session, with a new keyframe.
+func (f *FakeUpstreamForTest) TurnForTest(t *testing.T, w, h uint32) {
+	t.Helper()
+	f.inner.mu.Lock()
+	inst := f.inner.lastInst
+	f.inner.mu.Unlock()
+	if inst == nil {
+		t.Fatal("no scrcpy-server to turn")
+	}
+	inst.mu.Lock()
+	inst.width, inst.height = w, h
+	inst.mu.Unlock()
+	inst.resetCh <- struct{}{}
+}
+
+// GeometryForTest waits until the capture that runs has a picture of the given
+// epoch, which a shot is served from, and returns its hello.
+func (h *HostScreen) GeometryForTest(t *testing.T, epoch uint32) HelloMessage {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		h.mu.Lock()
+		running := h.running
+		h.mu.Unlock()
+		for _, c := range running {
+			has := false
+			switch c := c.(type) {
+			case androidCapture:
+				has = c.feed.pictureForTest()
+			case *videoCapture:
+				has = c.feed.pictureForTest()
+			case *mjpegCapture:
+				c.mu.Lock()
+				has = c.lastFrame != nil
+				c.mu.Unlock()
+			}
+			if hello := c.Info(); has && hello.Epoch == epoch {
+				return hello
+			}
+		}
+	}
+	t.Fatalf("the capture has no picture of epoch %d", epoch)
+	return HelloMessage{}
+}
+
+// StartLocalScreenForTest serves a fake phone the way "screen serve" does for
+// one that is plugged in.
+func StartLocalScreenForTest(t *testing.T) (*Session, *FakeUpstreamForTest, string) {
+	t.Helper()
+	up := StartFakeUpstreamForTest(t, "USB-LOCAL-TURN")
+	sess, err := StartSession(context.Background(), SessionConfig{
+		Bridge: newTestBridge(t, up.inner, adbproto.FullPolicy(), "sl-turn", 1), StateDir: t.TempDir(), Rights: RightsInteract,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	srv, err := StartSocketServer(SocketServerConfig{Session: sess, ExplicitSocketPath: filepath.Join(ShortTmpDirForTest(t), "screen.sock")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	return sess, up, srv.SocketPath()
+}
+
+// GeometryForTest is HostScreen.GeometryForTest.
+func (s *Session) GeometryForTest(t *testing.T, epoch uint32) HelloMessage {
+	h := &HostScreen{running: []hostCapture{androidCapture{s}}}
+	return h.GeometryForTest(t, epoch)
+}
+
+func (f *videoFeed) pictureForTest() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, _, _, _, ok := f.gop.Snapshot()
+	return ok
 }
 
 // PipeLinkForTest is a tunnel.ScreenLink in memory: what OpenGroup writes
