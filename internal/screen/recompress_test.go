@@ -115,15 +115,25 @@ func TestMJPEGWindowHoldsThePicturesAskedFor(t *testing.T) {
 			lc.hello("1")
 			lc.stream()
 			seed := byte(0)
-			// next offers a new picture and returns the group that comes, nil
-			// when none does.
+			inFlight := 0 // pictures that were taken and not credited
+			// next offers a new picture and returns the group that comes, or nil
+			// once the Host holds the picture back.
 			next := func() tunnel.Group {
 				seed++
 				host.IngestForTest(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, seed)})
-				ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
-				defer cancel()
-				g, _ := lc.link.AcceptGroup(ctx)
-				return g
+				for end := time.Now().Add(time.Minute); time.Now().Before(end); {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+					g, _ := lc.link.AcceptGroup(ctx)
+					cancel()
+					if g != nil {
+						return g
+					}
+					if host.WindowIsFullForTest(inFlight) {
+						return nil
+					}
+				}
+				t.Fatal("a picture was neither sent nor held back")
+				return nil
 			}
 			for i := range tc.want + 1 {
 				g := next()
@@ -147,6 +157,7 @@ func TestMJPEGWindowHoldsThePicturesAskedFor(t *testing.T) {
 						}
 					}
 					g.Cancel()
+					inFlight++
 					f, err := screen.DecodeVideoRecord(rec.Body)
 					if err != nil {
 						t.Fatal(err)
@@ -165,6 +176,7 @@ func TestMJPEGWindowHoldsThePicturesAskedFor(t *testing.T) {
 				t.Errorf("a second stream request let %d more pictures out, want 0", got)
 			}
 			lc.send(screen.RecordControl, screen.ControlMessage{Op: "credit", Seq: seq, StreamGen: "1"})
+			inFlight = 0
 			if got := fill(); got != tc.want {
 				t.Errorf("%d pictures were sent after a second stream request, want %d", got, tc.want)
 			}

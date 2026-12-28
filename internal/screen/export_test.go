@@ -590,5 +590,23 @@ func (h *HostScreen) mjpegForTest() *MJPEGSession {
 // IngestForTest is a picture of WebDriverAgent for the capture that runs.
 func (h *HostScreen) IngestForTest(f wda.JPEGFrame) { h.mjpegForTest().IngestFrame(f) }
 
+// WindowIsFullForTest reports whether the stream of the capture that runs holds a
+// picture back, because the inFlight ones that the test has taken fill its window.
+// While another one is on its way to the test it does not.
+func (h *HostScreen) WindowIsFullForTest(inFlight int) bool {
+	m := h.mjpegForTest()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, sub := range m.subs {
+		if sub.shotOnly {
+			continue
+		}
+		sub.mu.Lock()
+		defer sub.mu.Unlock()
+		return sub.pendingFrame != nil && !sub.credits.CanSend() && sub.credits.InFlight() == inFlight
+	}
+	return false
+}
+
 // MJPEGStatsForTest are the counts of the capture that runs.
 func (h *HostScreen) MJPEGStatsForTest() MJPEGStats { return h.mjpegForTest().Stats() }
