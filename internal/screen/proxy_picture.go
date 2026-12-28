@@ -160,13 +160,7 @@ func showProxyFrame(p *RemoteProxy, lane *tunnel.ScreenLane, g tunnel.Group, at 
 		prev.Cancel()
 	}
 	if turned {
-		if told, _, _ := fanoutProxyStreamRecord(p, helloRecord(hello), 0, false); told {
-			p.laneMu.Lock()
-			if hello.Epoch > p.told.Epoch {
-				p.told = hello
-			}
-			p.laneMu.Unlock()
-		}
+		fanoutProxyStreamRecord(p, helloRecord(hello), 0, false)
 	}
 	delivered, dropped, skipped := fanoutProxyStreamRecord(p, rec, f.Seq, key)
 	if dropped {
@@ -177,6 +171,7 @@ func showProxyFrame(p *RemoteProxy, lane *tunnel.ScreenLane, g tunnel.Group, at 
 	}
 	if delivered && key {
 		p.laneMu.Lock()
+		p.sawLocked(hello)
 		live := p.lane == lane && p.awaitLive
 		if live {
 			p.awaitLive = false
@@ -210,7 +205,10 @@ func fanoutProxyStreamRecord(p *RemoteProxy, rec RawRecord, seq uint64, key bool
 			delivered = true
 			continue
 		}
-		if l.awaitKey && !key || before(l.from) {
+		if old := before(l.from); old || l.awaitKey && !key {
+			if old {
+				evictQueuedVideo(l.out) // it is as old, and is not consumed while it waits
+			}
 			l.dropForLocked(seq)
 			skipped = true
 			continue
@@ -440,7 +438,6 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fres
 		defer p.muxMu.Unlock()
 		l.shooting = false
 		if _, watches := p.streamSubs[l]; !watches && !p.suspended {
-			// p.told stays: who only came for the shot is gone and reads no more.
 			l.enqueueLocked(helloRecord(p.hello))
 		}
 	}()
@@ -481,9 +478,7 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fres
 		p.muxMu.Lock()
 		l.from = max(l.from, s.hello.Epoch) // what it watches
 		p.muxMu.Unlock()
-		if s.hello.StreamGen == p.told.StreamGen && s.hello.Epoch > p.told.Epoch {
-			p.told = s.hello
-		}
+		p.sawLocked(s.hello)
 		p.laneMu.Unlock()
 		if err := l.writeHello(helloRecord(s.hello)); err != nil {
 			return err

@@ -176,9 +176,17 @@ func TestTextAfterATurnFromAConnectionOfItsOwn(t *testing.T) {
 	if err := command(text); err != nil {
 		t.Fatalf("text after a keyframe of the same size: %v", err)
 	}
+	idle := dialLocalScreen(t, s.sock) // it hears of the turn and shows it to nobody
+	idle.waitFor(5*time.Second, "a hello", func(r []screen.RawRecord) bool { return len(hellosOf(r)) > 0 })
 	s.turn(200, 120)
 	s.at(3)
 	time.Sleep(200 * time.Millisecond)
+	// Nor does who only asks whether the screen is there, as "screen ui" does.
+	for range 2 {
+		if p, err := screen.Probe(ctx, s.sock); err != nil || !p.HasHello {
+			t.Fatalf("probe: %+v, %v", p, err)
+		}
+	}
 	if err := command(text); !superseded(err) {
 		t.Fatalf("the first text after the turn: %v, want superseded", err)
 	}

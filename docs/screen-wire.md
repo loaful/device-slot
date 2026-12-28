@@ -54,9 +54,9 @@ Sent immediately upon connection accept and again whenever the geometry or encod
 
 - A connection that streams gets it with the picture: before the first frame of the new `epoch`.
 - Any other connection (one that only takes shots, only sends input, or is idle) gets it as soon as the host knows (within 50 ms on the host), without asking for a picture. During a `shot` it waits for the shot's `RecordEnd`, because the shot may still be of the geometry before; that shot is delivered whole.
-- An input that names the old `epoch` is refused with `superseded`. On a connection that does not stream, the new `RecordHello` comes before that `RecordAck`, so it is refused once and the next try needs no other picture. (An input sent while a `shot` of the same connection is under way may be refused before that shot's `RecordEnd`, and the `RecordHello` follows the `RecordEnd`.)
+- An input that names the old `epoch` is refused with `superseded`. On a connection that does not stream, the new `RecordHello` comes before that `RecordAck`, so it is refused once and the next try needs no other picture. On one that streams, the `RecordHello` keeps its place before the first frame of the new picture, whatever is refused. (An input sent while a `shot` of the same connection is under way may be refused before that shot's `RecordEnd`, and the `RecordHello` follows the `RecordEnd`.)
 
-A connection hears of each `epoch` at most once and never of an older one. On a lease, a connection that is made after the picture got another size, which no connection has been told of, gets the `RecordHello` of the size before and the current one right behind it. So a caller that makes a connection for each command is refused once as well, instead of typing for a screen that it has not seen.
+A connection hears of each `epoch` at most once and never of an older one. On a lease, a connection that is made after the picture got another size, which nobody has seen yet (in a shot or a stream) or been refused for, gets the `RecordHello` of the size before and the current one right behind it. So a caller that makes a connection for each command is refused once as well, instead of typing for a screen that it has not seen.
 
 ```json
 {

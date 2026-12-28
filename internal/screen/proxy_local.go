@@ -355,20 +355,21 @@ func (l *proxyLocal) writeHello(r RawRecord) error {
 	return WriteRawRecord(l.conn, r.Type, r.Body)
 }
 
-// greetProxyLocal queues the first Hello of l. When the picture got another size
-// and no connection was told, that is the one from before, and the newest is
-// right behind it: whoever makes a connection for each command types for a screen
-// that they have not seen, and is refused once.
+// greetProxyLocal queues the first Hello of l. When the picture has another size
+// than the last one that somebody saw, that is the one from before, and the newest
+// is right behind it: whoever makes a connection for each command types for a
+// screen that they have not seen, and is refused once. A connection alone shows
+// nobody anything: it may only ask whether the screen is there.
 func greetProxyLocal(p *RemoteProxy, l *proxyLocal) {
 	p.laneMu.Lock()
 	defer p.laneMu.Unlock()
 	p.muxMu.Lock()
 	defer p.muxMu.Unlock()
-	if p.told.Width != p.hello.Width || p.told.Height != p.hello.Height {
-		l.enqueueLocked(helloRecord(p.told))
+	if p.seen.Width != p.hello.Width || p.seen.Height != p.hello.Height {
+		l.enqueueLocked(helloRecord(p.seen))
 	}
 	l.enqueueLocked(helloRecord(p.hello))
-	l.greeted, p.told = true, p.hello
+	l.greeted = true
 	if p.suspended && p.lane != nil {
 		if raw, err := json.Marshal(StatusMessage{State: StatusReconnecting, Path: string(p.lane.Link.Path()), Reason: StatusReasonLaneLost}); err == nil {
 			l.enqueueLocked(RawRecord{Type: RecordStatus, Body: raw})
@@ -384,28 +385,25 @@ func (l *proxyLocal) past(h HelloMessage) bool {
 }
 
 // tellBeforeRefusal gives l what its next input needs before it reads that this
-// one was superseded. The next capture announces itself.
+// one was superseded. The next capture announces itself, and to a connection that
+// watches the Hello comes in order with its picture.
 func tellBeforeRefusal(p *RemoteProxy, l *proxyLocal) {
 	p.laneMu.Lock()
 	p.muxMu.Lock()
-	cur, later := p.hello, l.shooting
-	if _, watches := p.streamSubs[l]; watches {
-		cur = p.shown
-	}
+	_, watches := p.streamSubs[l]
+	cur, later := p.hello, watches || l.shooting || p.suspended || !p.hasHello
 	p.muxMu.Unlock()
-	if later || p.suspended || !p.hasHello {
-		p.laneMu.Unlock()
+	p.laneMu.Unlock()
+	if later {
 		return
 	}
-	if cur.Epoch > p.told.Epoch {
-		p.told = cur
-	}
-	p.laneMu.Unlock()
 	l.writeMu.Lock()
 	same := cur.StreamGen == FormatStreamGen(l.gen)
 	l.writeMu.Unlock()
-	if same {
-		_ = l.writeHello(helloRecord(cur))
+	if same && l.writeHello(helloRecord(cur)) == nil {
+		p.laneMu.Lock()
+		p.sawLocked(cur)
+		p.laneMu.Unlock()
 	}
 }
 
@@ -614,7 +612,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					l.discards, l.reported, l.silent = nil, 0, false
 					// It may know a geometry whose picture is not here yet, and
 					// must not see the one before.
-					l.from, p.told = p.hello.Epoch, p.hello
+					l.from = p.hello.Epoch
 					l.enqueueLocked(helloRecord(p.hello))
 				}
 				p.streamSubs[l] = struct{}{}
