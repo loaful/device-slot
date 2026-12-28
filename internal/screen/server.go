@@ -232,7 +232,10 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 	// Peek optional first client control message (e.g. {"op":"shot"} or
 	// {"op":"stream"}) within a short window; if client is input-only or
 	// immediately starts reading video, default cleanly.
-	var writeMu sync.Mutex
+	var (
+		writeMu sync.Mutex
+		told    uint32 // the epoch of the last hello written
+	)
 	writeJSON := func(typ RecordType, v any) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
@@ -244,12 +247,24 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 		return WriteVideoRecord(conn, vf)
 	}
 
+	// tell writes h unless this connection knows that geometry already.
+	tell := func(h HelloMessage) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if h.Epoch <= told {
+			return nil
+		}
+		told = h.Epoch
+		return WriteJSONRecord(conn, RecordHello, h)
+	}
+
 	// Subscribe lazily on "stream" or "shot" control, OR immediately send Hello
 	// so passive stream readers and input clients both work without deadlock!
 	// Let's handle: send initial Hello immediately, then handle incoming
 	// RecordControl ("stream", "shot", "credit", "echo"), RecordInput, and
 	// RecordAck (credit) concurrently while streaming when subscribed!
 	hello := s.session.Info()
+	told = hello.Epoch
 	if err := writeJSON(RecordHello, hello); err != nil {
 		return
 	}
@@ -264,7 +279,38 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 		clientID  uint64
 		lastID    uint64
 		inputWG   sync.WaitGroup
+		shooting  bool // from the request for a shot to its end
 	)
+	// tellIdle tells a connection that does not watch of a new geometry. One
+	// that watches hears of it with the picture, and one whose shot is under way
+	// after that: the shot may be of the geometry before.
+	tellIdle := func() {
+		subMu.Lock()
+		later := shooting || activeSub != nil && !activeSub.shotOnly
+		h := s.session.Info() // a shot that begins after this is of h, or newer
+		subMu.Unlock()
+		if !later {
+			h.InitialCredits = 0
+			_ = tell(h)
+		}
+	}
+	setShooting := func(on bool) {
+		subMu.Lock()
+		shooting = on
+		subMu.Unlock()
+	}
+	go func() {
+		t := time.NewTicker(laneTick)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				tellIdle()
+			case <-connCtx.Done():
+				return
+			}
+		}
+	}()
 	stopSub := func() {
 		inputWG.Wait()
 		subMu.Lock()
@@ -306,6 +352,7 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 		} else {
 			stopSub()
 		}
+		setShooting(shotOnly) // stopSub has ended the shot before
 		var sub *Subscriber
 		var err error
 		if live {
@@ -331,7 +378,9 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 
 		go func() {
 			defer close(done)
-			skipFirstHello := !shotOnly
+			if shotOnly {
+				defer setShooting(false)
+			}
 			for {
 				ev, ok := sub.NextEvent(connCtx)
 				if !ok {
@@ -339,12 +388,7 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 				}
 				switch {
 				case ev.hello != nil:
-					if skipFirstHello && ev.hello.Epoch == hello.Epoch {
-						skipFirstHello = false
-						continue
-					}
-					skipFirstHello = false
-					if err := writeJSON(RecordHello, *ev.hello); err != nil {
+					if err := tell(*ev.hello); err != nil {
 						connCancel()
 						return
 					}
@@ -454,6 +498,9 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 			go func(ch <-chan AckMessage) {
 				defer inputWG.Done()
 				ack := <-ch
+				if ack.Code == envelope.CodeSuperseded {
+					tellIdle() // what the next try needs comes before the refusal
+				}
 				if err := writeJSON(RecordAck, ack); err != nil {
 					_ = conn.Close()
 				}

@@ -2,6 +2,7 @@ package screen
 
 import (
 	"context"
+	"encoding/binary"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -104,7 +105,7 @@ func readProxyGroup(p *RemoteProxy, g tunnel.Group, at uint64) {
 				return
 			}
 			p.picMu.Lock()
-			if shot.ack.OK && !adoptProxyGeometry(p, lane, hello) {
+			if shot.hello = hello; shot.ack.OK && !adoptProxyGeometry(p, lane, hello) {
 				shot = proxyShot{ack: AckMessage{Code: errShotSuperseded.Code, Message: errShotSuperseded.Message, EchoNonce: shot.ack.EchoNonce}}
 			}
 			p.picMu.Unlock()
@@ -117,27 +118,13 @@ func readProxyGroup(p *RemoteProxy, g tunnel.Group, at uint64) {
 	}
 }
 
-// adoptProxyGeometry makes the geometry of a group that is about to be shown
-// the current one and tells the connections that watch (picMu held). It
-// refuses a group of another capture, or of a geometry that is gone.
+// adoptProxyGeometry takes the geometry of a group that has arrived. It refuses a
+// group of another capture. One of a geometry before the newest is in order: the
+// control stream may be ahead of it.
 func adoptProxyGeometry(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMessage) bool {
 	p.laneMu.Lock()
-	cur := p.hello
-	if p.lane != lane || p.suspended || hello.StreamGen != cur.StreamGen || ValidateMidstreamHello(cur, hello, false) != nil {
-		p.laneMu.Unlock()
-		return false
-	}
-	newer := hello.Epoch > cur.Epoch
-	if newer {
-		p.hello = hello
-	}
-	p.laneMu.Unlock()
-	if newer {
-		if raw, err := encodeJSONRecordBytes(RecordHello, hello); err == nil {
-			fanoutProxyStreamRecord(p, RawRecord{Type: RecordHello, Body: raw[recordHeader:]}, 0, false)
-		}
-	}
-	return true
+	defer p.laneMu.Unlock()
+	return p.lane == lane && !p.suspended && p.learnLocked(hello)
 }
 
 // showProxyFrame passes a frame of group g on. A group is shown once its
@@ -160,13 +147,20 @@ func showProxyFrame(p *RemoteProxy, lane *tunnel.ScreenLane, g tunnel.Group, at 
 		return false
 	}
 	var prev tunnel.Group
+	turned := false
 	if first {
 		prev, p.group, p.groupAt = p.group, g, at
+		if turned = hello.Epoch > p.shown.Epoch; turned {
+			p.shown = hello
+		}
 	}
 	p.rxSeq = max(p.rxSeq, f.Seq)
 	p.laneMu.Unlock()
 	if prev != nil {
 		prev.Cancel()
+	}
+	if turned {
+		fanoutProxyStreamRecord(p, helloRecord(hello), 0, false)
 	}
 	delivered, dropped, skipped := fanoutProxyStreamRecord(p, rec, f.Seq, key)
 	if dropped {
@@ -197,6 +191,9 @@ func showProxyFrame(p *RemoteProxy, lane *tunnel.ScreenLane, g tunnel.Group, at 
 // connection counts as consumed by it (spec §12). seq and key describe a
 // video rec.
 func fanoutProxyStreamRecord(p *RemoteProxy, rec RawRecord, seq uint64, key bool) (delivered, dropped, skipped bool) {
+	before := func(epoch uint32) bool {
+		return len(rec.Body) >= 4 && binary.BigEndian.Uint32(rec.Body) < epoch
+	}
 	p.muxMu.Lock()
 	for l := range p.streamSubs {
 		if rec.Type != RecordVideo {
@@ -207,7 +204,10 @@ func fanoutProxyStreamRecord(p *RemoteProxy, rec RawRecord, seq uint64, key bool
 			delivered = true
 			continue
 		}
-		if l.awaitKey && !key {
+		if old := before(l.from); old || l.awaitKey && !key {
+			if old {
+				evictQueuedVideo(l.out) // it is as old, and is not consumed while it waits
+			}
 			l.dropForLocked(seq)
 			skipped = true
 			continue
@@ -405,6 +405,7 @@ func issueProxyCredit(p *RemoteProxy, lane *tunnel.ScreenLane) error {
 
 // proxyShot is a shot as its group brought it: complete, with its answer.
 type proxyShot struct {
+	hello  HelloMessage
 	frames []RawRecord
 	ack    AckMessage
 }
@@ -423,8 +424,22 @@ func finishProxyShot(p *RemoteProxy, s proxyShot) {
 // an unconfirmed outcome, retryable after the next Hello (spec §11).
 var errShotSuperseded = envelope.New(envelope.CodeSuperseded, "screen lane reconnecting; retry after the next hello")
 
-// handleProxyRemoteShot runs one shot on capture gen.
+// handleProxyRemoteShot runs one shot on capture gen. A geometry that came
+// meanwhile is told after it.
 func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fresh bool, l *proxyLocal) error {
+	p.muxMu.Lock()
+	l.shooting = true
+	p.muxMu.Unlock()
+	defer func() {
+		p.laneMu.Lock()
+		defer p.laneMu.Unlock()
+		p.muxMu.Lock()
+		defer p.muxMu.Unlock()
+		l.shooting = false
+		if _, watches := p.streamSubs[l]; !watches && !p.suspended {
+			l.enqueueLocked(helloRecord(p.hello))
+		}
+	}()
 	p.shotQueueMu.Lock()
 	defer p.shotQueueMu.Unlock()
 	if fn := p.beforeShotWrite.Load(); fn != nil {
@@ -455,13 +470,25 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fres
 			}
 			return envelope.New(code, "%s", s.ack.Message)
 		}
-		syncProxyHello(p, l)
+		if l.past(s.hello) {
+			return errShotSuperseded // it watches too, and has seen the turn
+		}
+		p.muxMu.Lock()
+		l.from = max(l.from, s.hello.Epoch) // what it watches
+		p.muxMu.Unlock()
+		if err := l.writeHello(helloRecord(s.hello)); err != nil {
+			return err
+		}
 		for _, rec := range s.frames {
 			if err := writeConnRaw(&l.writeMu, l.conn, rec); err != nil {
 				return err
 			}
 		}
-		return writeConnJSON(&l.writeMu, l.conn, RecordEnd, EndMessage{Code: "ok"})
+		if err := writeConnJSON(&l.writeMu, l.conn, RecordEnd, EndMessage{Code: "ok"}); err != nil {
+			return err
+		}
+		p.saw(s.hello)
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}

@@ -130,7 +130,7 @@ func TestProxyAckResponderDeliversInQueueOrder(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runProxyAckResponder(context.Background(), p, inflight, &proxyLocal{conn: server, epoch: 1, gen: 1})
+		runProxyAckResponder(context.Background(), p, inflight, &proxyLocal{conn: server, hello: HelloMessage{StreamGen: "1", Epoch: 1}})
 	}()
 
 	chA := make(chan AckMessage, 1)

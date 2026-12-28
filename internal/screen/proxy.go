@@ -74,10 +74,15 @@ type RemoteProxy struct {
 	laneWriteMu sync.Mutex
 	picMu       sync.Mutex // orders what reaches the local connections
 
+	seenMu sync.Mutex   // taken last, and by the writers of the connections
+	seen   HelloMessage // the newest geometry that somebody got a picture of, or a refusal for
+
 	laneMu     sync.Mutex
 	lane       *tunnel.ScreenLane
 	laneCancel context.CancelFunc
-	hello      HelloMessage
+	hello      HelloMessage // the newest geometry that the Host has named
+	shown      HelloMessage // of the picture that is shown
+	said       uint32       // the epoch of the last hello on the control stream
 	hasHello   bool
 	streamGen  uint64
 	// suspended: the Host said that its capture is over and starts another.
@@ -429,12 +434,16 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 // and credits start again (laneMu and muxMu held).
 func beginCaptureLocked(p *RemoteProxy, hello HelloMessage) {
 	p.hello, p.hasHello, p.suspended = hello, true, false
+	p.shown, p.said = hello, hello.Epoch
+	p.seenMu.Lock()
+	p.seen = hello
+	p.seenMu.Unlock()
 	p.streamGen, _ = ParseStreamGen(hello.StreamGen)
 	p.rxSeq = 0
 	p.pacer.Reset()
 	for l := range p.locals {
 		l.offered, l.consumed, l.awaitKey, l.watermarks, l.stalled = 0, 0, false, false, false
-		l.discards, l.reported, l.silent = nil, 0, false
+		l.discards, l.reported, l.silent, l.from = nil, 0, false, 0
 		l.written.Store(0)
 		l.taken.Store(0)
 	}
@@ -468,7 +477,7 @@ func readProxyControl(p *RemoteProxy, lane *tunnel.ScreenLane) {
 			}
 		case RecordHello:
 			h, herr := DecodeHelloRecord(rec.Body)
-			if herr != nil || !resumeProxyCapture(p, lane, h) {
+			if herr != nil || !noteProxyGeometry(p, lane, h) && !resumeProxyCapture(p, lane, h) {
 				closeProxyLaneIf(p, lane, invalid)
 				return
 			}
@@ -509,6 +518,62 @@ func suspendProxyCapture(p *RemoteProxy, lane *tunnel.ScreenLane) {
 	broadcastProxyStatus(p, StatusMessage{State: StatusReconnecting, Path: p.linkPath(), Reason: StatusReasonLaneLost})
 }
 
+// noteProxyGeometry takes the hello that the Host sends when the geometry of the
+// running capture has changed, and tells the connections that do not watch. One
+// that watches hears of it with the picture. It reports false when hello is not
+// of that capture, or goes back: a group may be ahead of the control stream, but
+// that one is in order.
+func noteProxyGeometry(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMessage) bool {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	if p.lane != lane || hello.Epoch < p.said || !p.learnLocked(hello) {
+		return false
+	}
+	p.said = hello.Epoch
+	if p.suspended {
+		return true // the next capture has a hello of its own
+	}
+	p.muxMu.Lock()
+	defer p.muxMu.Unlock()
+	for l := range p.locals {
+		if _, watches := p.streamSubs[l]; watches || !l.greeted || l.shooting {
+			continue // it hears of it with the picture, or after its shot
+		}
+		l.enqueueLocked(helloRecord(p.hello))
+	}
+	return true
+}
+
+// learnLocked takes a geometry of the running capture, from the control stream
+// or from a group. They come in no order, so it may be known, or be past, and
+// the newest one stays. It refuses a hello of anything else (laneMu held).
+func (p *RemoteProxy) learnLocked(hello HelloMessage) bool {
+	same := hello
+	same.Epoch = max(hello.Epoch, p.hello.Epoch)
+	if hello.StreamGen != p.hello.StreamGen || ValidateMidstreamHello(p.hello, same, false) != nil {
+		return false
+	}
+	if hello.Epoch > p.hello.Epoch {
+		p.hello = hello
+	}
+	return true
+}
+
+// saw notes that somebody who uses the lease knows of h: a picture of it, or a
+// refusal because of it, has been written to a connection.
+func (p *RemoteProxy) saw(h HelloMessage) {
+	p.seenMu.Lock()
+	defer p.seenMu.Unlock()
+	if h.StreamGen == p.seen.StreamGen && h.Epoch > p.seen.Epoch {
+		p.seen = h
+	}
+}
+
+func helloRecord(h HelloMessage) RawRecord {
+	raw, _ := json.Marshal(h)
+	return RawRecord{Type: RecordHello, Body: raw}
+}
+
 // resumeProxyCapture hands the next capture to every local connection. The
 // Host streams on its own when someone watches. After a suspension the status
 // turns live with the first keyframe. Without one the capture takes over from
@@ -533,9 +598,6 @@ func resumeProxyCapture(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMess
 		evictQueuedVideo(l.out)
 	}
 	for l := range p.locals {
-		l.mu.Lock()
-		l.epoch, l.gen = hello.Epoch, gen
-		l.mu.Unlock()
 		if l.enqueueLocked(RawRecord{Type: RecordHello, Body: raw}) {
 			evicted = true
 		}

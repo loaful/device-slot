@@ -99,7 +99,7 @@ Five runs of a part failed. The cause of each was found and fixed:
 
 The same stress in a container showed that one more case of the ping test gave its peer only 35 ms to connect. It now gives 400 ms and holds the ping for 1.1 s instead of 0.1 s, so the proportion that the case is about stays.
 
-One gap in the product is worked around in a test and not fixed. A borrower that takes shots and does not stream is not told of a new geometry epoch, though `docs/screen-wire.md` says that a hello announces it: in `TestScreenLaneRelayCapabilityMatrix/debug` its text input was refused as `superseded` for 15 s, until the next shot. The test now takes that shot. v3.0.0 behaves the same.
+A test also showed a gap in the product. A borrower that takes shots and does not stream was not told of a new geometry epoch, though `docs/screen-wire.md` says that a hello announces it: in `TestScreenLaneRelayCapabilityMatrix/debug` its text input was refused as `superseded` for 15 s, until the next shot. v3.0.0 and v3.0.1 behave so, and the test took that shot to go on. Since then the hello comes to every connection, before the refusal, and the test sends its text again without a shot (`internal/screen/geometry_test.go` has the cases).
 
 A stress run in a Linux container found the race of `lend stop` with the commit of a lease in the same way: 14 of 120 borrowers heard `transport_error` before, none of 180 after.
 
