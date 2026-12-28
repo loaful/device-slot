@@ -95,4 +95,6 @@ device-slot screen watch -o capture.dsscreen --frames 60 --serial emulator-5554
 device-slot screen watch --format h264 --frames 10 -o clip.h264 --serial emulator-5554
 ```
 
+On a lease, and for an iPhone or simulator on this Mac, the first input after the picture turned is refused as `superseded` when nobody has seen the turned picture: take a shot, then send it again (`docs/screen-wire.md` §4.1).
+
 `screen shot` decodes cached config+GOP Annex-B frames to PNG using fixed-argv, PATH-resolved `ffmpeg`. When `ffmpeg` is absent from `PATH`, `screen shot` returns `dependency_missing` (exit 1) with a `--format h264` fallback hint.

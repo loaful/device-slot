@@ -395,8 +395,9 @@ func interruptedAck(gen uint64) *AckMessage {
 // reader stops (so a quick down/up/close still reaches the host) and exits
 // when the queue is closed and empty or the proxy closes. An item whose
 // stream generation is no longer the lane's, or that meets no lane, is
-// answered as interrupted and never written (spec §11).
-func runProxyInputSender(p *RemoteProxy, q *proxyInputQueue, inflight chan<- proxyInflight) {
+// answered as interrupted and never written (spec §11), and one for a screen that
+// nobody has seen as superseded.
+func runProxyInputSender(p *RemoteProxy, l *proxyLocal, q *proxyInputQueue, inflight chan<- proxyInflight) {
 	defer close(inflight)
 	for {
 		var pacer *proxyPacer
@@ -418,6 +419,11 @@ func runProxyInputSender(p *RemoteProxy, q *proxyInputQueue, inflight chan<- pro
 			if lane == nil || it.gen != gen {
 				fl.ack = interruptedAck(it.gen)
 				break
+			}
+			if !echo {
+				if fl.ack = p.unseen(l, &it.in); fl.ack != nil {
+					break
+				}
 			}
 			var (
 				ch  <-chan AckMessage

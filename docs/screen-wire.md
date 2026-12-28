@@ -56,7 +56,16 @@ Sent immediately upon connection accept and again whenever the geometry or encod
 - Any other connection (one that only takes shots, only sends input, or is idle) gets it as soon as the host knows (within 50 ms on the host), without asking for a picture. During a `shot` it waits for the shot's `RecordEnd`, because the shot may still be of the geometry before; that shot is delivered whole.
 - An input that names the old `epoch` is refused with `superseded`. On a connection that does not stream, the new `RecordHello` comes before that `RecordAck`, so it is refused once and the next try needs no other picture. On one that streams, the `RecordHello` keeps its place before the first frame of the new picture, whatever is refused. (An input sent while a `shot` of the same connection is under way may be refused before that shot's `RecordEnd`, and the `RecordHello` follows the `RecordEnd`.)
 
-A connection hears of each `epoch` at most once and never of an older one. On a lease, a connection that is made after the picture got another size, which nobody has seen yet (in a shot or a stream) or been refused for, gets the `RecordHello` of the size before and the current one right behind it. So a caller that makes a connection for each command is refused once as well, instead of typing for a screen that it has not seen.
+A connection hears of each `epoch` at most once and never of an older one. The first `RecordHello` is always of the present picture.
+
+**A screen that nobody has seen.** A caller that makes a connection for each command is told nothing of a turn between two of them, so its first input after it is refused, once:
+
+- The `screen.sock` keeps the size that was seen last: in a keyframe of a stream or a complete `shot` that was written to any connection, or by a `RecordAck` that refused an input as `superseded`. The first size of a lease counts as seen. A new connection, a `RecordHello` and an `interrupted` answer show nobody anything.
+- On a connection that was made while the picture had another size than that, an input is answered `RecordAck{ok: false, code: "superseded"}` and reaches no device, until the size has been seen.
+- A capture that ends and starts again, before, with or after the turn (§4.8), changes nothing about this.
+- A new capture may bring the same picture in another scale, for another route. Then `text`, keys and buttons go on, and only an input that names a place (`touch`, `scroll`, `tap`, `swipe`, `long_press`) is refused: its place is of the picture before.
+
+This holds for a lease and for an iPhone or a simulator on this Mac, whose `screen.sock` is served in the same way. The `screen.sock` of an Android phone or emulator on this machine has one capture that never starts again and keeps no such note: a new connection there gets the present `RecordHello` and may type at once.
 
 ```json
 {
@@ -300,7 +309,7 @@ The v0.9.0 input-to-glass pipeline (spec §12) keeps the picture live: a backlog
 | `"ok"` | `RecordEnd` | Normal completion of a `shot` request |
 | `"invalid_input"` | `RecordAck` | Malformed `input`/`control` JSON, unknown JSON field, negative/fractional unsigned integer, non-monotonic `input.id`, out-of-bounds coordinates, invalid action/keycode, empty or >300 B text |
 | `"service_not_allowed"` | `RecordAck` | Input on `"view"` rights, disallowed `op` or `scrcpy_opcode`, unknown `control.op`, or unknown `c2h` record type |
-| `"superseded"` | `RecordAck`, `RecordEnd` | `input.epoch` does not match active geometry `epoch` (re-read latest `RecordHello` and retry); on `RecordEnd` of a `shot`, the screen lane is reconnecting or the shot echoed an old `stream_gen` (retry after the next `RecordHello`) |
+| `"superseded"` | `RecordAck`, `RecordEnd` | `input.epoch` does not match active geometry `epoch` (re-read latest `RecordHello` and retry), or nobody has seen the present picture (§4.1; look at it, then retry); on `RecordEnd` of a `shot`, the screen lane is reconnecting or the shot echoed an old `stream_gen` (retry after the next `RecordHello`) |
 | `"preempted"` | `RecordEnd`, `RecordAck` | Lease revoked or preempted by host owner; zero further host writes occur after barrier |
 | `"lease_expired"` | `RecordEnd`, `RecordAck` | Lease TTL expired or session closed cleanly |
 | `"slot_offline"` | `RecordEnd` | Device disconnected or `scrcpy-server` video stream ended unexpectedly |

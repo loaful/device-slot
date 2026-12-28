@@ -135,6 +135,24 @@ type HelloMessage struct {
 	StreamGen string `json:"stream_gen,omitempty"`
 }
 
+// after reports whether h is of a later capture than o, or later in the same one.
+func (h HelloMessage) after(o HelloMessage) bool {
+	hg, _ := ParseStreamGen(h.StreamGen)
+	og, _ := ParseStreamGen(o.StreamGen)
+	return hg > og || hg == og && h.Epoch > o.Epoch
+}
+
+func (h HelloMessage) sameSize(o HelloMessage) bool {
+	return h.Width == o.Width && h.Height == o.Height
+}
+
+// sameShape reports whether h can be o in another scale. An encoder rounds each
+// side to a multiple of 8 or 16, which is up to 3% of a small picture.
+func (h HelloMessage) sameShape(o HelloMessage) bool {
+	a, b := uint64(h.Width)*uint64(o.Height), uint64(o.Width)*uint64(h.Height)
+	return max(a, b)-min(a, b) <= max(a, b)/32
+}
+
 // ValidateHello enforces device-slot-screen/2's closed Hello contract:
 // protocol must equal device-slot-screen/2 (screen/1 rejected), codec in
 // {h264, mjpeg}, platform in {android, ios}, device_kind in
@@ -256,6 +274,15 @@ type InputMessage struct {
 	VScroll      float32 `json:"v_scroll,omitempty"`
 	CreditSeq    uint64  `json:"credit_seq,omitempty"` // piggybacked cumulative video credit
 	StreamGen    string  `json:"stream_gen,omitempty"` // echoed Hello.stream_gen
+}
+
+// placed reports whether m names a place on the picture.
+func (m *InputMessage) placed() bool {
+	switch m.Op {
+	case "touch", "scroll", "tap", "swipe", "long_press":
+		return true
+	}
+	return false
 }
 
 // AckMessage is the JSON body of RecordAck (h2c input ack / echo reply, or c2h

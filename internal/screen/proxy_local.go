@@ -24,6 +24,7 @@ type proxyLocal struct {
 	// geometry before the newest, which is told only after it.
 	shooting bool
 	greeted  bool   // it has its first Hello (muxMu)
+	blind    bool   // its first Hello was of a size that nobody had seen (its input sender)
 	from     uint32 // what it watches is of this epoch or a later one (muxMu)
 	// out is the connection's one ordered queue for Hello, Status, End and
 	// video, drained by its own writer: delivering to it never waits on
@@ -347,10 +348,9 @@ func (l *proxyLocal) writeHello(r RawRecord) error {
 	if err := DecodeJSONRecord(r.Body, &h); err != nil {
 		return err
 	}
-	gen, _ := ParseStreamGen(h.StreamGen)
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
-	if known, _ := ParseStreamGen(l.hello.StreamGen); gen < known || gen == known && h.Epoch <= l.hello.Epoch {
+	if !h.after(l.hello) {
 		return nil
 	}
 	l.hello = h
@@ -358,10 +358,10 @@ func (l *proxyLocal) writeHello(r RawRecord) error {
 }
 
 // greetProxyLocal queues the first Hello of l. When the picture has another size
-// than the last one that somebody saw, that is the one from before, and the newest
-// is right behind it: whoever makes a connection for each command types for a
-// screen that they have not seen, and is refused once. A connection alone shows
-// nobody anything: it may only ask whether the screen is there.
+// than the last one that somebody saw, l is blind: whoever makes a connection for
+// each command would type for a screen that they have not seen, and is refused
+// once (unseen). A connection alone shows nobody anything: it may only ask whether
+// the screen is there.
 func greetProxyLocal(p *RemoteProxy, l *proxyLocal) {
 	p.laneMu.Lock()
 	defer p.laneMu.Unlock()
@@ -370,9 +370,7 @@ func greetProxyLocal(p *RemoteProxy, l *proxyLocal) {
 	p.seenMu.Lock()
 	seen := p.seen
 	p.seenMu.Unlock()
-	if seen.Width != p.hello.Width || seen.Height != p.hello.Height {
-		l.enqueueLocked(helloRecord(seen))
-	}
+	l.blind = !seen.sameSize(p.hello)
 	l.enqueueLocked(helloRecord(p.hello))
 	l.greeted = true
 	if p.suspended && p.lane != nil {
@@ -485,7 +483,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 	senderDone, responderDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(senderDone)
-		runProxyInputSender(p, queue, inflight)
+		runProxyInputSender(p, l, queue, inflight)
 	}()
 	go func() {
 		defer close(responderDone)
