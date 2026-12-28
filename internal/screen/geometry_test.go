@@ -359,8 +359,8 @@ func TestTheCommandAfterAnOutrunShotIsRefusedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer next.Close()
-	if e := next.Hello().Epoch; e != 1 {
-		t.Fatalf("the next command starts from epoch %d, want 1: the one that was seen", e)
+	if err := typeText(ctx, next); !superseded(err) || next.Hello().Epoch != 2 {
+		t.Fatalf("text of the next command, for epoch %d: %v; want 2 and superseded: only the picture before was seen", next.Hello().Epoch, err)
 	}
 }
 
@@ -386,9 +386,9 @@ func TestAShotThatNobodyReceivedShowsNothing(t *testing.T) {
 	h.waitFor(5*time.Second, "the second shot", func(r []screen.RawRecord) bool { return countType(r, screen.RecordControl) == 2 })
 
 	last := dialLocalScreen(t, h.proxy.SocketPath())
-	recs := last.waitFor(5*time.Second, "both hellos", func(r []screen.RawRecord) bool { e := hellosOf(r); return len(e) > 0 && e[len(e)-1] == 2 })
-	if e := hellosOf(recs); e[0] != 1 {
-		t.Fatalf("a new connection starts from epoch %d, want 1: nobody received the shot of epoch 2", e[0])
+	last.waitFor(5*time.Second, "the hello", func(r []screen.RawRecord) bool { e := hellosOf(r); return len(e) == 1 && e[0] == 2 })
+	if a := last.input(text(1, scriptedHello(2, 200, 120), "hi")); a.Code != envelope.CodeSuperseded {
+		t.Fatalf("text of a new connection: %+v, want superseded: nobody received the shot of epoch 2", a)
 	}
 }
 

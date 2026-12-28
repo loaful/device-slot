@@ -93,15 +93,17 @@ func TestAPictureInAQueueIsNotSeen(t *testing.T) {
 	if !showProxyFrame(p, p.lane, pipeGroup{far}, 1, next, rec, f) {
 		t.Fatal("the picture was refused")
 	}
-	first := func() uint32 { // that a new connection hears of
+	refused := func() bool { // a new connection that types
 		c := newProxyLocal(nil)
 		greetProxyLocal(p, c)
-		var h HelloMessage
-		_ = DecodeJSONRecord((<-c.out).Body, &h)
-		return h.Epoch
+		first, next := p.unseen(c, &InputMessage{Op: "text"}), p.unseen(c, &InputMessage{Op: "text"})
+		if (first == nil) != (next == nil) {
+			t.Error("the input behind a refused one is taken before the refusal was written")
+		}
+		return first != nil
 	}
-	if e := first(); e != 1 {
-		t.Fatalf("with the picture in a queue a new connection starts from epoch %d, want 1", e)
+	if !refused() {
+		t.Fatal("with the picture in a queue a new connection may type for it")
 	}
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
@@ -112,7 +114,7 @@ func TestAPictureInAQueueIsNotSeen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	waitUntil(t, 2*time.Second, func() bool { return first() == 2 })
+	waitUntil(t, 2*time.Second, func() bool { return !refused() })
 }
 
 // A connection that watches takes a shot of the next geometry. The frames of the

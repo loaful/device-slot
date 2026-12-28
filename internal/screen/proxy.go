@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -74,8 +75,11 @@ type RemoteProxy struct {
 	laneWriteMu sync.Mutex
 	picMu       sync.Mutex // orders what reaches the local connections
 
-	seenMu sync.Mutex   // taken last, and by the writers of the connections
-	seen   HelloMessage // the newest geometry that somebody got a picture of, or a refusal for
+	seenMu sync.Mutex // taken last, and by the writers of the connections
+	// seen is the newest geometry that somebody got a picture of, or a refusal
+	// for. The first one of the lease counts as seen. A capture that begins shows
+	// nobody anything, so it stays across them.
+	seen HelloMessage
 
 	laneMu     sync.Mutex
 	lane       *tunnel.ScreenLane
@@ -436,7 +440,9 @@ func beginCaptureLocked(p *RemoteProxy, hello HelloMessage) {
 	p.hello, p.hasHello, p.suspended = hello, true, false
 	p.shown, p.said = hello, hello.Epoch
 	p.seenMu.Lock()
-	p.seen = hello
+	if p.seen.StreamGen == "" {
+		p.seen = hello
+	}
 	p.seenMu.Unlock()
 	p.streamGen, _ = ParseStreamGen(hello.StreamGen)
 	p.rxSeq = 0
@@ -564,9 +570,32 @@ func (p *RemoteProxy) learnLocked(hello HelloMessage) bool {
 func (p *RemoteProxy) saw(h HelloMessage) {
 	p.seenMu.Lock()
 	defer p.seenMu.Unlock()
-	if h.StreamGen == p.seen.StreamGen && h.Epoch > p.seen.Epoch {
+	if h.after(p.seen) {
 		p.seen = h
 	}
+}
+
+// unseen reports whether in is meant for a screen that nobody has seen, as far as
+// l knows: l was made after the picture changed, and no picture or refusal has
+// reached anybody since. A picture in another scale, for another route, shows the
+// screen that was seen, but a place on it is another one. Only the sender of l
+// asks, one input after the other.
+func (p *RemoteProxy) unseen(l *proxyLocal, in *InputMessage) *AckMessage {
+	if !l.blind {
+		return nil
+	}
+	p.laneMu.Lock()
+	now := p.hello
+	p.laneMu.Unlock()
+	p.seenMu.Lock()
+	seen := p.seen
+	p.seenMu.Unlock()
+	if l.blind = !seen.sameSize(now); !l.blind || !in.placed() && seen.sameShape(now) {
+		return nil
+	}
+	return &AckMessage{Code: envelope.CodeSuperseded, Message: fmt.Sprintf(
+		"the picture went from %dx%d to %dx%d and nobody has seen it since; take a shot, then send the input again",
+		seen.Width, seen.Height, now.Width, now.Height)}
 }
 
 func helloRecord(h HelloMessage) RawRecord {

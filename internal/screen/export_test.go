@@ -403,6 +403,13 @@ func (f *FakeUpstreamForTest) TurnForTest(t *testing.T, w, h uint32) {
 	inst.resetCh <- struct{}{}
 }
 
+// SizeForTest is the display's size for every server that starts from now on.
+func (f *FakeUpstreamForTest) SizeForTest(w, h uint32) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	f.inner.initWidth, f.inner.initHeight = w, h
+}
+
 // GeometryForTest waits until the capture that runs has a picture of the given
 // epoch, which a shot is served from, and returns its hello.
 func (h *HostScreen) GeometryForTest(t *testing.T, epoch uint32) HelloMessage {
