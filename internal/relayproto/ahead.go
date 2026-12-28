@@ -3,7 +3,6 @@ package relayproto
 import (
 	"context"
 	"net"
-	"net/http"
 	"net/url"
 	"slices"
 	"sync"
@@ -21,8 +20,8 @@ const aheadFor = 5 * time.Second
 // round trips for them. One that waited too long is
 // closed, and drop closes what no request took at once. A request that finds
 // none has a new one made.
-func ConnectAhead(base *http.Transport, brokerURL string, n int) (tr *http.Transport, drop func()) {
-	tr = base.Clone()
+func ConnectAhead(base *Transport, brokerURL string, n int) (tr *Transport, drop func()) {
+	tr = &Transport{base.Clone()}
 	u, err := url.Parse(brokerURL)
 	if err != nil || u.Host == "" {
 		return tr, func() {}
@@ -39,12 +38,15 @@ func ConnectAhead(base *http.Transport, brokerURL string, n int) (tr *http.Trans
 		a.start()
 	}
 	use := func(fresh DialFunc) DialFunc {
-		return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return whileWanted(func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if conn := a.take(ctx, addr); conn != nil {
 				return conn, nil
 			}
+			if err := ctx.Err(); err != nil {
+				return nil, err // given up while it waited
+			}
 			return fresh(ctx, network, addr)
-		}
+		})
 	}
 	tr.DialContext, tr.DialTLSContext = use(base.DialContext), use(base.DialTLSContext)
 	return tr, a.drop

@@ -44,6 +44,11 @@ type Link struct {
 	Open     atomic.Int64 // of them, not closed by this side yet
 	Sent     atomic.Int64 // bytes this side has sent
 
+	// Wanted reports whether this side dials the room or is in it; nil: always.
+	// Unwanted counts the room connections that were made all the same.
+	Wanted   func() bool
+	Unwanted atomic.Int64
+
 	moves atomic.Int64
 	to    string
 	up    rateClock // which the connections share
@@ -131,6 +136,12 @@ func (l *Link) dial(ctx context.Context, network, addr string) (net.Conn, error)
 		}
 		if !pause(ctx, time.Duration(l.Connect.Load())) {
 			break
+		}
+		if l.Wanted != nil && !l.Wanted() {
+			if !pause(ctx, 50*time.Millisecond) { // it was being given up
+				break
+			}
+			l.Unwanted.Add(1)
 		}
 		var d net.Dialer
 		if c, err := d.DialContext(ctx, network, addr); err == nil {

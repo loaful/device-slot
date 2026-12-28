@@ -22,12 +22,12 @@ func TestNoRedirectHTTPClientSharedTransportAndRedirectRefusal(t *testing.T) {
 	if c1 == nil || c2 == nil || c1 == c2 {
 		t.Fatalf("NoRedirectHTTPClient(nil) must return distinct non-nil *http.Client copies")
 	}
-	tr1, ok := c1.Transport.(*http.Transport)
+	tr1, ok := c1.Transport.(*relayproto.Transport)
 	if !ok || tr1 == nil {
-		t.Fatalf("NoRedirectHTTPClient(nil) Transport = %T, want non-nil *http.Transport", c1.Transport)
+		t.Fatalf("NoRedirectHTTPClient(nil) Transport = %T, want non-nil *relayproto.Transport", c1.Transport)
 	}
 	if c2.Transport != tr1 {
-		t.Fatalf("NoRedirectHTTPClient(nil) did not share package-level *http.Transport")
+		t.Fatalf("NoRedirectHTTPClient(nil) did not share the package-level transport")
 	}
 	if c1.Transport == http.DefaultTransport {
 		t.Fatalf("NoRedirectHTTPClient(nil) reused uncloned http.DefaultTransport")

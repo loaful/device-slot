@@ -402,13 +402,23 @@ func (m *matrix) cold(t *testing.T, episode int) {
 				return
 			}
 		}
+		if n := l.unwanted(); n != 0 { // however short they were
+			t.Errorf("%d connections to the broker after their dials were given up\n%s", n, l.trace(0))
+		}
 	}
+	// gone waits until a stall is over for both sides, and returns how long that
+	// took. A side that has not suspected the route by the end of the stall still
+	// may, until its 300 ms of silence are up, and a dial has no connection yet.
 	gone := func() time.Duration {
 		began := time.Now()
-		for l.open() != 0 && time.Since(began) < 10*time.Second {
+		busy := began
+		for time.Since(busy) < 350*time.Millisecond && time.Since(began) < 10*time.Second {
+			if l.open() != 0 || l.inRoom(labCaller) || l.inRoom(labHost) {
+				busy = time.Now()
+			}
 			time.Sleep(2 * time.Millisecond)
 		}
-		return time.Since(began)
+		return busy.Sub(began)
 	}
 	began := labNow()
 	sample(3 * time.Second)

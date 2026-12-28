@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -120,7 +121,7 @@ func TestBrokerTransportKeepsNoConnection(t *testing.T) {
 	ts.StartTLS()
 	defer ts.Close()
 	cfg := &tls.Config{RootCAs: ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs, ServerName: "example.com"}
-	for _, tr := range []*http.Transport{NewBrokerTransport(cfg), NewRoomTransport(cfg, nil)} {
+	for _, tr := range []*Transport{NewBrokerTransport(cfg), NewRoomTransport(cfg, nil)} {
 		resp, err := (&http.Client{Transport: tr}).Get(ts.URL)
 		if err != nil {
 			t.Fatal(err)
@@ -129,6 +130,55 @@ func TestBrokerTransportKeepsNoConnection(t *testing.T) {
 		time.Sleep(brokerHedgeDelay / 4)
 		if n := open.Load(); n != 0 {
 			t.Fatalf("%d connections stay open after the answer", n)
+		}
+	}
+}
+
+// The connect of a request that was given up ends with it, in the clear and with
+// TLS, also when the request waits for a connection made ahead: none is made
+// again, and none reaches the broker later.
+func TestAGivenUpRequestGivesUpItsConnect(t *testing.T) {
+	for _, scheme := range []string{"http", "https"} {
+		for _, ahead := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, %d ahead", scheme, ahead), func(t *testing.T) {
+				t.Parallel()
+				begun, ended := make(chan struct{}, 9), make(chan struct{}, 9)
+				tr := NewRoomTransport(nil, func(ctx context.Context, _, _ string) (net.Conn, error) {
+					begun <- struct{}{}
+					<-ctx.Done() // a path that is silent for as long as somebody waits
+					ended <- struct{}{}
+					return nil, ctx.Err()
+				})
+				url := scheme + "://127.0.0.1:1"
+				if ahead > 0 {
+					var drop func()
+					tr, drop = ConnectAhead(tr, url, ahead)
+					defer drop()
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				answer := make(chan error, 1)
+				go func() {
+					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+					_, err := tr.RoundTrip(req)
+					answer <- err
+				}()
+				<-begun
+				time.Sleep(20 * time.Millisecond) // the request waits for it
+				cancel()
+				if err := <-answer; !errors.Is(err, context.Canceled) {
+					t.Fatalf("err = %v, want the request's end", err)
+				}
+				select {
+				case <-ended:
+				case <-time.After(brokerHedgeDelay / 2):
+					t.Fatal("the connect goes on without its request")
+				}
+				select {
+				case <-begun:
+					t.Fatal("another connect for a request that was given up")
+				case <-time.After(brokerHedgeDelay * 3 / 2):
+				}
+			})
 		}
 	}
 }

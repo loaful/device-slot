@@ -38,7 +38,7 @@ func eventually(t *testing.T, what string, ok func() bool) {
 	}
 }
 
-func get(t *testing.T, tr *http.Transport, url string) {
+func get(t *testing.T, tr http.RoundTripper, url string) {
 	t.Helper()
 	resp, err := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Get(url)
 	if err != nil {
