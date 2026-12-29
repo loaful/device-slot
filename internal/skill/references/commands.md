@@ -40,12 +40,12 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--ttl`: new lease time-to-live (1s..4h)
   - `--dry-run`: preview renewal without mutating state
 - `device-slot release [serial] [--owner <id>] [--device-set <path>] [--lease <id>] [--fence <n>] [--force] [--confirm <id>] [--dry-run]` — release an active lease while keeping the persisted per-slot fence intact (mutating, --dry-run, needs --confirm)
-  - `<serial>` (id): optional slot id/serial; required with --force
+  - `<serial>` (id): optional slot id/serial; required with --force (unless --dry-run)
   - `--owner`: explicit lease owner identifier
   - `--device-set`: CoreSimulator device set directory for verifying an unleased simulator serial
   - `--lease`: scope release to this lease_id (stale generations are ignored)
   - `--fence`: scope release to this fence generation (stale generations are ignored)
-  - `--force`: release another owner's lease (requires --confirm <serial>; refused inside an agent session)
+  - `--force`: release another owner's lease (requires --confirm <serial> unless --dry-run; refused inside an agent session unless --dry-run)
   - `--confirm`: must repeat <serial> to authorize --force (-y/--yes never counts)
   - `--dry-run`: preview release without mutating state
 - `device-slot doctor [--device-set <path>]` — inspect local adb and xcrun discovery, config validity, active leases, fences, and stale socket directories (read-only)

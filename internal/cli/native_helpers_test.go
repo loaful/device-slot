@@ -528,6 +528,9 @@ func TestDeviceSlotForceReleaseRefusedInAgentSession(t *testing.T) {
 			if msg, _ := e["message"].(string); !strings.Contains(msg, "agent session") || !strings.Contains(msg, name) {
 				t.Fatalf("%s=%q refusal message = %q", name, value, msg)
 			}
+			if e["next_action"] != "device-slot ls" {
+				t.Fatalf("%s=%q refusal next_action = %v", name, value, e["next_action"])
+			}
 			if strings.Contains(out+errOut, "session-id-xyz") {
 				t.Fatalf("%s=%q refusal printed the session variable's value: %s", name, value, out)
 			}
@@ -560,9 +563,10 @@ func TestDeviceSlotForceReleaseRefusedInAgentSession(t *testing.T) {
 		t.Fatalf("force dry-run touched the lease: %v", err)
 	}
 
-	// A terminal shell (all four session variables unset) lets the confirmed
-	// force release proceed; the retired dispatch markers do not refuse it.
-	terminal := map[string]string{
+	// A terminal shell lets the confirmed force release proceed; the retired
+	// dispatch markers do not refuse it. Explicit empty assignments count as
+	// unset, and so does a shell where the four keys are absent at all.
+	emptyVars := map[string]string{
 		"CLAUDECODE":          "",
 		"CODEX_THREAD_ID":     "",
 		"PI_SESSION_ID":       "",
@@ -571,7 +575,22 @@ func TestDeviceSlotForceReleaseRefusedInAgentSession(t *testing.T) {
 		"OWL_DISPATCH_RUN":    "1",
 		"OWL_DISPATCH_RUN_ID": "1",
 	}
-	code, out, errOut = sb.runDeviceSlot(force, fakeADB, terminal)
+	code, out, errOut = sb.runDeviceSlot(force, fakeADB, emptyVars)
+	if code != 0 {
+		t.Fatalf("force release with empty session variables: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if _, err := os.Stat(leaseFile); !os.IsNotExist(err) {
+		t.Fatalf("force release with empty session variables left the lease file: %v", err)
+	}
+	if c, o, e := sb.runDeviceSlot([]string{"lease", "--owner", "alice"}, fakeADB, nil); c != 0 {
+		t.Fatalf("re-lease failed: %d %s %s", c, o, e)
+	}
+	absentVars := map[string]string{
+		"AGY_UNATTENDED":      "1",
+		"OWL_DISPATCH_RUN":    "1",
+		"OWL_DISPATCH_RUN_ID": "1",
+	}
+	code, out, errOut = sb.runDeviceSlot(force, fakeADB, absentVars)
 	if code != 0 {
 		t.Fatalf("force release from a terminal shell: code=%d out=%s err=%s", code, out, errOut)
 	}
