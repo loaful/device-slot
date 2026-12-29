@@ -216,7 +216,7 @@ device-slot release "$ANDROID_SERIAL" --lease "$DEVICE_SLOT_LEASE"
 
 - Per-slot fences strictly increase across leases, releases, reaps, takeovers, and process restarts.
 - `--takeover --slot <id> --replace-lease <id> --replace-fence <n>` replaces an incumbent lease only when the same principal owns it (`held_by_other` otherwise) and the named generation still matches (`superseded` otherwise).
-- Releasing another owner's lease requires `--force --confirm <serial>` (`-y`/`--yes` never confirms), and is refused inside delegated lanes where `ME_LANE` is non-empty (`guard_refused`, exit `6`).
+- Releasing another owner's lease requires `--force --confirm <serial>` (`-y`/`--yes` never confirms), and is refused inside an agent session where any harness session variable (`CLAUDECODE`, `CODEX_THREAD_ID`, `PI_SESSION_ID`, `ANTIGRAVITY_AGENT`) is non-empty (`guard_refused`, exit `6`); `--dry-run` and a normal scoped release stay available there.
 
 ### Scoped ADB adapter (`exec --scoped`, `devtools`)
 
@@ -322,7 +322,7 @@ Off a terminal (or with `--json`), standard commands write one JSON envelope `{o
 | `3` | auth | Approval, binding, or ticket verification failure |
 | `4` | not found | Slot, lease, target, or schema topic does not exist |
 | `5` | conflict | Busy, offline, held by another owner, `resource_locked`, `cleanup_pending`, `superseded`, or `capability_unsupported` |
-| `6` | guard | Delegated-lane guard (`ME_LANE`) or security policy refusal (`service_not_allowed`, `share_disabled`) |
+| `6` | guard | Agent-session guard (a harness session variable is set) or security policy refusal (`service_not_allowed`, `share_disabled`) |
 | `130` / `143` | signal | Interrupted by SIGINT or terminated by SIGTERM after cleanup |
 
 Run `device-slot schema errors` for the complete list of error codes and retryable flags.

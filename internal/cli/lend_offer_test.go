@@ -144,7 +144,7 @@ func (s *offerSandbox) lease(t *testing.T, serial string) (store.LeaseRecord, bo
 func pidAlive(pid int) bool { return syscall.Kill(pid, 0) == nil }
 
 // TestLendOfferOneCommandEveryDeviceKind witnesses spec §9.1 and §9.13: one
-// command with no gate flag (and ME_LANE set) exits 0 within 2 s with one
+// command with no gate flag (and a harness session variable set) exits 0 within 2 s with one
 // envelope whose only URL is claim_url, leaves a live worker whose PID holds
 // the `offered` lease, and the printed stop_argv ends it keeping the fence.
 func TestLendOfferOneCommandEveryDeviceKind(t *testing.T) {
@@ -162,7 +162,7 @@ func TestLendOfferOneCommandEveryDeviceKind(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newOfferSandbox(t)
 			args := append([]string{"--json", "lend", "offer", "--platform", tc.platform, "--kind", tc.kind}, tc.extra...)
-			c := s.run(t, map[string]string{"ME_LANE": "delegated"}, args...)
+			c := s.run(t, map[string]string{"CLAUDECODE": "1"}, args...)
 			d := offerData(t, c)
 			if c.took > 2*time.Second {
 				timed(t, "lend offer took %s, want at most 2 s", c.took)

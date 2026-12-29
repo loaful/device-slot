@@ -492,12 +492,13 @@ func TestDeviceSlotTakeoverConcurrentProcessRace(t *testing.T) {
 	}
 }
 
-// TestDeviceSlotForceReleaseRefusedInDelegatedLane pins the delegated-lane
-// guard on `release --force`: any non-empty ME_LANE (including a misspelled
-// "0" or a lone space) refuses with exit 6 guard_refused and leaves the lease
-// held, while the retired AGY_UNATTENDED / OWL_DISPATCH_RUN* markers no longer
-// participate and an empty ME_LANE lets the confirmed force release proceed.
-func TestDeviceSlotForceReleaseRefusedInDelegatedLane(t *testing.T) {
+// TestDeviceSlotForceReleaseRefusedInAgentSession pins the agent-session guard
+// on `release --force`: any non-empty harness session variable (including a
+// misspelled "0" or a lone space) refuses with exit 6 guard_refused and leaves
+// the lease held, while the refusal never prints the variable's value. A
+// terminal shell (all four unset) lets the confirmed force release proceed, and
+// the retired AGY_UNATTENDED / OWL_DISPATCH_RUN* markers no longer participate.
+func TestDeviceSlotForceReleaseRefusedInAgentSession(t *testing.T) {
 	sb := newSandbox(t)
 	fakeADB := makeFakeADB(t, sb.binDir, fakeADBOpts{
 		devicesOutput: "List of devices attached\nemulator-5554 device model:Pixel\n",
@@ -507,41 +508,115 @@ func TestDeviceSlotForceReleaseRefusedInDelegatedLane(t *testing.T) {
 	}
 	force := []string{"release", "emulator-5554", "--force", "--confirm", "emulator-5554"}
 	leaseFile := filepath.Join(sb.stateDir, "leases", "emulator-5554.json")
+	sessionVars := []string{"CLAUDECODE", "CODEX_THREAD_ID", "PI_SESSION_ID", "ANTIGRAVITY_AGENT"}
 
-	for _, lane := range []string{"delegated", "0", " "} {
-		code, out, errOut := sb.runDeviceSlot(force, fakeADB, map[string]string{"ME_LANE": lane})
-		doc := parseJSONStrict(t, out, errOut)
-		e := asMap(t, doc["error"])
-		if code != 6 || e["code"] != "guard_refused" {
-			t.Fatalf("ME_LANE=%q force release: code=%d out=%s", lane, code, out)
-		}
-		if d := asMap(t, e["details"]); d["lane"] != "delegated" || d["me_lane"] != lane {
-			t.Fatalf("ME_LANE=%q refusal details = %v", lane, d)
-		}
-		if msg, _ := e["message"].(string); !strings.Contains(msg, "delegated lane") || !strings.Contains(msg, fmt.Sprintf("ME_LANE=%q", lane)) {
-			t.Fatalf("ME_LANE=%q refusal message = %q", lane, msg)
-		}
-		if _, err := os.Stat(leaseFile); err != nil {
-			t.Fatalf("ME_LANE=%q refusal touched the lease: %v", lane, err)
+	for _, name := range sessionVars {
+		for _, value := range []string{"1", "0", " ", "session-id-xyz"} {
+			code, out, errOut := sb.runDeviceSlot(force, fakeADB, map[string]string{name: value})
+			doc := parseJSONStrict(t, out, errOut)
+			e := asMap(t, doc["error"])
+			if code != 6 || e["code"] != "guard_refused" {
+				t.Fatalf("%s=%q force release: code=%d out=%s", name, value, code, out)
+			}
+			d := asMap(t, e["details"])
+			if d["reason"] != "agent_session" || d["serial"] != "emulator-5554" {
+				t.Fatalf("%s=%q refusal details = %v", name, value, d)
+			}
+			if set := asSlice(t, d["session_env"]); len(set) != 1 || set[0] != name {
+				t.Fatalf("%s=%q refusal session_env = %v", name, value, set)
+			}
+			if msg, _ := e["message"].(string); !strings.Contains(msg, "agent session") || !strings.Contains(msg, name) {
+				t.Fatalf("%s=%q refusal message = %q", name, value, msg)
+			}
+			if strings.Contains(out+errOut, "session-id-xyz") {
+				t.Fatalf("%s=%q refusal printed the session variable's value: %s", name, value, out)
+			}
+			if _, err := os.Stat(leaseFile); err != nil {
+				t.Fatalf("%s=%q refusal touched the lease: %v", name, value, err)
+			}
 		}
 	}
 
-	retired := map[string]string{
-		"ME_LANE":             "",
+	// Several session variables at once are all named.
+	code, out, errOut := sb.runDeviceSlot(force, fakeADB, map[string]string{"CLAUDECODE": "1", "PI_SESSION_ID": "2"})
+	e := asMap(t, parseJSONStrict(t, out, errOut)["error"])
+	if code != 6 || e["code"] != "guard_refused" {
+		t.Fatalf("two session variables: code=%d out=%s", code, out)
+	}
+	if set := asSlice(t, asMap(t, e["details"])["session_env"]); len(set) != 2 || set[0] != "CLAUDECODE" || set[1] != "PI_SESSION_ID" {
+		t.Fatalf("two session variables session_env = %v", set)
+	}
+
+	// Inside an agent session, --dry-run stays a read-only preview.
+	code, out, errOut = sb.runDeviceSlot(
+		[]string{"release", "emulator-5554", "--force", "--dry-run"},
+		fakeADB,
+		map[string]string{"CLAUDECODE": "1"},
+	)
+	if code != 0 || asMap(t, parseJSONStrict(t, out, errOut)["data"])["dry_run"] != true {
+		t.Fatalf("force dry-run inside an agent session: code=%d out=%s", code, out)
+	}
+	if _, err := os.Stat(leaseFile); err != nil {
+		t.Fatalf("force dry-run touched the lease: %v", err)
+	}
+
+	// A terminal shell (all four session variables unset) lets the confirmed
+	// force release proceed; the retired dispatch markers do not refuse it.
+	terminal := map[string]string{
+		"CLAUDECODE":          "",
+		"CODEX_THREAD_ID":     "",
+		"PI_SESSION_ID":       "",
+		"ANTIGRAVITY_AGENT":   "",
 		"AGY_UNATTENDED":      "1",
 		"OWL_DISPATCH_RUN":    "1",
 		"OWL_DISPATCH_RUN_ID": "1",
 	}
-	code, out, errOut := sb.runDeviceSlot(force, fakeADB, retired)
+	code, out, errOut = sb.runDeviceSlot(force, fakeADB, terminal)
 	if code != 0 {
-		t.Fatalf("force release with empty ME_LANE and retired markers: code=%d out=%s err=%s", code, out, errOut)
+		t.Fatalf("force release from a terminal shell: code=%d out=%s err=%s", code, out, errOut)
 	}
 	if _, err := os.Stat(leaseFile); !os.IsNotExist(err) {
 		t.Fatalf("force release left the lease file: %v", err)
 	}
 }
 
-func TestDeviceSlotReviewRegressionsH5DelegatedLaneDryRunAndUnownedDir(t *testing.T) {
+// TestDeviceSlotReleaseInAgentSession pins what the agent-session guard leaves
+// alone: a dry-run preview and a normal scoped owner release still succeed with
+// a harness session variable set.
+func TestDeviceSlotReleaseInAgentSession(t *testing.T) {
+	sb := newSandbox(t)
+	fakeADB := makeFakeADB(t, sb.binDir, fakeADBOpts{
+		devicesOutput: "List of devices attached\nemulator-5554 device model:Pixel\n",
+	})
+	if c, o, e := sb.runDeviceSlot([]string{"lease", "--owner", "alice"}, fakeADB, nil); c != 0 {
+		t.Fatalf("lease failed: %d %s %s", c, o, e)
+	}
+	leaseFile := filepath.Join(sb.stateDir, "leases", "emulator-5554.json")
+	agent := map[string]string{"PI_SESSION_ID": "sess-1"}
+
+	code, out, errOut := sb.runDeviceSlot([]string{"release", "emulator-5554", "--owner", "alice", "--dry-run"}, fakeADB, agent)
+	if code != 0 || asMap(t, parseJSONStrict(t, out, errOut)["data"])["dry_run"] != true {
+		t.Fatalf("scoped dry-run inside an agent session: code=%d out=%s", code, out)
+	}
+	if _, err := os.Stat(leaseFile); err != nil {
+		t.Fatalf("scoped dry-run touched the lease: %v", err)
+	}
+
+	code, out, errOut = sb.runDeviceSlot([]string{"release", "emulator-5554", "--owner", "alice", "--lease", "sl-bogus", "--fence", "99"}, fakeADB, agent)
+	if code != 0 || asMap(t, parseJSONStrict(t, out, errOut)["data"])["changed"] != false {
+		t.Fatalf("stale scoped release inside an agent session: code=%d out=%s", code, out)
+	}
+
+	code, out, errOut = sb.runDeviceSlot([]string{"release", "emulator-5554", "--owner", "alice"}, fakeADB, agent)
+	if code != 0 || asMap(t, parseJSONStrict(t, out, errOut)["data"])["released"] != true {
+		t.Fatalf("scoped release inside an agent session: code=%d out=%s", code, out)
+	}
+	if _, err := os.Stat(leaseFile); !os.IsNotExist(err) {
+		t.Fatalf("scoped release left the lease file: %v", err)
+	}
+}
+
+func TestDeviceSlotReviewRegressionsH5GuardDryRunAndUnownedDir(t *testing.T) {
 	sb := newSandbox(t)
 	fakeADB := makeFakeADB(t, sb.binDir, fakeADBOpts{
 		devicesOutput: "List of devices attached\nemulator-5554 device model:Pixel\n",
@@ -578,7 +653,7 @@ func TestDeviceSlotReviewRegressionsH5DelegatedLaneDryRunAndUnownedDir(t *testin
 	code, out, errOut = sb.runDeviceSlot(
 		[]string{"release", "emulator-5554", "--force", "--dry-run"},
 		fakeADB,
-		map[string]string{"ME_LANE": "delegated"},
+		map[string]string{"CLAUDECODE": "1"},
 	)
 	if code != 0 || asMap(t, parseJSONStrict(t, out, errOut)["data"])["dry_run"] != true {
 		t.Fatalf("native force dry-run preview: code=%d out=%s", code, out)
