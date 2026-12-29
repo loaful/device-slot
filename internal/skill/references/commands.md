@@ -40,12 +40,12 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--ttl`: new lease time-to-live (1s..4h)
   - `--dry-run`: preview renewal without mutating state
 - `device-slot release [serial] [--owner <id>] [--device-set <path>] [--lease <id>] [--fence <n>] [--force] [--confirm <id>] [--dry-run]` — release an active lease while keeping the persisted per-slot fence intact (mutating, --dry-run, needs --confirm)
-  - `<serial>` (id): optional slot id/serial; required with --force
+  - `<serial>` (id): optional slot id/serial; required with --force (unless --dry-run)
   - `--owner`: explicit lease owner identifier
   - `--device-set`: CoreSimulator device set directory for verifying an unleased simulator serial
   - `--lease`: scope release to this lease_id (stale generations are ignored)
   - `--fence`: scope release to this fence generation (stale generations are ignored)
-  - `--force`: release another owner's lease (requires --confirm <serial>; refused in the delegated lane, non-empty ME_LANE)
+  - `--force`: release another owner's lease (requires --confirm <serial> unless --dry-run; refused inside an agent session unless --dry-run)
   - `--confirm`: must repeat <serial> to authorize --force (-y/--yes never counts)
   - `--dry-run`: preview release without mutating state
 - `device-slot doctor [--device-set <path>]` — inspect local adb and xcrun discovery, config validity, active leases, fences, and stale socket directories (read-only)
@@ -409,7 +409,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
 | 3 | auth | authentication or approval failure |
 | 4 | not_found | slot serial, lease, or target does not exist |
 | 5 | conflict | pool locked, no free slot, slot offline, already leased, held by other, or superseded |
-| 6 | guard | delegated-lane guard or security policy refusal |
+| 6 | guard | agent-session guard or security policy refusal |
 | 130 | interrupted | interrupted by SIGINT after cleanup |
 | 143 | terminated | terminated by SIGTERM after cleanup |
 
@@ -453,7 +453,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
 | `superseded` | 5 | false | a concurrent or prior transition already replaced the expected lease generation |
 | `capability_not_trusted` | 6 | false | requested capability is disallowed under the executor's trust mode |
 | `executor_isolation_unverified` | 6 | false | executor tenant isolation is unverified and the profile is not enrolled |
-| `guard_refused` | 6 | false | the delegated lane (non-empty ME_LANE) refused --force release |
+| `guard_refused` | 6 | false | an agent session (a harness session variable is set) refused --force release |
 | `lend_own_invitation` | 6 | false | the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead |
 | `service_not_allowed` | 6 | false | the ADB service string is refused under the active lease profile |
 | `share_disabled` | 6 | false | retired: device-slot share was removed and no command emits this code |

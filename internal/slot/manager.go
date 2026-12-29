@@ -97,19 +97,26 @@ func (e RuntimeEnv) prog() string {
 	return "device-slot"
 }
 
-// laneEnvKey is the sole delegated-lane marker. Any non-empty value, including
-// a misspelled one, puts the invocation in the delegated lane; the environment
-// can never declare the personal lane.
-const laneEnvKey = "ME_LANE"
+// harnessSessionEnvVars are the environment variables the agent harnesses on
+// this Mac set in every shell they start. Any non-empty value, including a
+// misspelled one, marks an agent session, where `release --force` may not take
+// over another owner's lease. They are a negative signal only: a child process
+// can clear them, and none of them grants anything.
+var harnessSessionEnvVars = []string{"CLAUDECODE", "CODEX_THREAD_ID", "PI_SESSION_ID", "ANTIGRAVITY_AGENT"}
 
-// delegatedLane returns the raw ME_LANE value and whether it marks the
-// delegated lane (non-empty).
-func delegatedLane(getenv func(string) string) (string, bool) {
+// agentSessionVars returns the harness session variables set to a non-empty
+// value, in harnessSessionEnvVars order; empty outside an agent session.
+func agentSessionVars(getenv func(string) string) []string {
 	if getenv == nil {
-		return "", false
+		return nil
 	}
-	v := getenv(laneEnvKey)
-	return v, v != ""
+	var set []string
+	for _, key := range harnessSessionEnvVars {
+		if getenv(key) != "" {
+			set = append(set, key)
+		}
+	}
+	return set
 }
 
 // ResolveOwnerAndPID resolves owner and bound PID from flags, DEVICE_SLOT_OWNER,
@@ -1683,19 +1690,19 @@ type ReleaseResult struct {
 // (`--lease` / `--fence`) from an older generation are ignored without mutating
 // the active lease (spec §4.1).
 func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptions) (ReleaseResult, error) {
-	// Validate the delegated-lane guard BEFORE touching config, adb/xcrun, or
+	// Validate the agent-session guard BEFORE touching config, adb/xcrun, or
 	// state dir. --dry-run stays a read-only preview (R5/R6).
 	if opts.Force && !opts.DryRun {
-		if lane, delegated := delegatedLane(env.Getenv); delegated {
+		if set := agentSessionVars(env.Getenv); len(set) > 0 {
 			return ReleaseResult{}, envelope.New(
 				envelope.CodeGuardRefused,
-				"--force release is refused in the delegated lane (%s=%q)",
-				laneEnvKey, lane,
+				"--force release is refused inside an agent session (%s is set)",
+				strings.Join(set, ", "),
 			).WithNextAction(env.prog() + " ls").
 				WithDetails(map[string]any{
-					"lane":    "delegated",
-					"me_lane": lane,
-					"serial":  opts.Serial,
+					"reason":      "agent_session",
+					"session_env": set,
+					"serial":      opts.Serial,
 				})
 		}
 	}

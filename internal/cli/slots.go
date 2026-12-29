@@ -83,7 +83,7 @@ func slotVerbs(program string) []*registry.Verb {
 		{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory for verifying an unleased simulator serial"},
 		{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "scope release to this lease_id (stale generations are ignored)"},
 		{Name: "fence", Kind: registry.FlagUint64, Min: 1, Help: "scope release to this fence generation (stale generations are ignored)"},
-		{Name: "force", Kind: registry.FlagBool, Help: "release another owner's lease (requires --confirm <serial>; refused in the delegated lane, non-empty ME_LANE)"},
+		{Name: "force", Kind: registry.FlagBool, Help: "release another owner's lease (requires --confirm <serial> unless --dry-run; refused inside an agent session unless --dry-run)"},
 		{Name: "confirm", Kind: registry.FlagString, Input: sanitize.ID, Help: "must repeat <serial> to authorize --force (-y/--yes never counts)"},
 		{Name: "dry-run", Kind: registry.FlagBool, Help: "preview release without mutating state"},
 	}
@@ -149,13 +149,13 @@ func slotVerbs(program string) []*registry.Verb {
 			Mutating:   true,
 			Idempotent: true,
 			Args: []registry.Arg{
-				{Name: "serial", Kind: sanitize.ID, Help: "optional slot id/serial; required with --force"},
+				{Name: "serial", Kind: sanitize.ID, Help: "optional slot id/serial; required with --force (unless --dry-run)"},
 			},
 			Flags:   releaseFlags,
 			Confirm: &registry.Confirm{Flag: "confirm", Target: "serial", When: "force"},
 			Guardrails: []string{
-				"--force requires positional <serial> and --confirm <serial>; -y/--yes is ignored",
-				"a non-empty ME_LANE (the delegated lane, emitted as ME_LANE=delegated) refuses --force with exit 6",
+				"--force requires positional <serial> and --confirm <serial>, both waived by --dry-run; -y/--yes is ignored",
+				"a non-empty harness session variable (CLAUDECODE, CODEX_THREAD_ID, PI_SESSION_ID, ANTIGRAVITY_AGENT) refuses --force with exit 6; --dry-run previews without refusal",
 				"a late release scoped with --lease/--fence from an older generation changes nothing",
 			},
 			Examples: []string{
