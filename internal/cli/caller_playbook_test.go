@@ -126,7 +126,7 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"**Provider helper**",
 		"**Local agent**",
 		"**Local agent + watch-along (`lease` + `lend offer --lease`)**",
-		`lend offer --lease "$DEVICE_SLOT_LEASE" --rights view`,
+		`lend offer --lease <lease_id> --rights view`,
 		"`references/provider.md`",
 		"`references/local-slots.md`",
 		"never clicks Grant, approves, denies, or confirms on the owner's behalf",
@@ -277,6 +277,7 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"`adb version`",
 		"`error.hint`",
 		"`error.next_action`",
+		"`screen_capture_ended`",
 		"`borrow_ended`",
 		"emits `borrow_ended` on stderr only on abnormal termination",
 	} {
@@ -293,7 +294,7 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 	provDoc := skill.References["provider.md"]
 	for _, want := range []string{
 		"device-slot lend setup --broker",
-		`lend offer --lease "$DEVICE_SLOT_LEASE" --rights view`,
+		`lend offer --lease <lease_id> --rights view`,
 	} {
 		if !strings.Contains(provDoc, want) {
 			t.Errorf("references/provider.md lacks %q", want)

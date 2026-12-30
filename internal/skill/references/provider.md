@@ -51,10 +51,10 @@ On a host with no owner at the keyboard (a CI or remote executor holding the dev
 
 ## Watch-along for an active local lease (`lend offer --lease`)
 
-When an agent already holds a local slot lease on a remote executor (running `adb` / `ios` tests locally) and a human wants to watch or interact from a Mac browser, attach a screen-only watch-along to that local lease without colliding (`held_by_other`) with itself:
+When an agent already holds a local slot lease on a remote executor (running `adb` / `ios` tests locally) and a human wants to watch or interact from a Mac browser, attach a screen-only watch-along to that local lease without colliding (`held_by_other`) with itself. Pass `data.lease_id` from `device-slot --json lease` explicitly (or bind `$DEVICE_SLOT_LEASE` via `eval "$(device-slot lease --export-env)"` in the same shell):
 
 ```sh
-device-slot --json lend offer --lease "$DEVICE_SLOT_LEASE" --rights view
+device-slot --json lend offer --lease <lease_id> --rights view
 # or --rights interact so the human can tap/type in WebUI while the agent keeps local ADB/iOS control
 ```
 

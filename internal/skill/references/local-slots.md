@@ -38,7 +38,7 @@ adb -s "$ANDROID_SERIAL" shell getprop ro.product.model
 device-slot release "$ANDROID_SERIAL" --lease "$DEVICE_SLOT_LEASE"
 ```
 
-- **Remote WebUI watch-along (`lend offer --lease`)**: to let a human on a Mac watch or tap the device while you keep this local lease, run `device-slot --json lend offer --lease "$DEVICE_SLOT_LEASE" --rights view` (or `interact`) and send `data.claim_url` 1:1 (see [`references/provider.md`](provider.md)).
+- **Remote WebUI watch-along (`lend offer --lease`)**: to let a human on a Mac watch or tap the device while you keep this local lease, pass `data.lease_id` (or `$DEVICE_SLOT_LEASE` exported via `lease --export-env`) to `device-slot --json lend offer --lease <lease_id> --rights view` (or `interact`) and send `data.claim_url` 1:1 (see [`references/provider.md`](provider.md)).
 - **Generation-named takeover (`--takeover`)**: replaces an incumbent lease owned by the **same principal** only when `--replace-lease <id>` and `--replace-fence <n>` match the active generation (`held_by_other` if another principal holds it; `superseded` if generation moved).
 - **Local `cleanup_pending` recovery**: if reverse-mapping / `scrcpy-server` teardown on Android or WDA / simulator-shutdown teardown on iOS could not be confirmed, the slot parks as `cleanup_pending` until verified clean via:
   ```sh
