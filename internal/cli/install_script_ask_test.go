@@ -254,6 +254,10 @@ func testInstallScriptAsks(t *testing.T, scriptPath string, env func(t *testing.
 		check(t, s, exit, out, outcome{asked: []string{"broker"}, last: brokerCommand})
 
 		s = newSession(t)
+		exit, out = run(t, s, []step{{brokerQuestion, "\n"}}, "--install-skill")
+		check(t, s, exit, out, outcome{skill: true, asked: []string{"broker"}, last: brokerCommand})
+
+		s = newSession(t)
 		dir := filepath.Join(s.home, "skills")
 		exit, out = run(t, s, nil, "--skill-dir", dir, "--broker", url)
 		check(t, s, exit, out, outcome{brokers: []string{url}, last: "Broker: saved"})
@@ -265,13 +269,34 @@ func testInstallScriptAsks(t *testing.T, scriptPath string, env func(t *testing.
 		t.Parallel()
 		s := newSession(t)
 		exit, out := run(t, s, nil, "--no-input")
+		check(t, s, exit, out, outcome{skill: false, last: brokerCommand})
+		if _, err := os.Stat(filepath.Join(s.home, ".claude")); !os.IsNotExist(err) {
+			t.Errorf("--no-input default must not touch ~/.claude: %v", err)
+		}
+
+		// Explicit opt-ins install the skill even under --no-input.
+		s = newSession(t)
+		exit, out = run(t, s, nil, "--no-input", "--install-skill")
 		check(t, s, exit, out, outcome{skill: true, last: brokerCommand})
 
+		s = newSession(t)
+		dir := filepath.Join(s.home, "custom-skills")
+		exit, out = run(t, s, nil, "--no-input", "--skill-dir", dir)
+		check(t, s, exit, out, outcome{skill: false, last: brokerCommand})
+		if _, err := os.Stat(filepath.Join(dir, skill.Name, "SKILL.md")); err != nil {
+			t.Errorf("--no-input --skill-dir did not install into %s: %v", dir, err)
+		}
+
 		// An agent's shell can have the user's terminal as its controlling
-		// terminal while its output is captured.
+		// terminal while its output is captured: binary-only by default.
 		s = newSession(t)
 		s.captured = true
 		exit, out = run(t, s, nil)
+		check(t, s, exit, out, outcome{skill: false, last: brokerCommand})
+
+		s = newSession(t)
+		s.captured = true
+		exit, out = run(t, s, nil, "--install-skill")
 		check(t, s, exit, out, outcome{skill: true, last: brokerCommand})
 	})
 	t.Run("saved_without_the_macos_app", func(t *testing.T) {

@@ -149,4 +149,92 @@ func TestConflictingGlobalsBeforeDoubleDashRejected(t *testing.T) {
 	} else if e := envelope.As(err); e.Code != envelope.CodeUsageError || e.ExitStatus() != 2 {
 		t.Fatalf("got %s/%d, want usage_error/2", e.Code, e.ExitStatus())
 	}
+	if _, err := r.Parse([]string{"ls", "--json", "--pretty"}); err == nil {
+		t.Fatal("expected trailing --json --pretty to fail")
+	} else if e := envelope.As(err); e.Code != envelope.CodeUsageError || e.ExitStatus() != 2 {
+		t.Fatalf("got %s/%d, want usage_error/2", e.Code, e.ExitStatus())
+	}
+}
+
+func TestGlobalFlagsAcceptedAnywhereBeforeDoubleDash(t *testing.T) {
+	r := testRegistry()
+	cases := []struct {
+		name     string
+		args     []string
+		wantVerb string
+		wantLim  int
+		wantTail []string
+		wantJSON bool
+		wantNoIn bool
+		wantHelp bool
+	}{
+		{
+			name:     "before_verb",
+			args:     []string{"--json", "--no-input", "ls", "--limit", "3"},
+			wantVerb: "ls", wantLim: 3, wantJSON: true, wantNoIn: true,
+		},
+		{
+			name:     "after_verb_before_flags",
+			args:     []string{"ls", "--json", "--limit", "3", "--no-input"},
+			wantVerb: "ls", wantLim: 3, wantJSON: true, wantNoIn: true,
+		},
+		{
+			name:     "after_all_flags",
+			args:     []string{"ls", "--limit", "3", "--json"},
+			wantVerb: "ls", wantLim: 3, wantJSON: true,
+		},
+		{
+			name:     "group_default_after_verb",
+			args:     []string{"skill", "--json"},
+			wantVerb: "skill.show", wantJSON: true,
+		},
+		{
+			name:     "between_group_and_subverb",
+			args:     []string{"skill", "--json", "show"},
+			wantVerb: "skill.show", wantJSON: true,
+		},
+		{
+			name:     "after_group_subverb",
+			args:     []string{"skill", "show", "--json"},
+			wantVerb: "skill.show", wantJSON: true,
+		},
+		{
+			name:     "passthrough_before_double_dash_preserves_tail",
+			args:     []string{"exec", "--slot", "emulator-5554", "--json", "--", "adb", "--json", "--pretty"},
+			wantVerb: "exec", wantJSON: true, wantTail: []string{"adb", "--json", "--pretty"},
+		},
+		{
+			name:     "help_and_json_in_trailing_order",
+			args:     []string{"ls", "--help", "--json"},
+			wantVerb: "ls", wantJSON: true, wantHelp: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inv, err := r.Parse(tc.args)
+			if err != nil {
+				t.Fatalf("Parse(%v) error: %v", tc.args, err)
+			}
+			if inv.Verb == nil || inv.Verb.ID() != tc.wantVerb {
+				t.Fatalf("verb = %v, want %s", inv.Verb, tc.wantVerb)
+			}
+			if inv.Globals.JSON != tc.wantJSON || inv.Globals.NoInput != tc.wantNoIn || inv.Globals.Help != tc.wantHelp {
+				t.Fatalf("globals = %+v, want json=%v noInput=%v help=%v", inv.Globals, tc.wantJSON, tc.wantNoIn, tc.wantHelp)
+			}
+			if tc.wantLim != 0 && inv.Input.Int("limit") != tc.wantLim {
+				t.Fatalf("limit = %d, want %d", inv.Input.Int("limit"), tc.wantLim)
+			}
+			if len(tc.wantTail) > 0 {
+				got := inv.Input.Tail()
+				if len(got) != len(tc.wantTail) {
+					t.Fatalf("tail = %v, want %v", got, tc.wantTail)
+				}
+				for i := range tc.wantTail {
+					if got[i] != tc.wantTail[i] {
+						t.Fatalf("tail[%d] = %q, want %q", i, got[i], tc.wantTail[i])
+					}
+				}
+			}
+		})
+	}
 }

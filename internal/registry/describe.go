@@ -60,7 +60,7 @@ func (r *Registry) HelpRoot() string {
 	prog := r.prog()
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s coordinates exclusive Android and iOS device slot leases with per-slot fencing.\n\n", prog)
-	fmt.Fprintf(&b, "Usage: %s [global flags] <command> [args]\n\nCommands:\n", prog)
+	fmt.Fprintf(&b, "Usage: %s <command> [args] [global flags]\n\nCommands:\n", prog)
 	done := map[string]bool{}
 	for _, v := range r.Verbs {
 		if len(v.Path) == 1 {
@@ -79,7 +79,7 @@ func (r *Registry) HelpRoot() string {
 		// List the group, not every subcommand: `<group> --help` names them.
 		fmt.Fprintf(&b, "  %-26s %s\n", g+" <command>", r.group(g).Summary)
 	}
-	b.WriteString("\nGlobal flags:\n")
+	b.WriteString("\nGlobal flags (accepted anywhere before \"--\"):\n")
 	for _, f := range GlobalFlags {
 		b.WriteString(flagLine(f))
 	}

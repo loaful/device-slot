@@ -165,6 +165,7 @@ func borrowVerbs(program string) []*registry.Verb {
 			Text: textBorrowPreview,
 		},
 		borrowClaimVerb(program),
+		borrowExecVerb(program),
 		borrowWaitVerb(program),
 		borrowStatusVerb(program),
 		{
@@ -247,14 +248,19 @@ func resolveBorrowControlSocket(stateDir, leaseID string) (string, error) {
 }
 
 // borrowControlStatus is the reply to a `status <lease>` request on the
-// borrow --hold control socket: the hold deadline and the screen.sock this
-// hold serves ("" without screen rights).
+// borrow --hold control socket: the hold deadline and active endpoints this
+// hold serves (empty when not granted by rights/platform).
 type borrowControlStatus struct {
-	LeaseID      string      `json:"lease_id"`
-	Serial       string      `json:"serial"`
-	Rights       lend.Rights `json:"rights,omitempty"`
-	ExpiresUnix  int64       `json:"expires_unix"`
-	ScreenSocket string      `json:"screen_socket,omitempty"`
+	LeaseID         string      `json:"lease_id"`
+	Platform        string      `json:"platform,omitempty"`
+	DeviceKind      string      `json:"device_kind,omitempty"`
+	Serial          string      `json:"serial"`
+	Rights          lend.Rights `json:"rights,omitempty"`
+	ExpiresUnix     int64       `json:"expires_unix"`
+	ADBServerSocket string      `json:"adb_server_socket,omitempty"`
+	AndroidSerial   string      `json:"android_serial,omitempty"`
+	IOSSocket       string      `json:"ios_socket,omitempty"`
+	ScreenSocket    string      `json:"screen_socket,omitempty"`
 	// Link is the lease's live zero-secret link telemetry (v0.9.0 spec
 	// §11), read at each status call.
 	Link *lend.LinkStatus `json:"link,omitempty"`
@@ -1791,7 +1797,24 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 	holdStopCh := make(chan struct{}, 1)
 	teardownDone := make(chan struct{})
 	linkNow := lease.LinkStatus
-	bctlStatus := borrowControlStatus{Serial: displaySerial, Rights: grantedRights, ExpiresUnix: expiresWall.Unix(), linkFn: linkNow}
+	bctlStatus := borrowControlStatus{
+		Platform:    tk.Platform,
+		DeviceKind:  tk.DeviceKind,
+		Serial:      displaySerial,
+		Rights:      grantedRights,
+		ExpiresUnix: expiresWall.Unix(),
+		linkFn:      linkNow,
+	}
+	if tk.Platform == tunnel.PlatformIOS {
+		if iosSockSrv != nil {
+			bctlStatus.IOSSocket = iosSockSrv.SocketPath()
+		}
+	} else {
+		bctlStatus.AndroidSerial = tk.Serial
+		if adapterSrv != nil {
+			bctlStatus.ADBServerSocket = adapterSrv.ADBServerSocketEnv()
+		}
+	}
 	if screenProxy != nil {
 		bctlStatus.ScreenSocket = screenProxy.SocketPath()
 	}

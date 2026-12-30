@@ -6,12 +6,15 @@
 #   curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh -s -- --version v2.3.0
 #
 # At a terminal it asks whether to install the agent skill, and for the URL of
-# your team's relay broker. Without one, or with --no-input, it asks nothing.
+# your team's relay broker. Without a terminal, or with --no-input, it asks
+# nothing and installs the binary only (skipping ~/.agents/skills and
+# ~/.claude/skills) unless --install-skill or --skill-dir is passed.
 #
 # Environment overrides:
 #   DEVICE_SLOT_VERSION        Release tag to install (e.g. v2.3.0); default: latest
 #   DEVICE_SLOT_INSTALL_DIR    Install directory; default: $HOME/.local/bin
 #   DEVICE_SLOT_SKILL_DIR      Optional custom directory passed to `device-slot skill install --dir`
+#   DEVICE_SLOT_INSTALL_SKILL  Set to 1 to install the agent skill without prompting (including with --no-input)
 #   DEVICE_SLOT_NO_SKILL       Set to 1 to skip `device-slot skill install`
 #   DEVICE_SLOT_NO_MODIFY_PATH Set to 1 to skip updating shell rc files
 #   DEVICE_SLOT_REPO           GitHub owner/repo; default: loaful/device-slot
@@ -55,9 +58,10 @@ trap 'cleanup; exit 143' TERM
 
 usage() {
   cat <<'EOF'
-Install device-slot from GitHub Releases, add it to PATH, install its agent skill, and save
-your team's relay broker URL. At a terminal it asks about the last two, unless an option or an
-earlier install already answers.
+Install device-slot from GitHub Releases and add it to PATH. At a terminal it also asks
+whether to install the agent skill and save your team's relay broker URL; without a
+terminal or with --no-input it installs the binary only unless --install-skill,
+--skill-dir, or --broker is passed.
 
 Usage:
   install.sh [options]
@@ -67,17 +71,18 @@ Usage:
 Options:
   --version <vX.Y.Z>   Install a specific release tag (default: latest)
   --dir <path>         Install directory for device-slot (default: ~/.local/bin)
+  --install-skill      Install the agent skill (even with --no-input or without a terminal)
   --skill-dir <path>   Custom skills directory for `device-slot skill install --dir`
   --no-skill           Skip running `device-slot skill install`
   --broker <url>       Save this relay broker URL with `device-slot lend setup --broker`
-  --no-input           Ask nothing, even at a terminal
+  --no-input           Ask nothing, even at a terminal (binary-only unless --install-skill or --skill-dir is set)
   --no-modify-path     Do not edit shell profile files to add the install directory to PATH
   -h, --help           Show this help and exit
 
 Environment variables:
   DEVICE_SLOT_VERSION, DEVICE_SLOT_INSTALL_DIR, DEVICE_SLOT_SKILL_DIR,
-  DEVICE_SLOT_NO_SKILL, DEVICE_SLOT_NO_MODIFY_PATH, DEVICE_SLOT_REPO,
-  DEVICE_SLOT_RELEASES_BASE
+  DEVICE_SLOT_INSTALL_SKILL, DEVICE_SLOT_NO_SKILL, DEVICE_SLOT_NO_MODIFY_PATH,
+  DEVICE_SLOT_REPO, DEVICE_SLOT_RELEASES_BASE
 
 Windows note:
   device-slot currently ships binaries for Linux (including WSL2) and macOS.
@@ -731,14 +736,31 @@ EOF
   return 1
 }
 
-# want_skill decides whether to install the skill. An installed one is updated
-# without asking, so that it keeps matching the binary.
+# want_skill decides whether to install the skill:
+# - --no-skill always skips.
+# - --install-skill or --skill-dir always installs without prompting.
+# - Non-interactive runs (no terminal or --no-input) default to binary-only so
+#   automated installs never touch ~/.agents/skills or ~/.claude/skills
+#   unexpectedly.
+# - At an interactive terminal, an already-installed skill is updated without
+#   asking so it keeps matching the binary; otherwise prompt [Y/n].
 want_skill() {
   if [ "$NO_SKILL" = "1" ]; then
     SKILL_SUMMARY="skipped (--no-skill)"
     return 1
   fi
-  if [ -n "$SKILL_DIR" ] || ! can_ask || skill_present; then
+  if [ "$INSTALL_SKILL" = "1" ] || [ -n "$SKILL_DIR" ]; then
+    return 0
+  fi
+  if ! can_ask; then
+    if [ "$NO_INPUT" = "1" ]; then
+      SKILL_SUMMARY="skipped (--no-input binary-only default; pass --install-skill or run: device-slot skill install)"
+    else
+      SKILL_SUMMARY="skipped (non-interactive binary-only default; pass --install-skill or run: device-slot skill install)"
+    fi
+    return 1
+  fi
+  if skill_present; then
     return 0
   fi
   while ask "Install the device-slot skill for coding agents? [Y/n] "; do
@@ -884,10 +906,14 @@ main() {
   INSTALL_DIR="${DEVICE_SLOT_INSTALL_DIR:-}"
   SKILL_DIR="${DEVICE_SLOT_SKILL_DIR:-}"
   BROKER=""
+  INSTALL_SKILL=0
   NO_SKILL=0
   NO_MODIFY_PATH=0
   NO_INPUT=0
 
+  if is_truthy "${DEVICE_SLOT_INSTALL_SKILL:-0}"; then
+    INSTALL_SKILL=1
+  fi
   if is_truthy "${DEVICE_SLOT_NO_SKILL:-0}"; then
     NO_SKILL=1
   fi
@@ -913,6 +939,10 @@ main() {
         ;;
       --dir=*)
         INSTALL_DIR="${1#--dir=}"
+        shift
+        ;;
+      --install-skill)
+        INSTALL_SKILL=1
         shift
         ;;
       --skill-dir)
@@ -960,6 +990,10 @@ main() {
   validate_repo "$REPO"
   validate_releases_base "$RELEASES_BASE"
   RELEASES_URL="${RELEASES_BASE}/${REPO}/releases"
+
+  if [ "$NO_SKILL" = "1" ] && [ "$INSTALL_SKILL" = "1" ]; then
+    die "--no-skill and --install-skill cannot be used together"
+  fi
 
   if [ -z "$INSTALL_DIR" ]; then
     if [ -z "${HOME:-}" ]; then
