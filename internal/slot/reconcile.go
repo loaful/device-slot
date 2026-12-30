@@ -171,6 +171,14 @@ func (m *Manager) reconcileBeforeAcquire(
 			} else if envelope.As(revErr).Code == envelope.CodeCleanupPending {
 				_ = markCleanupPendingForLeaseLocked(env.StateDir, cur, envelope.As(revErr).Message, m.now())
 			}
+		} else if curW, okW, werr := store.ReadWatchRaw(env.StateDir, rec.Serial); werr == nil && okW && curW.LeaseID == rec.LeaseID && curW.Fence == rec.Fence {
+			if revErr == nil {
+				_ = store.DeleteWatch(env.StateDir, rec.Serial)
+				_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
+				_ = store.RemoveLeaseControlSocket(env.StateDir, rec.LeaseID)
+			} else if envelope.As(revErr).Code == envelope.CodeCleanupPending {
+				_ = markCleanupPendingForLeaseLocked(env.StateDir, curW.LeaseRecord, envelope.As(revErr).Message, m.now())
+			}
 		}
 		_ = eh.Release()
 	}
