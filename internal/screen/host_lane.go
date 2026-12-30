@@ -384,7 +384,23 @@ func (l *hostLane) setStream(on bool) *laneRun {
 
 // --- records ---
 
+// formatHelloForLane strips optional physical device dimensions when the
+// Caller did not opt into them in open_screen, preserving strict wire
+// compatibility with older Callers whose Hello decoder rejects unknown fields.
+func formatHelloForLane(lane *tunnel.ScreenLane, h HelloMessage) HelloMessage {
+	if lane == nil || !lane.Asked.ReportDeviceSize {
+		h.DeviceWidth = 0
+		h.DeviceHeight = 0
+	}
+	return h
+}
+
 func (l *hostLane) send(typ RecordType, v any) bool {
+	if typ == RecordHello {
+		if h, ok := v.(HelloMessage); ok {
+			v = formatHelloForLane(l.lane, h)
+		}
+	}
 	raw, err := encodeJSONRecordBytes(typ, v)
 	if err != nil {
 		return true
@@ -929,7 +945,7 @@ func (w *pictureWriter) begin(f VideoFrame, jumped bool) error {
 	}
 	w.cur, w.stale = g, false
 	w.mu.Unlock()
-	h := w.hello
+	h := formatHelloForLane(w.lane, w.hello)
 	h.Epoch = f.Epoch
 	raw, err := encodeJSONRecordBytes(RecordHello, h)
 	if err != nil {

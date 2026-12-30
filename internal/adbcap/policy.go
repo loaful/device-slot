@@ -14,10 +14,12 @@ import (
 // closed rather than promoting an empty profile to full.
 func PolicyFor(c tunnel.Capabilities) adbproto.Policy {
 	return adbproto.Policy{
-		Profile:             adbproto.Profile(c.Profile),
-		AllowForward:        c.AllowForward,
-		AllowReverse:        c.AllowReverse,
-		AllowChromeDevTools: c.AllowChromeDevTools,
-		DenyDevTools:        c.DenyDevTools,
+		Profile:                   adbproto.Profile(c.Profile),
+		AllowForward:              c.AllowForward,
+		AllowReverse:              c.AllowReverse,
+		AllowChromeDevTools:       c.AllowChromeDevTools,
+		DenyDevTools:              c.DenyDevTools,
+		DenyUnboundedLogcat:       true,
+		InspectInstallRestriction: true,
 	}
 }

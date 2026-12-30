@@ -69,6 +69,7 @@ const (
 	CodeCapabilityUnsupported Code = "capability_unsupported"
 	CodeReverseUnsupported    Code = "reverse_unsupported"
 	CodeScreenBudgetExhausted Code = "screen_budget_exhausted"
+	CodeDevicePromptRequired  Code = "device_prompt_required"
 
 	// Exit 6 — guard or security policy refusal.
 	CodeGuardRefused                Code = "guard_refused"
@@ -395,6 +396,14 @@ var codeTable = []CodeInfo{
 		Description: "the screen session reached its channel byte or message budget ceiling and ended; the lease remains active",
 		Hint:        "lower FPS or bit rate, or open a fresh screen session while the lease stays active",
 		NextAction:  "device-slot screen --help",
+	},
+	{
+		Code:        CodeDevicePromptRequired,
+		Exit:        5,
+		Retryable:   false,
+		Description: "an on-device confirmation prompt or OEM security setting blocked the operation (for example INSTALL_FAILED_USER_RESTRICTED)",
+		Hint:        "do not blindly retry; ask the device owner to approve the on-device prompt or enable USB/ADB installation in Developer Options (for example MIUI 'Install via USB'), or inspect and tap the prompt with screen shot + screen tap",
+		NextAction:  "device-slot screen shot -o /tmp/prompt.png",
 	},
 
 	// Exit 6: guard

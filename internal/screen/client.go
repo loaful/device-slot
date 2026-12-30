@@ -334,6 +334,8 @@ type ShotResult struct {
 	Seq          uint64
 	Width        uint32
 	Height       uint32
+	DeviceWidth  uint32
+	DeviceHeight uint32
 	CaptureAgeMs uint32
 	FrameCount   int
 	AnnexB       []byte
@@ -358,10 +360,12 @@ func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 	var (
 		buf bytes.Buffer
 		res = ShotResult{
-			Codec:  curHello.Codec,
-			Epoch:  curHello.Epoch,
-			Width:  curHello.Width,
-			Height: curHello.Height,
+			Codec:        curHello.Codec,
+			Epoch:        curHello.Epoch,
+			Width:        curHello.Width,
+			Height:       curHello.Height,
+			DeviceWidth:  curHello.DeviceWidth,
+			DeviceHeight: curHello.DeviceHeight,
 		}
 	)
 	for {
@@ -384,6 +388,8 @@ func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 			res.Epoch = h.Epoch
 			res.Width = h.Width
 			res.Height = h.Height
+			res.DeviceWidth = h.DeviceWidth
+			res.DeviceHeight = h.DeviceHeight
 		case RecordStatus:
 			var st StatusMessage
 			if derr := DecodeJSONRecord(rec.Body, &st); derr != nil || !st.Valid() {

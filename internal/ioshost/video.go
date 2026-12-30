@@ -34,12 +34,16 @@ func videoSource(p wdaLaunchParams, w screen.WDA, sid string, alive func() bool,
 	sim, helper := findEncoder(p.stateDir, p.getenv, p.target.IsSimulator)
 	switch {
 	case sim != "":
-		return &simVideo{
+		sv := &simVideo{
 			path: sim, target: p.target, tracker: procs, alive: alive,
 			display: func(ctx context.Context) (w, h int, err error) {
 				return ios.Runner{Environ: p.environ}.SimulatorDisplay(ctx, procs, p.xcrunPath, p.target)
 			},
 		}
+		if p.displayW > 0 && p.displayH > 0 {
+			sv.long = max(p.displayW, p.displayH)
+		}
+		return sv
 	case helper != "":
 		return wdaVideo{wda: w, sid: sid, helper: helper, procs: procs}
 	}

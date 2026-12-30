@@ -1506,6 +1506,17 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 			Policy:        adbcap.PolicyFor(tk.Capabilities),
 			StateDir:      sockRoot,
 			BeforeLockDir: beforeLock,
+			OnInstallUserRestricted: func(_ string) {
+				emitStderr(map[string]any{
+					"event":       string(envelope.CodeDevicePromptRequired),
+					"code":        envelope.CodeDevicePromptRequired,
+					"retryable":   false,
+					"lease_id":    tk.LeaseID,
+					"serial":      displaySerial,
+					"hint":        adbproto.InstallUserRestrictedHint,
+					"next_action": env.Program + " screen shot -o /tmp/prompt.png",
+				})
+			},
 		})
 	} else if tk.Capabilities.AllowScreen {
 		pcfg.Session, pcfg.StateDir, pcfg.LeaseID = adbRemoteSess, sockRoot, tk.LeaseID

@@ -373,7 +373,9 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 		return nil, HelloMessage{}, err
 	}
 	openCtx, cancel := context.WithTimeout(ctx, laneOpenTimeout)
-	lane, err := p.cfg.Session.OpenScreen(openCtx, p.cfg.OpenRequest)
+	req := p.cfg.OpenRequest
+	req.ReportDeviceSize = true
+	lane, err := p.cfg.Session.OpenScreen(openCtx, req)
 	cancel()
 	if err != nil {
 		var ae *envelope.Error

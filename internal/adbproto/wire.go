@@ -47,8 +47,9 @@ func (e *WireFailError) Error() string {
 // ServiceNotAllowedError records a refused ADB service along with its exact
 // raw service string (spec §5.1, §9).
 type ServiceNotAllowedError struct {
-	Service string
-	Reason  string
+	Service  string
+	Reason   string
+	WireHint string
 }
 
 func (e *ServiceNotAllowedError) Error() string {
@@ -58,8 +59,14 @@ func (e *ServiceNotAllowedError) Error() string {
 // WireMessage returns the FAIL payload sent on the ADB smart-socket wire.
 // It always begins with "service_not_allowed: " followed by the exact raw
 // service string so callers can distinguish policy refusals without prose parsing.
+// When WireHint is set (for actionable guardrails such as unbounded remote
+// logcat), the hint is appended in parentheses so stock adb surfaces it on stderr.
 func (e *ServiceNotAllowedError) WireMessage() string {
-	return string(envelope.CodeServiceNotAllowed) + ": " + e.Service
+	base := string(envelope.CodeServiceNotAllowed) + ": " + e.Service
+	if e.WireHint != "" {
+		return base + " (" + e.WireHint + ")"
+	}
+	return base
 }
 
 // AsEnvelope converts the refusal into a structured device-slot envelope error.
@@ -68,7 +75,11 @@ func (e *ServiceNotAllowedError) AsEnvelope() *envelope.Error {
 	if e.Reason != "" {
 		details["reason"] = e.Reason
 	}
-	return envelope.New(envelope.CodeServiceNotAllowed, "%s", e.WireMessage()).WithDetails(details)
+	ae := envelope.New(envelope.CodeServiceNotAllowed, "%s", e.WireMessage()).WithDetails(details)
+	if e.WireHint != "" {
+		ae = ae.WithHint(e.WireHint)
+	}
+	return ae
 }
 
 // ReadMessageBytes reads one 4-hex-digit length-prefixed ADB smart-socket frame,

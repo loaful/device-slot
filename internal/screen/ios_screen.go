@@ -75,6 +75,8 @@ type IOSScreenConfig struct {
 
 	InitialWidth        uint32
 	InitialHeight       uint32
+	DeviceWidth         uint32
+	DeviceHeight        uint32
 	CheckActive         func() error
 	Now                 func() time.Time
 	KeepaliveInterval   time.Duration
@@ -92,6 +94,7 @@ func iosHello(cfg IOSScreenConfig, codec string, epoch, w, h, credits uint32) He
 	if cfg.Rights.AllowsInput() {
 		ops = IOSInputOps()
 	}
+	dw, dh := alignDeviceDims(cfg.DeviceWidth, cfg.DeviceHeight, w, h)
 	return HelloMessage{
 		Protocol:       WireProtocol,
 		Rights:         cfg.Rights,
@@ -103,6 +106,8 @@ func iosHello(cfg IOSScreenConfig, codec string, epoch, w, h, credits uint32) He
 		Epoch:          epoch,
 		Width:          w,
 		Height:         h,
+		DeviceWidth:    dw,
+		DeviceHeight:   dh,
 		DeviceName:     cfg.DeviceName,
 		InitialCredits: credits,
 		StreamGen:      FormatStreamGen(max(cfg.gen, 1)),

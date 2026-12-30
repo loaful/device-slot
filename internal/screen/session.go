@@ -86,6 +86,8 @@ type Session struct {
 	nowFn   func() time.Time
 
 	deviceName string
+	physW      uint32
+	physH      uint32
 
 	launchedAt    time.Time
 	absent        bool // nobody answered connect: the server died while it waited, or never listened
@@ -387,6 +389,7 @@ func (s *Session) connect(ctx context.Context) error {
 	}
 
 	s.deviceName = devName
+	s.physW, s.physH = s.queryDevicePhysicalSize(ctx)
 	s.feed.gop = NewGOPCache(initW, initH, s.cfg.MaxGOPBytes)
 	s.ctrlWriter = NewControlWriter(controlStream)
 
@@ -550,6 +553,7 @@ func (s *Session) helloFor(epoch, w, h, initCredits uint32) HelloMessage {
 	if s.bridge != nil && strings.HasPrefix(s.bridge.LeaseInfo().Serial, "emulator-") {
 		kind = DeviceKindEmulator
 	}
+	dw, dh := alignDeviceDims(s.physW, s.physH, w, h)
 	return HelloMessage{
 		Protocol:       WireProtocol,
 		Rights:         s.rights,
@@ -560,10 +564,76 @@ func (s *Session) helloFor(epoch, w, h, initCredits uint32) HelloMessage {
 		Epoch:          epoch,
 		Width:          w,
 		Height:         h,
+		DeviceWidth:    dw,
+		DeviceHeight:   dh,
 		DeviceName:     s.deviceName,
 		InitialCredits: initCredits,
 		StreamGen:      FormatStreamGen(s.streamGen.Load()),
 	}
+}
+
+const wmSizeQueryTimeout = 1500 * time.Millisecond
+
+// queryDevicePhysicalSize queries `wm size` best-effort over the active lease's
+// HostBridge to obtain Android's real display coordinate dimensions (preferring
+// Override size over Physical size when set). Returns (0, 0) on any error or
+// unparseable output without failing the screen session.
+func (s *Session) queryDevicePhysicalSize(ctx context.Context) (uint32, uint32) {
+	if s.bridge == nil {
+		return 0, 0
+	}
+	qctx, cancel := context.WithTimeout(ctx, wmSizeQueryTimeout)
+	defer cancel()
+	stream, err := s.bridge.OpenHostShell(qctx, "wm size")
+	if err != nil {
+		return 0, 0
+	}
+	stop := context.AfterFunc(qctx, func() { _ = stream.Close() })
+	raw, rerr := io.ReadAll(io.LimitReader(stream, 4096))
+	stop()
+	_ = stream.Close()
+	if rerr != nil {
+		return 0, 0
+	}
+	return parseWMSize(string(raw))
+}
+
+// parseWMSize parses Android `wm size` output, preferring Override size over
+// Physical size (matching Android input coordinate space).
+func parseWMSize(out string) (uint32, uint32) {
+	var physW, physH uint32
+	var overW, overH uint32
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
+		if rest, ok := strings.CutPrefix(line, "Override size:"); ok {
+			if w, h, ok2 := parseWxH(strings.TrimSpace(rest)); ok2 {
+				overW, overH = w, h
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "Physical size:"); ok {
+			if w, h, ok2 := parseWxH(strings.TrimSpace(rest)); ok2 {
+				physW, physH = w, h
+			}
+		}
+	}
+	if overW > 0 && overH > 0 {
+		return overW, overH
+	}
+	return physW, physH
+}
+
+func parseWxH(s string) (uint32, uint32, bool) {
+	ws, hs, ok := strings.Cut(s, "x")
+	if !ok {
+		return 0, 0, false
+	}
+	w, errW := strconv.ParseUint(strings.TrimSpace(ws), 10, 32)
+	h, errH := strconv.ParseUint(strings.TrimSpace(hs), 10, 32)
+	if errW != nil || errH != nil || w == 0 || h == 0 {
+		return 0, 0, false
+	}
+	return uint32(w), uint32(h), true
 }
 
 // Info returns the current HelloMessage metadata for this session.

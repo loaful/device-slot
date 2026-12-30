@@ -443,6 +443,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
 | `already_leased` | 5 | false | this owner already holds a different or offline slot; release it first |
 | `capability_unsupported` | 5 | false | the requested capability or platform mode is not supported |
 | `cleanup_pending` | 5 | false | reverse-mapping cleanup could not be confirmed; slot is parked until verified clean |
+| `device_prompt_required` | 5 | false | an on-device confirmation prompt or OEM security setting blocked the operation (for example INSTALL_FAILED_USER_RESTRICTED) |
 | `fence_mismatch` | 5 | false | the presented lease id or fence does not match the active generation |
 | `held_by_other` | 5 | false | the slot is leased by another owner or principal; nothing was changed |
 | `lease_expired` | 5 | false | the lease expired before the operation completed |

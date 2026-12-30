@@ -136,6 +136,7 @@ type fakeUpstreamADB struct {
 	withholdSecondMeta      bool
 	initWidth               uint32
 	initHeight              uint32
+	wmSizeOutput            string
 	deviceName              string
 	autoEmitFrames          bool
 	emitDeltasPerGOP        int
@@ -433,7 +434,17 @@ func (f *fakeUpstreamADB) handleShell(conn net.Conn, cmd string) {
 		return
 	}
 
-	// 3. Read-only prop query for info/debug tests
+	// 3. Read-only prop / wm size queries for info/debug/screen tests
+	if cmd == "wm size" {
+		f.mu.Lock()
+		out := f.wmSizeOutput
+		f.mu.Unlock()
+		_ = adbproto.WriteOKAY(conn)
+		if out != "" {
+			_, _ = conn.Write([]byte(out))
+		}
+		return
+	}
 	if strings.HasPrefix(cmd, "getprop ") {
 		_ = adbproto.WriteOKAY(conn)
 		_, _ = conn.Write([]byte("FakePropValue\n"))
