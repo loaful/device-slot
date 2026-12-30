@@ -4,18 +4,16 @@ Consult this reference when `device-slot` is not installed yet, **after a comman
 
 ## Install
 
-- **One-line install (macOS, Linux, WSL2, and headless cloud executors):**
+- **One-line binary install (macOS, Linux, WSL2, and cloud executors — skips global skill install):**
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh -s -- --no-input --no-skill
   ```
-  Downloads the latest release tarball, verifies `SHA256SUMS`, installs into `~/.local/bin`, and installs the embedded skill. For non-interactive/headless hosts, pass `--no-input` (and `--broker <url>` when the broker URL is known):
+  Downloads the latest release tarball, verifies `SHA256SUMS`, and installs the `device-slot` binary into `~/.local/bin` without writing to global `~/.agents/skills` or `~/.claude/skills`. Pass `--broker <url>` when the broker URL is known, or `--skill-dir <path>` only when explicitly installing a project-local skill copy.
+- **Homebrew (macOS and Linux, binary only):**
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh -s -- --no-input --broker https://relay.example.com/slot
+  brew install loaful/tap/device-slot
   ```
-- **Homebrew (macOS and Linux):**
-  ```sh
-  brew install loaful/tap/device-slot && device-slot skill install
-  ```
+  Never run bare `device-slot skill install` on a shared host (it writes to global skills directories); pass `--dir <path>` only when updating a project-local skill copy.
 - Verify with `device-slot version`. If no broker URL was passed during install, ask the user once for it and save it with `device-slot --json lend setup --broker <broker-url>`.
 
 ## Post-error diagnostics

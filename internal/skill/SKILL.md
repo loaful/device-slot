@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Coordinates exclusive local Android and iOS device slots via `flock` and monotonic per-slot fences, and connects a **Remote Caller** (developer or coding agent) to a **Provider's** Android or iOS device over end-to-end encrypted P2P QUIC or WebSocket relay (`borrow --detach` / `borrow --ui` + `lend setup`, zero host daemon).
 
-Not installed yet? Run `curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh -s -- --no-input` (or `brew install loaful/tap/device-slot`; details in [`references/troubleshooting.md`](references/troubleshooting.md)).
+Not installed yet? Install the binary only (without installing the skill globally): `curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh -s -- --no-input --no-skill` (or `brew install loaful/tap/device-slot`; details in [`references/troubleshooting.md`](references/troubleshooting.md)).
 
 ## Which role are you?
 
