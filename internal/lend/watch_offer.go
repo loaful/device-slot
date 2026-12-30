@@ -566,7 +566,7 @@ func watchParentLease(
 				continue
 			}
 			now := nowFn()
-			if !ok || parent.LeaseID != parentLeaseID || parent.Fence != parentFence || parent.Owner != parentOwner {
+			if !ok || parent.LeaseID != parentLeaseID || parent.Fence != parentFence || parent.Owner != parentOwner || parent.CleanupPending {
 				onLost(envelope.CodePreempted)
 				return
 			}

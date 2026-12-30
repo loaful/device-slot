@@ -2188,9 +2188,6 @@ func (m *Manager) ReleaseGenerationWithOptions(ctx context.Context, stateDir, se
 	if !ok || rec.LeaseID != leaseID || rec.Fence != fence {
 		return sockErr
 	}
-	if preserveRecordForCleanup {
-		return sockErr
-	}
 	var watchReacquired bool
 	h, watchReacquired, err = m.revokeAttachedWatchLocked(ctx, stateDir, h, serial, rec.LeaseID, rec.Fence, envelope.CodePreempted)
 	if err != nil {
@@ -2205,6 +2202,9 @@ func (m *Manager) ReleaseGenerationWithOptions(ctx context.Context, stateDir, se
 		if !stillPresent || curRec.LeaseID != leaseID || curRec.Fence != fence {
 			return sockErr
 		}
+	}
+	if preserveRecordForCleanup {
+		return sockErr
 	}
 	if isLeaseBootedSimulator(rec) {
 		// Shut down the lease-booted simulator outside pool.lock while keeping

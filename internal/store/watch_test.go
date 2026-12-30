@@ -107,6 +107,13 @@ func TestWatchRecordLifecycleReapingAndCleanupPending(t *testing.T) {
 		t.Fatalf("live watch screen journal was falsely parked as cleanup_pending: %+v", effCP[parent.Serial])
 	}
 
+	// 1b. If parent is marked cleanup_pending, IsWatchAlive immediately becomes false.
+	parkedParent := parent
+	parkedParent.CleanupPending = true
+	if IsWatchAlive(watch, parkedParent, true, now, pidAlive) {
+		t.Fatalf("IsWatchAlive must be false when parent lease is marked cleanup_pending")
+	}
+
 	// 2. If parent expires while watch PID is still alive, ReadExpiredLiveScopedLeases surfaces the watch.
 	afterParentExp := now.Add(11 * time.Minute)
 	expScoped, err := ReadExpiredLiveScopedLeases(stateDir, afterParentExp, pidAlive)

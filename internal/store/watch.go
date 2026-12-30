@@ -96,6 +96,9 @@ func IsWatchAlive(w WatchRecord, parent LeaseRecord, hasParent bool, now time.Ti
 	if !hasParent || w.ParentLeaseID == "" || w.ParentFence == 0 || w.ParentOwner == "" {
 		return false
 	}
+	if parent.CleanupPending {
+		return false
+	}
 	if !IsLeaseAlive(w.LeaseRecord, now, pidAlive) {
 		return false
 	}
