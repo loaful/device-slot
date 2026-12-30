@@ -62,8 +62,12 @@ On a host with no owner at the keyboard (a CI or remote executor that holds the 
 
 On macOS over SSH, keep the SSH session that ran `lend offer` open until the lend ends. macOS blocks local-network traffic of the detached worker once that session closes, so a same-LAN lend falls back to `relay` and `--transport direct` fails (`udp_blocked`).
 
-On the Mac that receives `claim_url`, click it (the `/open` page launches `borrow claim --gui` through the Approver applet) or pipe it on stdin, never argv:
+On the Caller receiving `claim_url`, pipe it on stdin (never argv):
 
 ```sh
+# Headless / no-UI claim (default on remote executors; follow with `borrow wait --request <id>`):
+printf '%s\n' "$CLAIM_URL" | device-slot --json borrow claim --detach
+
+# Browser preview UI on a Mac (only when a human wants to view/tap in a browser; or click the link):
 printf '%s\n' "$CLAIM_URL" | device-slot --json borrow claim --ui
 ```

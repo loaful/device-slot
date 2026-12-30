@@ -16,13 +16,13 @@ Use this reference when devices, Android emulators, or iOS simulators are attach
   # Local iOS simulator lease (injects explicit SIMULATOR_UDID + SIMULATOR_DEVICE_SET; add --boot to boot a shutdown simulator and shut it down on exit):
   device-slot exec --platform ios --simulator --boot -- device-slot ios info
   ```
-- **Interactive local Android or iOS screen WebUI (1 command, returns at once):** leases the slot, runs pinned `scrcpy-server` v5.0.1 (Android, H.264) or verified WebDriverAgent from `lend setup --ios` (iOS: input, `/usr/sbin/lsof` loopback gate; the picture is H.264 when that setup brought an encoder, otherwise MJPEG with the reason in `data.fallback`), serves `screen.sock`, opens the browser UI, and exits 0 while a detached worker holds the lease:
+- **Headless local screen control (default, no browser UI):** leases the slot, runs pinned `scrcpy-server` v5.0.1 (Android, H.264) or verified WebDriverAgent from `lend setup --ios` (iOS: input, `/usr/sbin/lsof` loopback gate; the picture is H.264 when that setup brought an encoder, otherwise MJPEG with the reason in `data.fallback`), serves `screen.sock` for `screen shot`/`tap`/`swipe`/`key`/`text`/`watch`, and exits 0 while a detached worker holds the lease:
   ```sh
-  device-slot --json screen serve --serial <serial> --ui --detach
-  device-slot --json screen serve --platform ios --simulator --ui --detach
+  device-slot --json screen serve --serial <serial> --detach
+  device-slot --json screen serve --platform ios --simulator --detach
   ```
-  Report `data.stop_argv` (`device-slot release <serial> --owner <owner> --lease <id> --fence <n>`); the UI's **Return** button and the lease TTL also end it. `--rights view|interact|debug` sets what the page allows (a `view` page has no Return button). `--no-open` puts a single-use `data.screen_ui_url` in the envelope for the local human only: never relay or log it. `--wait <d>` waits for a busy slot. Without `--ui`, `screen serve --detach` holds `screen.sock` for `screen tap`/`swipe`/`key`/`text`/`shot`/`watch` with no browser.
-  *(Foreground alternatives: `device-slot screen ui --phone`, `device-slot screen ui --platform ios --simulator`, or `--serial <serial>` holds the terminal until Return or Ctrl-C. If a `screen serve` already serves the slot's `screen.sock`, `device-slot screen ui --serial <serial>` attaches to it without a second session.)* Local iOS requires a verified WDA build (`device-slot lend setup --ios`) and targets already-booted simulators or online physical iOS devices.
+  Report `data.stop_argv` (`device-slot release <serial> --owner <owner> --lease <id> --fence <n>`); the lease TTL also ends it. `--wait <d>` waits for a busy slot. `screen shot` scales frames to `--max-size` (default `1920`), so pair screenshot coordinates with `device-slot screen tap` (or read `uiautomator` physical bounds before calling `adb shell input tap`).
+  - **Opt-in browser WebUI (`--ui`):** add `--ui` **only** when the user explicitly asks to mirror/preview in a browser (local physical phones are already in front of the user), or attach later with `device-slot screen ui --serial <serial>` against an active `screen.sock`. `--rights view|interact|debug` sets what the page allows (a `view` page has no Return button); `--no-open` returns a single-use `data.screen_ui_url` for the local human only (never relay or log it). Local iOS requires a verified WDA build (`device-slot lend setup --ios`) and targets already-booted simulators or online physical iOS devices.
 - **Expose debuggable Android WebView / Chrome DevTools (CDP) on `127.0.0.1`:**
   ```sh
   device-slot devtools --phone --profile h5 --enrolled-pkg com.example.app --app com.example.app
@@ -30,7 +30,7 @@ Use this reference when devices, Android emulators, or iOS simulators are attach
 
 ## Explicit multi-step local lease (`lease` -> `renew` -> `release`)
 
-When several commands must share one local lease across separate invocations:
+When several commands must share one local lease across separate invocations (env vars do not persist across shells, so pass `ANDROID_SERIAL` / `--lease` explicitly on each call):
 
 ```sh
 eval "$(device-slot lease --phone --ttl 30m --export-env)"
