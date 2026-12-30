@@ -643,6 +643,8 @@ type borrowConnectedEvent struct {
 	Attribution    *tunnel.PathAttribution `json:"attribution,omitempty"`
 	ExpiresAt      string                  `json:"expires_at"`
 	TTLSec         int                     `json:"ttl_sec"`
+	Hint           string                  `json:"hint,omitempty"`
+	Warnings       []string                `json:"warnings,omitempty"`
 }
 
 type borrowHoldInfo struct {
@@ -1341,7 +1343,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 
 	// Emit borrow_connected on stderr strictly AFTER the commit (spec §4 rule 8;
 	// zero raw candidates, IPs, STUN URLs, raw iOS UDIDs, or peer error text).
-	emitStderr(borrowConnectedEvent{
+	connEv := borrowConnectedEvent{
 		Event:          "borrow_connected",
 		LeaseID:        tk.LeaseID,
 		Platform:       tk.Platform,
@@ -1354,7 +1356,14 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		Attribution:    lease.LocalAttribution(),
 		ExpiresAt:      expiresWall.Format(time.RFC3339),
 		TTLSec:         int(grantedDur / time.Second),
-	})
+	}
+	var holdWarnings []string
+	if diagWarn := fallbackDiagnosticWarning(neg.FallbackReason); diagWarn != "" {
+		connEv.Hint = diagWarn
+		connEv.Warnings = []string{diagWarn}
+		holdWarnings = []string{diagWarn}
+	}
+	emitStderr(connEv)
 
 	go paths.run(tk.LeaseID, string(lease.Path()), emitStderr, lease.Done())
 
@@ -1995,7 +2004,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 	} else {
 		meta := envelope.MetaFor(r.command, env.Now(), true)
 		meta.TraceID = env.TraceID
-		envelope.Write(env.Streams, env.Format, envelope.Response{Data: holdInfo, Meta: meta}, textBorrowHold)
+		envelope.Write(env.Streams, env.Format, envelope.Response{Data: holdInfo, Meta: meta, Warnings: holdWarnings}, textBorrowHold)
 	}
 
 	var (

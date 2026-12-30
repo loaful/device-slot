@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,6 +132,25 @@ func isSlotHeldByLiveLease(rec store.LeaseRecord, hasRaw bool, now time.Time, pi
 		return false
 	}
 	return store.IsLeaseAlive(rec, now, pidAlive) || (rec.Scoped && store.IsLeasePIDAlive(rec, pidAlive))
+}
+
+func withUnparkDiagHint(err error, stateDir, serial string) error {
+	if err == nil || stateDir == "" || serial == "" {
+		return err
+	}
+	ae := envelope.As(err)
+	cleanupPath := store.CleanupPendingFile(stateDir, serial)
+	auditPath := store.AuditLogPath(stateDir)
+	if strings.Contains(ae.Hint, cleanupPath) && strings.Contains(ae.Hint, auditPath) {
+		return ae
+	}
+	diag := fmt.Sprintf("inspect %s and %s before retrying unpark", cleanupPath, auditPath)
+	if ae.Hint == "" {
+		ae.WithHint(diag)
+	} else {
+		ae.WithHint(ae.Hint + "; " + diag)
+	}
+	return ae
 }
 
 func errSlotLiveDuringUnpark(serial string, rec store.LeaseRecord) error {
@@ -318,7 +338,7 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 			DryRun:    opts.DryRun,
 		}
 		if err := m.verifyIOSClean(ctx, check); err != nil {
-			return UnparkResult{}, err
+			return UnparkResult{}, withUnparkDiagHint(err, env.StateDir, opts.Serial)
 		}
 	} else {
 		revErr := m.verifyReverseClean(ctx, opts.Serial)
@@ -336,18 +356,18 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 						DryRun:    opts.DryRun,
 					}
 					if err := m.verifyIOSClean(ctx, check); err != nil {
-						return UnparkResult{}, err
+						return UnparkResult{}, withUnparkDiagHint(err, env.StateDir, opts.Serial)
 					}
 					revErr = nil
 				}
 			}
 			if revErr != nil {
-				return UnparkResult{}, revErr
+				return UnparkResult{}, withUnparkDiagHint(revErr, env.StateDir, opts.Serial)
 			}
 		}
 		if !iosSlot {
 			if err := m.verifyScreenClean(ctx, opts.Serial, preSnap.screenJournals, opts.DryRun); err != nil {
-				return UnparkResult{}, err
+				return UnparkResult{}, withUnparkDiagHint(err, env.StateDir, opts.Serial)
 			}
 		}
 	}
@@ -400,11 +420,11 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 	sjChanged := !screenJournalsEqual(curSnap.screenJournals, preSnap.screenJournals)
 	wdaChanged := hasNewWDAJournal(curSnap.wdaJournals, preSnap.wdaJournals)
 	if markerChanged || rawChanged || sjChanged || wdaChanged {
-		return UnparkResult{}, envelope.New(
+		return UnparkResult{}, withUnparkDiagHint(envelope.New(
 			envelope.CodeCleanupPending,
 			"cleanup_pending state for slot %s changed while verification was running; retry unpark",
 			opts.Serial,
-		).WithRetryable(true)
+		).WithRetryable(true), env.StateDir, opts.Serial)
 	}
 
 	clearLease := curSnap.hasRaw && (curSnap.rawLease.CleanupPending || store.HasPendingReverseCleanup(curSnap.rawLease))

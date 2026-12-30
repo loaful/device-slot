@@ -85,6 +85,8 @@ type CodeInfo struct {
 	Exit        int    `json:"exit"`
 	Retryable   bool   `json:"retryable"`
 	Description string `json:"description"`
+	Hint        string `json:"hint,omitempty"`
+	NextAction  string `json:"next_action,omitempty"`
 }
 
 // CodeSummary is one error code in the map of `device-slot schema errors`.
@@ -92,62 +94,358 @@ type CodeSummary struct {
 	Exit        int    `json:"exit"`
 	Retryable   bool   `json:"retryable"`
 	Description string `json:"description"`
+	Hint        string `json:"hint,omitempty"`
+	NextAction  string `json:"next_action,omitempty"`
 }
 
 var codeTable = []CodeInfo{
 	// Exit 1: runtime
-	{CodeInternal, 1, false, "unexpected failure inside device-slot; details or a crash dump say where"},
-	{CodeAdbUnavailable, 1, true, "adb binary is missing, not executable, timed out, or exited non-zero"},
-	{CodeBrokerUnreachable, 1, true, "remote broker could not be reached"},
-	{CodeBrokerRateLimited, 1, true, "the relay broker is at capacity or rate-limiting connections; retry after bounded backoff"},
-	{CodeReleaseUnreachable, 1, true, "the release feed or a release asset could not be fetched, or returned an unusable response"},
-	{CodeReleaseVerificationFailed, 1, false, "a downloaded release failed its SHA256SUMS, archive, or smoke check; nothing was replaced"},
-	{CodeUpgradeFailed, 1, false, "replacing the standalone binary failed; the previous binary was kept or restored unless the message says otherwise"},
-	{CodePackageManagerUnavailable, 1, false, "the package manager that owns this install (brew) is missing or exited non-zero; next_action is the command to run yourself"},
-	{CodeDependencyMissing, 1, false, "a required local helper binary (such as ffmpeg) is missing from PATH; check hint for fallback"},
+	{
+		Code:        CodeInternal,
+		Exit:        1,
+		Retryable:   false,
+		Description: "unexpected failure inside device-slot; details or a crash dump say where",
+		Hint:        "inspect error details and <stateDir>/crash/last-crash.json or <stateDir>/audit.jsonl if present",
+		NextAction:  "device-slot --help",
+	},
+	{
+		Code:        CodeAdbUnavailable,
+		Exit:        1,
+		Retryable:   true,
+		Description: "adb binary is missing, not executable, timed out, or exited non-zero",
+		Hint:        "verify adb is installed and responsive on PATH (or pass --adb-path to lend setup on macOS)",
+		NextAction:  "device-slot doctor",
+	},
+	{
+		Code:        CodeBrokerUnreachable,
+		Exit:        1,
+		Retryable:   true,
+		Description: "remote broker could not be reached",
+		Hint:        "verify network reachability, the saved broker URL, and proxy bypass rules for the broker domain",
+		NextAction:  "device-slot doctor",
+	},
+	{
+		Code:        CodeBrokerRateLimited,
+		Exit:        1,
+		Retryable:   true,
+		Description: "the relay broker is at capacity or rate-limiting connections; retry after bounded backoff",
+		Hint:        "wait briefly and retry after bounded backoff",
+		NextAction:  "device-slot doctor",
+	},
+	{
+		Code:        CodeReleaseUnreachable,
+		Exit:        1,
+		Retryable:   true,
+		Description: "the release feed or a release asset could not be fetched, or returned an unusable response",
+		Hint:        "check network access to GitHub Releases and retry",
+		NextAction:  "device-slot version --check",
+	},
+	{
+		Code:        CodeReleaseVerificationFailed,
+		Exit:        1,
+		Retryable:   false,
+		Description: "a downloaded release failed its SHA256SUMS, archive, or smoke check; nothing was replaced",
+		Hint:        "verify the release tag and retry download; the existing binary was left untouched",
+		NextAction:  "device-slot version --check",
+	},
+	{
+		Code:        CodeUpgradeFailed,
+		Exit:        1,
+		Retryable:   false,
+		Description: "replacing the standalone binary failed; the previous binary was kept or restored unless the message says otherwise",
+		Hint:        "check permissions on the install directory or reinstall with install.sh",
+		NextAction:  "device-slot version",
+	},
+	{
+		Code:        CodePackageManagerUnavailable,
+		Exit:        1,
+		Retryable:   false,
+		Description: "the package manager that owns this install (brew) is missing or exited non-zero; next_action is the command to run yourself",
+		Hint:        "install or repair Homebrew, or update using the standalone installer",
+		NextAction:  "brew upgrade loaful/tap/device-slot",
+	},
+	{
+		Code:        CodeDependencyMissing,
+		Exit:        1,
+		Retryable:   false,
+		Description: "a required local helper binary (such as ffmpeg) is missing from PATH; check hint for fallback",
+		Hint:        "install the missing helper binary on PATH or use the fallback format noted in the error",
+		NextAction:  "device-slot doctor",
+	},
 
 	// Exit 2: usage
-	{CodeUsageError, 2, false, "unknown command or flag, missing argument, or conflicting flags; next_action names the help page"},
-	{CodeInvalidInput, 2, false, "a value failed its input kind or config validation; details say which field and why"},
-	{CodeConfirmationRequired, 2, false, "a destructive verb ran without a matching --confirm <target>; -y/--yes never counts"},
-	{CodeDeadlineTooShort, 2, false, "requested lease deadline is too short for the operation"},
-	{CodeDeviceVerbUnsafe, 2, false, "requested device verb is outside the allowed typed verb set"},
-	{CodeAmbiguousSlot, 2, false, "selector matches multiple candidate slots where one explicit slot is required"},
+	{
+		Code:        CodeUsageError,
+		Exit:        2,
+		Retryable:   false,
+		Description: "unknown command or flag, missing argument, or conflicting flags; next_action names the help page",
+		Hint:        "check command syntax, required arguments, and mutually exclusive flags",
+		NextAction:  "device-slot --help",
+	},
+	{
+		Code:        CodeInvalidInput,
+		Exit:        2,
+		Retryable:   false,
+		Description: "a value failed its input kind or config validation; details say which field and why",
+		Hint:        "correct the invalid flag, argument, or config value shown in error details",
+		NextAction:  "device-slot --help",
+	},
+	{
+		Code:        CodeConfirmationRequired,
+		Exit:        2,
+		Retryable:   false,
+		Description: "a destructive verb ran without a matching --confirm <target>; -y/--yes never counts",
+		Hint:        "repeat the exact target identifier with --confirm; -y/--yes is ignored",
+		NextAction:  "device-slot --help",
+	},
+	{
+		Code:        CodeDeadlineTooShort,
+		Exit:        2,
+		Retryable:   false,
+		Description: "requested lease deadline is too short for the operation",
+		Hint:        "increase --ttl or renew the active lease before retrying",
+		NextAction:  "device-slot --help",
+	},
+	{
+		Code:        CodeDeviceVerbUnsafe,
+		Exit:        2,
+		Retryable:   false,
+		Description: "requested device verb is outside the allowed typed verb set",
+		Hint:        "use an allowed typed device verb declared in device-slot schema",
+		NextAction:  "device-slot schema",
+	},
+	{
+		Code:        CodeAmbiguousSlot,
+		Exit:        2,
+		Retryable:   false,
+		Description: "selector matches multiple candidate slots where one explicit slot is required",
+		Hint:        "name one target explicitly with --serial, --slot, or --device",
+		NextAction:  "device-slot ls",
+	},
 
 	// Exit 3: auth
-	{CodeTicketInvalid, 3, false, "lease ticket is malformed, expired, or fails cryptographic verification"},
-	{CodeLeaseNotApproved, 3, false, "host owner denied or did not approve the lease request"},
-	{CodeDeviceCodeExpired, 3, true, "device-code approval window expired before approval completed"},
-	{CodeApprovalBindingFailed, 3, false, "approval key or grant-tuple binding check failed"},
+	{
+		Code:        CodeTicketInvalid,
+		Exit:        3,
+		Retryable:   false,
+		Description: "lease ticket is malformed, expired, or fails cryptographic verification",
+		Hint:        "request a fresh lend grant or lease; tickets cannot be reused after expiry or key mismatch",
+		NextAction:  "device-slot lend status",
+	},
+	{
+		Code:        CodeLeaseNotApproved,
+		Exit:        3,
+		Retryable:   false,
+		Description: "host owner denied or did not approve the lease request",
+		Hint:        "the device owner declined the request; start a new borrow only with owner consent",
+		NextAction:  "device-slot borrow --help",
+	},
+	{
+		Code:        CodeDeviceCodeExpired,
+		Exit:        3,
+		Retryable:   true,
+		Description: "device-code approval window expired before approval completed",
+		Hint:        "the approval or claim window elapsed; generate a fresh link and retry",
+		NextAction:  "device-slot borrow --help",
+	},
+	{
+		Code:        CodeApprovalBindingFailed,
+		Exit:        3,
+		Retryable:   false,
+		Description: "approval key or grant-tuple binding check failed",
+		Hint:        "do not reuse or mix link fragments; issue a fresh invitation or claim link",
+		NextAction:  "device-slot borrow --help",
+	},
 
 	// Exit 4: not_found
-	{CodeNotFound, 4, false, "the named slot serial, lease, schema topic, or directory does not exist"},
-	{CodeSlotNotEnrolled, 4, false, "the named slot is not enrolled for remote or shared-UID access"},
+	{
+		Code:        CodeNotFound,
+		Exit:        4,
+		Retryable:   false,
+		Description: "the named slot serial, lease, schema topic, or directory does not exist",
+		Hint:        "verify the serial, lease id, request id, socket path, or topic exists in the active state directory",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodeSlotNotEnrolled,
+		Exit:        4,
+		Retryable:   false,
+		Description: "the named slot is not enrolled for remote or shared-UID access",
+		Hint:        "enroll the slot in device-slot config before requesting shared or remote access",
+		NextAction:  "device-slot doctor",
+	},
 
 	// Exit 5: conflict
-	{CodeNoFreeSlot, 5, true, "all online matching slots are currently leased; retry or pass --wait"},
-	{CodeSlotOffline, 5, false, "no matching slot is online; hint lists how to bring one online"},
-	{CodeAlreadyLeased, 5, false, "this owner already holds a different or offline slot; release it first"},
-	{CodeHeldByOther, 5, false, "the slot is leased by another owner or principal; nothing was changed"},
-	{CodeResourceLocked, 5, true, "another device-slot process holds the pool lock; retry after details.retry_after_ms"},
-	{CodeLendRouteOccupied, 5, true, "another connection is already handling this lend invitation route; cancel the other approval window and retry while unexpired"},
-	{CodeLeasePending, 5, true, "the borrow request is not live yet (waiting for owner consent or connecting); call borrow wait --request again"},
-	{CodeLeaseExpired, 5, false, "the lease expired before the operation completed"},
-	{CodePreempted, 5, false, "the lease was preempted by the host owner"},
-	{CodeFenceMismatch, 5, false, "the presented lease id or fence does not match the active generation"},
-	{CodeSuperseded, 5, false, "a concurrent or prior transition already replaced the expected lease generation"},
-	{CodeCleanupPending, 5, false, "reverse-mapping cleanup could not be confirmed; slot is parked until verified clean"},
-	{CodeCapabilityUnsupported, 5, false, "the requested capability or platform mode is not supported"},
-	{CodeReverseUnsupported, 5, false, "reverse port forwarding is not supported on this platform or trust mode"},
-	{CodeScreenBudgetExhausted, 5, false, "the screen session reached its channel byte or message budget ceiling and ended; the lease remains active"},
+	{
+		Code:        CodeNoFreeSlot,
+		Exit:        5,
+		Retryable:   true,
+		Description: "all online matching slots are currently leased; retry or pass --wait",
+		Hint:        "wait for an active lease to finish, pass --wait, or inspect current holders with ls",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodeSlotOffline,
+		Exit:        5,
+		Retryable:   false,
+		Description: "no matching slot is online; hint lists how to bring one online",
+		Hint:        "reconnect the device, verify adb/xcrun sees it online, or pick another online slot",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodeAlreadyLeased,
+		Exit:        5,
+		Retryable:   false,
+		Description: "this owner already holds a different or offline slot; release it first",
+		Hint:        "release or renew your existing lease before acquiring a different slot",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodeHeldByOther,
+		Exit:        5,
+		Retryable:   false,
+		Description: "the slot is leased by another owner or principal; nothing was changed",
+		Hint:        "wait for the other principal to release the slot, or select another free device",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodeResourceLocked,
+		Exit:        5,
+		Retryable:   true,
+		Description: "another device-slot process holds the pool lock; retry after details.retry_after_ms",
+		Hint:        "another device-slot operation or virtual-device mutex is active; retry after a short backoff",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodeLendRouteOccupied,
+		Exit:        5,
+		Retryable:   true,
+		Description: "another connection is already handling this lend invitation route; cancel the other approval window and retry while unexpired",
+		Hint:        "close the other approval window handling this link and retry while the link is unexpired",
+		NextAction:  "device-slot lend status",
+	},
+	{
+		Code:        CodeLeasePending,
+		Exit:        5,
+		Retryable:   true,
+		Description: "the borrow request is not live yet (waiting for owner consent or connecting); call borrow wait --request again",
+		Hint:        "call borrow wait --request again while the owner approves or the path connects",
+		NextAction:  "device-slot borrow wait --help",
+	},
+	{
+		Code:        CodeLeaseExpired,
+		Exit:        5,
+		Retryable:   false,
+		Description: "the lease expired before the operation completed",
+		Hint:        "remote leases are never renewed and expired local leases must be re-acquired",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodePreempted,
+		Exit:        5,
+		Retryable:   false,
+		Description: "the lease was preempted by the host owner",
+		Hint:        "the host owner stopped or replaced the lease; re-request access if still needed",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodeFenceMismatch,
+		Exit:        5,
+		Retryable:   false,
+		Description: "the presented lease id or fence does not match the active generation",
+		Hint:        "refresh the current lease_id and fence from ls or lend status before retrying",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodeSuperseded,
+		Exit:        5,
+		Retryable:   false,
+		Description: "a concurrent or prior transition already replaced the expected lease generation",
+		Hint:        "re-read current slot ownership with ls before issuing another transition",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodeCleanupPending,
+		Exit:        5,
+		Retryable:   false,
+		Description: "reverse-mapping cleanup could not be confirmed; slot is parked until verified clean",
+		Hint:        "inspect <stateDir>/cleanup_pending/<serial>.json and <stateDir>/audit.jsonl, then run unpark once verified clean",
+		NextAction:  "device-slot unpark --help",
+	},
+	{
+		Code:        CodeCapabilityUnsupported,
+		Exit:        5,
+		Retryable:   false,
+		Description: "the requested capability or platform mode is not supported",
+		Hint:        "check the requested platform, rights, or host readiness (such as `device-slot lend setup --ios` for iOS screens)",
+		NextAction:  "device-slot doctor",
+	},
+	{
+		Code:        CodeReverseUnsupported,
+		Exit:        5,
+		Retryable:   false,
+		Description: "reverse port forwarding is not supported on this platform or trust mode",
+		Hint:        "reverse port forwarding is unavailable under this platform, rights profile, or trust mode",
+		NextAction:  "device-slot doctor",
+	},
+	{
+		Code:        CodeScreenBudgetExhausted,
+		Exit:        5,
+		Retryable:   false,
+		Description: "the screen session reached its channel byte or message budget ceiling and ended; the lease remains active",
+		Hint:        "lower FPS or bit rate, or open a fresh screen session while the lease stays active",
+		NextAction:  "device-slot screen --help",
+	},
 
 	// Exit 6: guard
-	{CodeGuardRefused, 6, false, "an agent session (a harness session variable is set) refused --force release"},
-	{CodeServiceNotAllowed, 6, false, "the ADB service string is refused under the active lease profile"},
-	{CodeExecutorIsolationUnverified, 6, false, "executor tenant isolation is unverified and the profile is not enrolled"},
-	{CodeCapabilityNotTrusted, 6, false, "requested capability is disallowed under the executor's trust mode"},
-	{CodeShareDisabled, 6, false, "retired: device-slot share was removed and no command emits this code"},
-	{CodeLendOwnInvitation, 6, false, "the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead"},
+	{
+		Code:        CodeGuardRefused,
+		Exit:        6,
+		Retryable:   false,
+		Description: "an agent session (a harness session variable is set) refused --force release",
+		Hint:        "agent sessions refuse destructive --force release; wait for release or run interactively outside the agent harness",
+		NextAction:  "device-slot ls",
+	},
+	{
+		Code:        CodeServiceNotAllowed,
+		Exit:        6,
+		Retryable:   false,
+		Description: "the ADB service string is refused under the active lease profile",
+		Hint:        "this ADB service is disallowed under the active lease profile or guardrail",
+		NextAction:  "device-slot schema errors",
+	},
+	{
+		Code:        CodeExecutorIsolationUnverified,
+		Exit:        6,
+		Retryable:   false,
+		Description: "executor tenant isolation is unverified and the profile is not enrolled",
+		Hint:        "use an enrolled profile or run inside a verified isolated executor",
+		NextAction:  "device-slot doctor",
+	},
+	{
+		Code:        CodeCapabilityNotTrusted,
+		Exit:        6,
+		Retryable:   false,
+		Description: "requested capability is disallowed under the executor's trust mode",
+		Hint:        "use a capability permitted under the executor trust mode",
+		NextAction:  "device-slot doctor",
+	},
+	{
+		Code:        CodeShareDisabled,
+		Exit:        6,
+		Retryable:   false,
+		Description: "retired: device-slot share was removed and no command emits this code",
+		Hint:        "device-slot share was retired; use borrow and lend instead",
+		NextAction:  "device-slot lend --help",
+	},
+	{
+		Code:        CodeLendOwnInvitation,
+		Exit:        6,
+		Retryable:   false,
+		Description: "the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead",
+		Hint:        "send the borrow link to the phone owner on another host instead of accepting your own invitation",
+		NextAction:  "device-slot borrow --help",
+	},
 }
 
 // ExitClass is one published exit status and what it means.
@@ -192,6 +490,8 @@ func CodeMap() map[Code]CodeSummary {
 			Exit:        row.Exit,
 			Retryable:   row.Retryable,
 			Description: row.Description,
+			Hint:        row.Hint,
+			NextAction:  row.NextAction,
 		}
 	}
 	return out
@@ -219,15 +519,20 @@ func ExitCode(c Code) int {
 
 // Error is a failure with a code from the closed enum.
 type Error struct {
-	Code       Code   `json:"code"`
-	Message    string `json:"message"`
-	Retryable  bool   `json:"retryable"`
-	Hint       string `json:"hint,omitempty"`
-	NextAction string `json:"next_action,omitempty"`
-	Details    any    `json:"details,omitempty"`
-	Changed    bool   `json:"-"`
-	Exit       int    `json:"-"`
+	Code         Code   `json:"code"`
+	Message      string `json:"message"`
+	Retryable    bool   `json:"retryable"`
+	Hint         string `json:"hint,omitempty"`
+	NextAction   string `json:"next_action,omitempty"`
+	Details      any    `json:"details,omitempty"`
+	Changed      bool   `json:"-"`
+	Exit         int    `json:"-"`
+	explicitNext bool
 }
+
+// HasExplicitNextAction reports whether WithNextAction was called on e
+// (rather than inheriting the generic default from codeTable).
+func (e *Error) HasExplicitNextAction() bool { return e != nil && e.explicitNext }
 
 // ExitStatus is the process exit status this error reports.
 //
@@ -242,10 +547,17 @@ func (e *Error) ExitStatus() int {
 //go:noinline
 func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
 
-// New builds an Error; Retryable comes from the code's table row.
+// New builds an Error; Retryable, Hint, and NextAction default from the code's
+// table row and may be specialized with WithHint / WithNextAction / WithRetryable.
 func New(code Code, format string, args ...any) *Error {
 	row, _ := info(code)
-	return &Error{Code: code, Message: fmt.Sprintf(format, args...), Retryable: row.Retryable}
+	return &Error{
+		Code:       code,
+		Message:    fmt.Sprintf(format, args...),
+		Retryable:  row.Retryable,
+		Hint:       row.Hint,
+		NextAction: row.NextAction,
+	}
 }
 
 // WithHint sets the hint and returns the same error.
@@ -256,7 +568,11 @@ func (e *Error) WithHint(h string) *Error { e.Hint = h; return e }
 // WithNextAction sets the runnable next step and returns the same error.
 //
 //go:noinline
-func (e *Error) WithNextAction(cmd string) *Error { e.NextAction = cmd; return e }
+func (e *Error) WithNextAction(cmd string) *Error {
+	e.NextAction = cmd
+	e.explicitNext = true
+	return e
+}
 
 // WithDetails sets details and returns the same error.
 //
@@ -279,7 +595,7 @@ func As(err error) *Error {
 	if errors.As(err, &e) {
 		return e
 	}
-	return &Error{Code: CodeInternal, Message: err.Error()}
+	return New(CodeInternal, "%s", err.Error())
 }
 
 // UnderlayEvidenceMeta records point-in-time underlay path evidence observed

@@ -153,9 +153,9 @@ func cleanOrPark(b *adbbridge.HostBridge, stateDir string, now func() time.Time,
 		return nil
 	}
 	if perr := parkScreen(b, stateDir, now, err.Error()); perr != nil {
-		return envelope.New(envelope.CodeCleanupPending, "%s (persist cleanup_pending: %v)", err.Error(), perr)
+		return withScreenDiagHint(envelope.New(envelope.CodeCleanupPending, "%s (persist cleanup_pending: %v)", err.Error(), perr), stateDir, b.LeaseInfo().Serial)
 	}
-	return err
+	return withScreenDiagHint(err, stateDir, b.LeaseInfo().Serial)
 }
 
 // retireOrPark drops a journal entry whose cleanup is confirmed, and parks the
@@ -170,9 +170,9 @@ func retireOrPark(b *adbbridge.HostBridge, stateDir string, now func() time.Time
 		return nil
 	}
 	if perr := parkScreen(b, stateDir, now, "remove screen journal: "+rerr.Error()); perr != nil {
-		return envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v (persist cleanup_pending: %v)", serial, rerr, perr)
+		return withScreenDiagHint(envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v (persist cleanup_pending: %v)", serial, rerr, perr), stateDir, serial)
 	}
-	return envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v", serial, rerr)
+	return withScreenDiagHint(envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v", serial, rerr), stateDir, serial)
 }
 
 func parkScreen(b *adbbridge.HostBridge, stateDir string, now func() time.Time, detail string) error {

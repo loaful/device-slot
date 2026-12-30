@@ -306,11 +306,11 @@ func ReconcileScreenJournals(ctx context.Context, dial adbbridge.UpstreamDialer,
 		return err
 	}
 	if err := VerifyDeviceScreenEntries(ctx, dial, serial, journals, false); err != nil {
-		return err
+		return withScreenDiagHint(err, stateDir, serial)
 	}
 	for _, rec := range journals {
 		if err := store.RemoveScreenJournalEntry(stateDir, serial, rec.LeaseID, rec.Fence, rec.SCID); err != nil {
-			return err
+			return withScreenDiagHint(err, stateDir, serial)
 		}
 	}
 	rem, err := store.ReadScreenJournalsForSerial(stateDir, serial)
@@ -321,4 +321,25 @@ func ReconcileScreenJournals(ctx context.Context, dial adbbridge.UpstreamDialer,
 		return store.DeleteCleanupPending(stateDir, serial)
 	}
 	return nil
+}
+
+// withScreenDiagHint attaches concrete cleanup_pending and audit.jsonl file
+// paths to screen and cleanup failure hints when stateDir and serial are known.
+func withScreenDiagHint(err error, stateDir, serial string) error {
+	if err == nil || stateDir == "" || serial == "" {
+		return err
+	}
+	ae := envelope.As(err)
+	cleanupPath := store.CleanupPendingFile(stateDir, serial)
+	auditPath := store.AuditLogPath(stateDir)
+	if strings.Contains(ae.Hint, cleanupPath) && strings.Contains(ae.Hint, auditPath) {
+		return ae
+	}
+	diag := fmt.Sprintf("inspect %s and %s for screen/cleanup diagnostics", cleanupPath, auditPath)
+	if ae.Hint == "" {
+		ae.WithHint(diag)
+	} else {
+		ae.WithHint(ae.Hint + "; " + diag)
+	}
+	return ae
 }

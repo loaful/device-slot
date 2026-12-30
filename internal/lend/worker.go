@@ -274,6 +274,34 @@ type ControlHandle interface {
 // <stateDir>/ctl/<leaseID>.json for one live lend.
 type ControlStarter func(stateDir, leaseID string, fence uint64, onRevoke func(reason envelope.Code) error) (ControlHandle, error)
 
+// recordActiveLendPath persists the committed zero-secret data-plane path and
+// closed-enum fallback reason onto the active lease record under pool.lock if
+// the same (lease_id, fence) generation is still active. Best-effort: failure
+// never disrupts the live session.
+func recordActiveLendPath(ctx context.Context, cfg WorkerConfig, serial, leaseID string, fence uint64, path string, fallback tunnel.FallbackReason) {
+	if cfg.StateDir == "" || serial == "" || leaseID == "" {
+		return
+	}
+	if !fallback.Valid() {
+		fallback = ""
+	}
+	if path == "" && fallback == "" {
+		return
+	}
+	h, err := lock.Acquire(ctx, cfg.StateDir, cfg.poolLockTimeout())
+	if err != nil {
+		return
+	}
+	defer h.Release()
+	rec, ok, err := store.ReadLeaseRaw(cfg.StateDir, serial)
+	if err != nil || !ok || rec.LeaseID != leaseID || rec.Fence != fence || rec.Lend == nil {
+		return
+	}
+	rec.Lend.Path = path
+	rec.Lend.FallbackReason = string(fallback)
+	_ = store.WriteLeaseAtomic(cfg.StateDir, serial, rec)
+}
+
 func resolveControlSocketPath(ctl ControlHandle, stateDir, leaseID string) string {
 	if sp, ok := ctl.(interface{ SocketPath() string }); ok && sp.SocketPath() != "" {
 		return sp.SocketPath()
@@ -1321,6 +1349,7 @@ func serveGrantedHostSession(
 			}
 			if serveErr == nil && !gate.Stopped() {
 				go sendBootPhases(lease, bootPhases)
+				recordActiveLendPath(ctx, cfg, tk.Serial, tk.LeaseID, tk.Fence, string(lease.Path()), dialFallback)
 			}
 			if serveErr == nil && !gate.Stopped() && cfg.OnGrantActivated != nil {
 				var actOwnerAttr *PathAttribution
