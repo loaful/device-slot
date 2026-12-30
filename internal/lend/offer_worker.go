@@ -58,6 +58,9 @@ type OfferWorkerConfig struct {
 	// RequireScreen is the offer's screen; false only with info rights.
 	RequireScreen bool
 	TTL           time.Duration
+	// AttachLease, when non-nil, attaches this offer as a screen-only remote
+	// watch-along to an active local slot lease owned by the same principal.
+	AttachLease *AttachLeaseTarget
 }
 
 // OfferSelector picks the one device an offer reserves. The chosen device's
@@ -74,17 +77,18 @@ type OfferSelector struct {
 // reserved, audited, stoppable, and confirmed waiting on the broker. ClaimURL
 // is the one bearer; everything else is non-secret.
 type OfferReady struct {
-	ClaimURL       string
-	ClaimExpiresAt time.Time
-	Platform       string
-	DeviceKind     string
-	DeviceID       string // RedactedDeviceID: never a raw iOS UDID
-	Model          string
-	Rights         Rights
-	RequireScreen  bool
-	TTLSec         int
-	LeaseID        string
-	Fence          uint64
+	ClaimURL        string
+	ClaimExpiresAt  time.Time
+	Platform        string
+	DeviceKind      string
+	DeviceID        string // RedactedDeviceID: never a raw iOS UDID
+	Model           string
+	Rights          Rights
+	RequireScreen   bool
+	TTLSec          int
+	LeaseID         string
+	Fence           uint64
+	AttachedLeaseID string
 }
 
 // String never prints the bearer.
@@ -143,24 +147,6 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		ApplyOrphanReapResult(wc.StateDir, reaper.ReapOrphans(rctx, wc.StateDir), wc.now(), wc.pidAlive, wc.poolLockTimeout())
 		rcancel()
 	}
-	chosen, err := SelectOfferDevice(ctx, wc, cfg.Selector)
-	if err != nil {
-		return WorkerResult{}, err
-	}
-	terms := OfferTerms{
-		Rights: cfg.Rights, Platform: chosen.EffectivePlatform(), DeviceKind: chosen.EffectiveDeviceKind(),
-		RequireScreen: cfg.RequireScreen, TTL: cfg.TTL,
-	}
-	sec, err := NewOfferSecret(broker, window, terms, wc.now())
-	if err != nil {
-		return WorkerResult{}, err
-	}
-	claimURL, err := sec.ClaimURL()
-	if err != nil {
-		return WorkerResult{}, err
-	}
-	platFilter := PlatformFilter(terms.Platform)
-	kindFilter := sec.Offer.kindFilter()
 
 	// Termination and the Stop barrier exist before the control socket.
 	termCh := make(chan termSignal, 4)
@@ -197,37 +183,126 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		return lgate.Revoke(reason)
 	}
 
-	res, err := reserveSlotInPool(ctx, reserveRequest{
-		stateDir:               wc.StateDir,
-		serial:                 chosen.Serial,
-		expectedPlatform:       chosen.EffectivePlatform(),
-		expectedDeviceKind:     chosen.EffectiveDeviceKind(),
-		expectedTransportID:    chosen.EffectiveTransportID(),
-		expectedDeviceSet:      chosen.DeviceSet,
-		expectedCoreDeviceID:   chosen.CoreDeviceID,
-		expectedWDAEligibility: chosen.WDAEligibility,
-		reqPlatformFilter:      platFilter,
-		reqKindFilter:          kindFilter,
-		brokerURL:              broker,
-		rights:                 terms.Rights,
-		requireScreen:          terms.RequireScreen,
-		ttl:                    window, // the offered lease lives for the claim window
-		lockTimeout:            wc.poolLockTimeout(),
-		nowFn:                  wc.now,
-		nowMono:                wc.NowMono,
-		selfPID:                wc.selfPID(),
-		pidAlive:               wc.pidAlive,
-		discover:               wc.DiscoverDevices,
-		startControl:           lgate.controlStarter(wc.StartControl),
-		onRevoke:               onControlRevoke,
-		transport:              store.LendTransport,
-		ownerPrefix:            offerOwner,
-		phase:                  store.LendPhaseOffered,
-	})
-	if err != nil {
-		return WorkerResult{}, mapOfferReserveError(err)
+	var (
+		res       reservedGrant
+		serial    string
+		terms     OfferTerms
+		effWindow = window
+		sec       *OfferSecret
+		claimURL  string
+		err       error
+	)
+	if cfg.AttachLease != nil {
+		if err := ValidateWatchAttachRights(cfg.Rights, cfg.RequireScreen); err != nil {
+			return WorkerResult{}, err
+		}
+		var effTTL time.Duration
+		res, serial, effWindow, effTTL, err = reserveWatchSlotInPool(ctx, reserveRequest{
+			stateDir:      wc.StateDir,
+			brokerURL:     broker,
+			rights:        cfg.Rights,
+			requireScreen: cfg.RequireScreen,
+			ttl:           window,
+			lockTimeout:   wc.poolLockTimeout(),
+			nowFn:         wc.now,
+			nowMono:       wc.NowMono,
+			selfPID:       wc.selfPID(),
+			pidAlive:      wc.pidAlive,
+			discover:      wc.DiscoverDevices,
+			startControl:  lgate.controlStarter(wc.StartControl),
+			onRevoke:      onControlRevoke,
+			transport:     store.LendTransport,
+			ownerPrefix:   offerOwner,
+			phase:         store.LendPhaseOffered,
+		}, *cfg.AttachLease, cfg.Selector, window, cfg.TTL)
+		if err != nil {
+			return WorkerResult{}, mapOfferReserveError(err)
+		}
+		terms = OfferTerms{
+			Rights: cfg.Rights, Platform: res.platform, DeviceKind: res.deviceKind,
+			RequireScreen: cfg.RequireScreen, TTL: effTTL,
+		}
+		sec, err = NewOfferSecret(broker, effWindow, terms, res.startedAt)
+		if err != nil {
+			_ = rollbackReservedSlot(wc, serial, res, "", "lend", "lend-local", wc.ownerName(), "lend_rolled_back", res.caps.Profile, "offer_secret_failed")
+			return WorkerResult{}, err
+		}
+		claimURL, err = sec.ClaimURL()
+		if err != nil {
+			_ = rollbackReservedSlot(wc, serial, res, "", "lend", "lend-local", wc.ownerName(), "lend_rolled_back", res.caps.Profile, "claim_url_failed")
+			return WorkerResult{}, err
+		}
+	} else {
+		chosen, err := SelectOfferDevice(ctx, wc, cfg.Selector)
+		if err != nil {
+			return WorkerResult{}, err
+		}
+		terms = OfferTerms{
+			Rights: cfg.Rights, Platform: chosen.EffectivePlatform(), DeviceKind: chosen.EffectiveDeviceKind(),
+			RequireScreen: cfg.RequireScreen, TTL: cfg.TTL,
+		}
+		sec, err = NewOfferSecret(broker, window, terms, wc.now())
+		if err != nil {
+			return WorkerResult{}, err
+		}
+		claimURL, err = sec.ClaimURL()
+		if err != nil {
+			return WorkerResult{}, err
+		}
+		platFilter := PlatformFilter(terms.Platform)
+		kindFilter := sec.Offer.kindFilter()
+		res, err = reserveSlotInPool(ctx, reserveRequest{
+			stateDir:               wc.StateDir,
+			serial:                 chosen.Serial,
+			expectedPlatform:       chosen.EffectivePlatform(),
+			expectedDeviceKind:     chosen.EffectiveDeviceKind(),
+			expectedTransportID:    chosen.EffectiveTransportID(),
+			expectedDeviceSet:      chosen.DeviceSet,
+			expectedCoreDeviceID:   chosen.CoreDeviceID,
+			expectedWDAEligibility: chosen.WDAEligibility,
+			reqPlatformFilter:      platFilter,
+			reqKindFilter:          kindFilter,
+			brokerURL:              broker,
+			rights:                 terms.Rights,
+			requireScreen:          terms.RequireScreen,
+			ttl:                    window, // the offered lease lives for the claim window
+			lockTimeout:            wc.poolLockTimeout(),
+			nowFn:                  wc.now,
+			nowMono:                wc.NowMono,
+			selfPID:                wc.selfPID(),
+			pidAlive:               wc.pidAlive,
+			discover:               wc.DiscoverDevices,
+			startControl:           lgate.controlStarter(wc.StartControl),
+			onRevoke:               onControlRevoke,
+			transport:              store.LendTransport,
+			ownerPrefix:            offerOwner,
+			phase:                  store.LendPhaseOffered,
+		})
+		if err != nil {
+			return WorkerResult{}, mapOfferReserveError(err)
+		}
+		serial = chosen.Serial
 	}
-	serial := chosen.Serial
+
+	// For a local-lease watch-along, monitor the parent local lease across the
+	// entire offer+active lifecycle so expiry or release ends the watch cleanly.
+	var stopParentWatch func()
+	if res.attachedWatch {
+		pwCtx, pwCancel := context.WithCancel(ctx)
+		pwDone := make(chan struct{})
+		go func() {
+			defer close(pwDone)
+			watchParentLease(pwCtx, wc.StateDir, serial, res.parentLeaseID, res.parentFence, res.parentOwner, wc.now, wc.pidAlive, func(reason envelope.Code) {
+				_ = onControlRevoke(reason)
+			})
+		}()
+		stopParentWatch = func() {
+			pwCancel()
+			<-pwDone
+		}
+		defer stopParentWatch()
+	}
+
 	deviceID := RedactedDeviceID(res.platform, serial)
 	owner := wc.ownerName()
 	var callerFP string
@@ -244,7 +319,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		return errors.Join(relErr, histErr)
 	}
 
-	if aerr := appendSessionAudit(wc, auditLendOffered, "lend-local", owner, "lend", "", deviceID, res.platform, res.deviceKind, leaseCodecFor(res.platform, res.caps), string(res.wdaEligibility), res.leaseID, res.fence, string(res.caps.Profile), []string{string(terms.Rights)}, "anyone holding the claim link", fmt.Sprintf("ttl=%ds claim_window=%ds broker=%s", int(terms.TTL/time.Second), int(window/time.Second), broker)); aerr != nil {
+	if aerr := appendSessionAudit(wc, auditLendOffered, "lend-local", owner, "lend", "", deviceID, res.platform, res.deviceKind, leaseCodecFor(res.platform, res.caps), string(res.wdaEligibility), res.leaseID, res.fence, string(res.caps.Profile), []string{string(terms.Rights)}, "anyone holding the claim link", fmt.Sprintf("ttl=%ds claim_window=%ds broker=%s", int(terms.TTL/time.Second), int(effWindow/time.Second), broker)); aerr != nil {
 		_ = rollbackReservedSlot(wc, serial, res, "", "lend", "lend-local", owner, "lend_rolled_back", res.caps.Profile, "audit_persistence_failed")
 		return WorkerResult{}, envelope.New(envelope.CodeInternal, "persist lend offer audit entry: %v", aerr)
 	}
@@ -308,7 +383,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		ClaimURL: claimURL, ClaimExpiresAt: time.Unix(sec.Offer.ExpiresAtUnix, 0).UTC(),
 		Platform: res.platform, DeviceKind: res.deviceKind, DeviceID: deviceID, Model: res.model,
 		Rights: terms.Rights, RequireScreen: terms.RequireScreen, TTLSec: int(terms.TTL / time.Second),
-		LeaseID: res.leaseID, Fence: res.fence,
+		LeaseID: res.leaseID, Fence: res.fence, AttachedLeaseID: res.parentLeaseID,
 	}); err != nil {
 		closeWS()
 		_ = endOffer(auditLendOfferEnded, CauseOfferUnserved, "not_published")
@@ -330,11 +405,20 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		offered = false
 		phaseMu.Unlock()
 		callerFP = tunnel.KeyFingerprint(cr.CallerPub)
-		if err := activateOffer(pctx, wc, serial, &res, callerFP, terms.TTL); err != nil {
-			return ProviderDecision{}, err
+		grantTTL := terms.TTL
+		if res.attachedWatch {
+			var aerr error
+			grantTTL, aerr = activateWatchOffer(pctx, wc, serial, &res, callerFP, terms.TTL)
+			if aerr != nil {
+				return ProviderDecision{}, aerr
+			}
+		} else {
+			if err := activateOffer(pctx, wc, serial, &res, callerFP, terms.TTL); err != nil {
+				return ProviderDecision{}, err
+			}
 		}
 		activated = true
-		if aerr := appendSessionAudit(wc, "lend_granted", "lend-local", owner, "lend", callerFP, deviceID, res.platform, res.deviceKind, leaseCodecFor(res.platform, res.caps), string(res.wdaEligibility), res.leaseID, res.fence, string(res.caps.Profile), []string{string(terms.Rights)}, "anyone using the claimer's computer account", fmt.Sprintf("ttl=%ds broker=%s claim=1", int(terms.TTL/time.Second), broker)); aerr != nil {
+		if aerr := appendSessionAudit(wc, "lend_granted", "lend-local", owner, "lend", callerFP, deviceID, res.platform, res.deviceKind, leaseCodecFor(res.platform, res.caps), string(res.wdaEligibility), res.leaseID, res.fence, string(res.caps.Profile), []string{string(terms.Rights)}, "anyone using the claimer's computer account", fmt.Sprintf("ttl=%ds broker=%s claim=1", int(grantTTL/time.Second), broker)); aerr != nil {
 			return ProviderDecision{}, envelope.New(envelope.CodeInternal, "persist lend audit entry: %v", aerr)
 		}
 		ownerSTUN := wc.effectiveSTUN()
@@ -345,7 +429,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		grant, hostPriv, _, gerr := BuildSignedClaimGrant(cr, GrantSpec{
 			Platform: res.platform, DeviceKind: res.deviceKind, WDAEligibility: res.wdaEligibility,
 			Slot: serial, Serial: serial, Executor: "lend", LeaseID: res.leaseID, Fence: res.fence,
-			Rights: terms.Rights, TTL: terms.TTL, IssuedAt: res.startedAt,
+			Rights: terms.Rights, TTL: grantTTL, IssuedAt: res.startedAt,
 			OwnerTransport: wc.effectiveTransport(), OwnerSTUN: &ownerSTUN, DeviceProps: props,
 			HostKey: sec.OfferPriv,
 		})
@@ -353,7 +437,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 			return ProviderDecision{}, gerr
 		}
 		res.grant, res.hostPriv = grant, hostPriv
-		res.rights, res.ttl = terms.Rights, terms.TTL
+		res.rights, res.ttl = terms.Rights, grantTTL
 		granted = &res
 		return ProviderDecision{
 			Grant:              grant,
@@ -601,8 +685,13 @@ func activateOffer(ctx context.Context, wc WorkerConfig, serial string, res *res
 	if err != nil {
 		return err
 	}
-	others := make(map[string]store.LeaseRecord, len(live))
-	for k, v := range live {
+	watches, err := store.ReadAndReapWatches(wc.StateDir, live, now, wc.pidAlive, false)
+	if err != nil {
+		return err
+	}
+	merged := mergeLiveWithWatches(live, watches)
+	others := make(map[string]store.LeaseRecord, len(merged))
+	for k, v := range merged {
 		if k != serial {
 			others[k] = v
 		}

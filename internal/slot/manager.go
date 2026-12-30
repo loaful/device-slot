@@ -1418,6 +1418,37 @@ func (m *Manager) Takeover(ctx context.Context, env RuntimeEnv, opts TakeoverOpt
 		ttlSec, newExp, newExpISO = computeLeaseExpiry(now, opts.TTL)
 	}
 
+	// Revoke any attached remote watch-along synchronously before replacing the
+	// incumbent local lease.
+	var watchReacquired bool
+	h, watchReacquired, err = m.revokeAttachedWatchLocked(ctx, env.StateDir, h, spec.Serial, rec.LeaseID, rec.Fence, envelope.CodePreempted)
+	if err != nil {
+		return LeaseResult{}, err
+	}
+	if watchReacquired {
+		defer h.Release()
+		curRec, stillPresent, rerr := store.ReadLeaseRaw(env.StateDir, spec.Serial)
+		if rerr != nil {
+			return LeaseResult{}, rerr
+		}
+		if !stillPresent || curRec.LeaseID != opts.ReplaceLease || curRec.Fence != opts.ReplaceFence {
+			return LeaseResult{}, envelope.New(
+				envelope.CodeSuperseded,
+				"slot %s incumbent changed during watch-along revocation barrier",
+				spec.Serial,
+			).WithNextAction(env.prog() + " ls")
+		}
+		curParked, perr := store.ReadEffectiveCleanupPending(env.StateDir, m.now(), m.pidAlive)
+		if perr != nil {
+			return LeaseResult{}, perr
+		}
+		if cp, parked := curParked[spec.Serial]; parked {
+			return LeaseResult{}, cleanupPendingError(env.prog(), env.StateDir, spec.Serial, cp.Detail)
+		}
+		now = m.now()
+		ttlSec, newExp, newExpISO = computeLeaseExpiry(now, opts.TTL)
+	}
+
 	// Step 3/4: remove any old lease socket dir & control socket, bump persisted
 	// fence with fsync, and publish the fresh lease generation atomically.
 	_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
@@ -1935,6 +1966,33 @@ func (m *Manager) finalizeReleaseLocked(
 		}
 	}
 
+	var watchReacquired bool
+	var werr error
+	h, watchReacquired, werr = m.revokeAttachedWatchLocked(ctx, env.StateDir, h, serial, rec.LeaseID, rec.Fence, envelope.CodePreempted)
+	if werr != nil {
+		return ReleaseResult{}, werr
+	}
+	if watchReacquired {
+		defer h.Release()
+		curRec, stillPresent, rerr := store.ReadLeaseRaw(env.StateDir, serial)
+		if rerr != nil {
+			return ReleaseResult{}, rerr
+		}
+		if !stillPresent || curRec.LeaseID != rec.LeaseID || curRec.Fence != rec.Fence {
+			serialCopy := serial
+			return ReleaseResult{
+				Serial:        &serialCopy,
+				Platform:      rec.Platform,
+				LeaseID:       rec.LeaseID,
+				Fence:         rec.Fence,
+				PreviousOwner: rec.Owner,
+				Released:      true,
+				Changed:       true,
+				DryRun:        false,
+			}, nil
+		}
+	}
+
 	if isLeaseBootedSimulator(rec) {
 		deviceSet, dsErr := resolveLeaseShutdownDeviceSet(rec, opts.DeviceSet, env)
 		// Run simulator shutdown strictly outside pool.lock while keeping the
@@ -2133,6 +2191,21 @@ func (m *Manager) ReleaseGenerationWithOptions(ctx context.Context, stateDir, se
 	if preserveRecordForCleanup {
 		return sockErr
 	}
+	var watchReacquired bool
+	h, watchReacquired, err = m.revokeAttachedWatchLocked(ctx, stateDir, h, serial, rec.LeaseID, rec.Fence, envelope.CodePreempted)
+	if err != nil {
+		return err
+	}
+	if watchReacquired {
+		defer h.Release()
+		curRec, stillPresent, rerr := store.ReadLeaseRaw(stateDir, serial)
+		if rerr != nil {
+			return rerr
+		}
+		if !stillPresent || curRec.LeaseID != leaseID || curRec.Fence != fence {
+			return sockErr
+		}
+	}
 	if isLeaseBootedSimulator(rec) {
 		// Shut down the lease-booted simulator outside pool.lock while keeping
 		// the active lease on disk so no concurrent caller grabs it mid-shutdown.
@@ -2158,6 +2231,102 @@ func (m *Manager) ReleaseGenerationWithOptions(ctx context.Context, stateDir, se
 		return err
 	}
 	return sockErr
+}
+
+// ReleaseWatchGeneration removes the specified (serial, leaseID, fence)
+// watch-along sidecar under an exclusive pool lock without ever touching the
+// parent local lease in leases/<serial>.json.
+func (m *Manager) ReleaseWatchGeneration(ctx context.Context, stateDir, serial, leaseID string, fence uint64) error {
+	h, locked, err := lock.AcquireExclusiveIfExists(ctx, stateDir, m.lockTimeout())
+	if err != nil {
+		return err
+	}
+	if !locked {
+		if dirExists(store.WatchesDir(stateDir)) {
+			h, err = lock.Acquire(ctx, stateDir, m.lockTimeout())
+			if err != nil {
+				return err
+			}
+			locked = true
+		}
+	}
+	defer h.Release()
+	if !locked {
+		return nil
+	}
+
+	sockErr := store.RemoveLeaseSocketDir(stateDir, leaseID)
+	_ = store.RemoveLeaseControlSocket(stateDir, leaseID)
+	w, ok, err := store.ReadWatchRaw(stateDir, serial)
+	if err != nil {
+		return err
+	}
+	if !ok || w.LeaseID != leaseID || w.Fence != fence {
+		return sockErr
+	}
+	if err := store.DeleteWatch(stateDir, serial); err != nil {
+		return err
+	}
+	return sockErr
+}
+
+// revokeAttachedWatchLocked synchronously revokes any watch-along sidecar
+// attached to (serial, parentLeaseID, parentFence) before the parent local
+// lease is deleted or replaced. Releases and re-acquires pool.lock across IPC.
+func (m *Manager) revokeAttachedWatchLocked(
+	ctx context.Context,
+	stateDir string,
+	h *lock.Handle,
+	serial, parentLeaseID string,
+	parentFence uint64,
+	reason envelope.Code,
+) (*lock.Handle, bool, error) {
+	w, hasWatch, err := store.ReadWatchRaw(stateDir, serial)
+	if err != nil || !hasWatch {
+		return h, false, err
+	}
+	if w.ParentLeaseID != parentLeaseID || w.ParentFence != parentFence {
+		return h, false, nil
+	}
+	if w.Scoped && store.IsLeasePIDAlive(w.LeaseRecord, m.pidAlive) {
+		_ = h.Release()
+		revErr := m.revokeScopedIncumbent(ctx, stateDir, w.LeaseRecord, reason)
+		newH, lerr := lock.Acquire(ctx, stateDir, m.lockTimeout())
+		if lerr != nil {
+			if revErr != nil {
+				return nil, false, revErr
+			}
+			return nil, false, lerr
+		}
+		if revErr != nil {
+			if envelope.As(revErr).Code == envelope.CodeCleanupPending {
+				if markCleanupPendingForLeaseLocked(stateDir, w.LeaseRecord, envelope.As(revErr).Message, m.now()) == nil {
+					if curW, stillThere, rerr := store.ReadWatchRaw(stateDir, serial); rerr == nil && stillThere && curW.LeaseID == w.LeaseID && curW.Fence == w.Fence {
+						_ = store.DeleteWatch(stateDir, serial)
+					}
+				}
+				_ = newH.Release()
+				return nil, false, revErr
+			}
+			// If the watch worker exited cleanly while we were revoking it, proceed.
+			curW, stillThere, _ := store.ReadWatchRaw(stateDir, serial)
+			if stillThere && curW.LeaseID == w.LeaseID && curW.Fence == w.Fence && store.IsLeasePIDAlive(curW.LeaseRecord, m.pidAlive) {
+				_ = newH.Release()
+				return nil, false, revErr
+			}
+		}
+		curW, stillThere, rerr := store.ReadWatchRaw(stateDir, serial)
+		if rerr == nil && stillThere && curW.LeaseID == w.LeaseID && curW.Fence == w.Fence {
+			_ = store.DeleteWatch(stateDir, serial)
+			_ = store.RemoveLeaseSocketDir(stateDir, w.LeaseID)
+			_ = store.RemoveLeaseControlSocket(stateDir, w.LeaseID)
+		}
+		return newH, true, nil
+	}
+	_ = store.DeleteWatch(stateDir, serial)
+	_ = store.RemoveLeaseSocketDir(stateDir, w.LeaseID)
+	_ = store.RemoveLeaseControlSocket(stateDir, w.LeaseID)
+	return h, false, nil
 }
 
 // MarkCleanupPending atomically parks serial as cleanup_pending under pool.lock

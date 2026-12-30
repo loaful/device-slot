@@ -310,9 +310,11 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--dry-run`: validate and preview config, applet install/uninstall, iOS WDA plan, and adb health without writing, fetching, or building
 - `device-slot lend accept [--gui]` — accept a click-to-lend invitation link on stdin and serve one ephemeral phone lend (mutating)
   - `--gui`: macOS only: open the ephemeral loopback lend page in the default browser instead of prompting on a TTY (used by the URL-handler applet)
-- `device-slot lend offer [--broker <single_line>] [--device <id>] [--platform <name>] [--kind <name>] [--rights <name>] [--no-screen] [--ttl <duration>] [--claim-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--dry-run]` — pre-authorize one device for one claimer: print a single-use claim_url and exit while a detached worker waits for the claim (mutating, --dry-run)
+- `device-slot lend offer [--broker <single_line>] [--device <id>] [--lease <id>] [--owner <name>] [--platform <name>] [--kind <name>] [--rights <name>] [--no-screen] [--ttl <duration>] [--claim-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--dry-run]` — pre-authorize one device for one claimer: print a single-use claim_url and exit while a detached worker waits for the claim (mutating, --dry-run)
   - `--broker`: relay broker URL (default: the only saved one); must be one of `lend setup --broker` when any are saved
   - `--device`: exact device serial, or the redacted iOS id a --dry-run printed
+  - `--lease`: attach a screen-only remote watch-along (--rights view|interact) to an active local lease you own
+  - `--owner`: principal owner matching --lease (defaults to current session owner)
   - `--platform`: android or ios (default: any)
   - `--kind`: any (default), physical, or simulator (Android emulators and iOS simulators)
   - `--rights`: view, interact (default), debug, or info (info requires --no-screen)

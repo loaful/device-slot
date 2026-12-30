@@ -16,6 +16,7 @@ import (
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/slot"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -32,6 +33,8 @@ func lendOfferVerb(program string) *registry.Verb {
 		Flags: []registry.Flag{
 			{Name: "broker", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "relay broker URL (default: the only saved one); must be one of `lend setup --broker` when any are saved"},
 			{Name: "device", Kind: registry.FlagString, Input: sanitize.ID, Help: "exact device serial, or the redacted iOS id a --dry-run printed"},
+			{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "attach a screen-only remote watch-along (--rights view|interact) to an active local lease you own"},
+			{Name: "owner", Kind: registry.FlagString, Input: sanitize.Name, Help: "principal owner matching --lease (defaults to current session owner)"},
 			{Name: "platform", Kind: registry.FlagString, Input: sanitize.Name, Help: "android or ios (default: any)"},
 			{Name: "kind", Kind: registry.FlagString, Input: sanitize.Name, Default: string(lend.KindFilterAny), Help: "any (default), physical, or simulator (Android emulators and iOS simulators)"},
 			{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: string(lend.RightsInteract), Help: "view, interact (default), debug, or info (info requires --no-screen)"},
@@ -54,6 +57,7 @@ func lendOfferVerb(program string) *registry.Verb {
 		Examples: []string{
 			program + " --json lend offer --platform android --kind simulator",
 			program + " --json lend offer --platform ios --kind physical --rights view --ttl 30m",
+			program + " --json lend offer --lease sl-01 --rights view",
 			program + " lend offer --platform android --rights info --no-screen --dry-run",
 		},
 		Run:  runLendOffer,
@@ -62,36 +66,38 @@ func lendOfferVerb(program string) *registry.Verb {
 }
 
 type lendOfferOutput struct {
-	DryRun         bool        `json:"dry_run,omitempty"`
-	ClaimURL       string      `json:"claim_url,omitempty"`
-	ClaimExpiresAt string      `json:"claim_expires_at,omitempty"`
-	Platform       string      `json:"platform"`
-	DeviceKind     string      `json:"device_kind"`
-	DeviceID       string      `json:"device_id"`
-	DeviceName     string      `json:"device_name,omitempty"`
-	Rights         lend.Rights `json:"rights"`
-	Screen         bool        `json:"screen"`
-	TTLSec         int         `json:"ttl_sec"`
-	ClaimTTLSec    int         `json:"claim_ttl_sec,omitempty"`
-	Broker         string      `json:"broker,omitempty"`
-	LeaseID        string      `json:"lease_id,omitempty"`
-	Fence          uint64      `json:"fence,omitempty"`
-	StopArgv       []string    `json:"stop_argv,omitempty"`
+	DryRun          bool        `json:"dry_run,omitempty"`
+	ClaimURL        string      `json:"claim_url,omitempty"`
+	ClaimExpiresAt  string      `json:"claim_expires_at,omitempty"`
+	Platform        string      `json:"platform"`
+	DeviceKind      string      `json:"device_kind"`
+	DeviceID        string      `json:"device_id"`
+	DeviceName      string      `json:"device_name,omitempty"`
+	Rights          lend.Rights `json:"rights"`
+	Screen          bool        `json:"screen"`
+	TTLSec          int         `json:"ttl_sec"`
+	ClaimTTLSec     int         `json:"claim_ttl_sec,omitempty"`
+	Broker          string      `json:"broker,omitempty"`
+	LeaseID         string      `json:"lease_id,omitempty"`
+	Fence           uint64      `json:"fence,omitempty"`
+	AttachedLeaseID string      `json:"attached_lease_id,omitempty"`
+	StopArgv        []string    `json:"stop_argv,omitempty"`
 }
 
 type lendOfferPlan struct {
-	stateDir  string
-	cfg       lend.Config
-	adbPort   string
-	broker    string
-	selector  lend.OfferSelector
-	rights    lend.Rights
-	screen    bool
-	ttl       time.Duration
-	window    time.Duration
-	transport lend.TransportMode
-	stun      bool
-	stunURI   string
+	stateDir    string
+	cfg         lend.Config
+	adbPort     string
+	broker      string
+	selector    lend.OfferSelector
+	attachLease *lend.AttachLeaseTarget
+	rights      lend.Rights
+	screen      bool
+	ttl         time.Duration
+	window      time.Duration
+	transport   lend.TransportMode
+	stun        bool
+	stunURI     string
 }
 
 // planLendOffer validates every flag and the owner config with zero I/O
@@ -112,6 +118,25 @@ func planLendOffer(env *registry.Env, in registry.Input) (lendOfferPlan, error) 
 		return pl, usage("--no-screen is only valid with --rights info")
 	}
 	pl.screen = !noScreen
+	leaseID := in.Str("lease")
+	ownerFlag := in.Str("owner")
+	if ownerFlag != "" && leaseID == "" {
+		return pl, usage("--owner is only valid with --lease")
+	}
+	if leaseID != "" {
+		if noScreen || (pl.rights != lend.RightsView && pl.rights != lend.RightsInteract) {
+			return pl, usage("--lease watch-along supports only --rights view or --rights interact")
+		}
+		mgr, _, err := managerFor(env)
+		if err != nil {
+			return pl, err
+		}
+		owner, _, err := slot.ResolveOwnerAndPID(ownerFlag, nil, env.Getenv, mgr.Proc)
+		if err != nil {
+			return pl, err
+		}
+		pl.attachLease = &lend.AttachLeaseTarget{LeaseID: leaseID, Owner: owner}
+	}
 	switch p := in.Str("platform"); p {
 	case "", tunnel.PlatformAndroid, tunnel.PlatformIOS:
 		pl.selector.Platform = lend.PlatformFilter(p)
@@ -203,6 +228,7 @@ func (pl lendOfferPlan) workerConfig(env *registry.Env) (lend.OfferWorkerConfig,
 		Rights:        pl.rights,
 		RequireScreen: pl.screen,
 		TTL:           pl.ttl,
+		AttachLease:   pl.attachLease,
 	}, nil
 }
 
@@ -220,6 +246,19 @@ func runLendOffer(env *registry.Env, in registry.Input) (registry.Result, error)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		if pl.attachLease != nil {
+			d, effWin, effTTL, err := lend.PreviewWatchOfferDevice(ctx, oc.WorkerConfig, *pl.attachLease, pl.selector, pl.rights, pl.screen, pl.window, pl.ttl)
+			if err != nil {
+				return registry.Result{}, err
+			}
+			return ok(lendOfferOutput{
+				DryRun: true, Platform: d.EffectivePlatform(), DeviceKind: d.EffectiveDeviceKind(),
+				DeviceID: lend.RedactedDeviceID(d.EffectivePlatform(), d.Serial), DeviceName: sanitize.Strip(d.DisplayName()),
+				Rights: pl.rights, Screen: pl.screen, TTLSec: int(effTTL / time.Second),
+				ClaimTTLSec: int(effWin / time.Second), Broker: pl.broker,
+				AttachedLeaseID: pl.attachLease.LeaseID,
+			})
+		}
 		d, err := lend.PreviewOfferDevice(ctx, oc.WorkerConfig, pl.selector, pl.rights, pl.screen)
 		if err != nil {
 			return registry.Result{}, err
@@ -234,8 +273,14 @@ func runLendOffer(env *registry.Env, in registry.Input) (registry.Result, error)
 
 	if svc.detach == nil {
 		// Launcher: everything that needs the device or the broker runs in
-		// the detached worker; print its output once it is ready.
-		raw, publish, err := spawnDetached(env, env.Args, nil, detachStartupBound)
+		// the detached worker; print its output once it is ready. Forward the
+		// resolved local-lease owner when --lease is used so Setsid in the
+		// detached child preserves exact principal matching.
+		childArgs := append([]string(nil), env.Args...)
+		if pl.attachLease != nil && !in.Given("owner") {
+			childArgs = append(childArgs, "--owner", pl.attachLease.Owner)
+		}
+		raw, publish, err := spawnDetached(env, childArgs, nil, detachStartupBound)
 		if err != nil {
 			return registry.Result{}, err
 		}
@@ -259,7 +304,8 @@ func runLendOffer(env *registry.Env, in registry.Input) (registry.Result, error)
 			ClaimURL: r.ClaimURL, ClaimExpiresAt: r.ClaimExpiresAt.UTC().Format(time.RFC3339),
 			Platform: r.Platform, DeviceKind: r.DeviceKind, DeviceID: r.DeviceID, DeviceName: sanitize.Strip(r.Model),
 			Rights: r.Rights, Screen: r.RequireScreen, TTLSec: r.TTLSec, LeaseID: r.LeaseID, Fence: r.Fence,
-			StopArgv: []string{env.Program, "lend", "stop", "--lease", r.LeaseID, "--fence", strconv.FormatUint(r.Fence, 10)},
+			AttachedLeaseID: r.AttachedLeaseID,
+			StopArgv:        []string{env.Program, "lend", "stop", "--lease", r.LeaseID, "--fence", strconv.FormatUint(r.Fence, 10)},
 		})
 	})
 	if err != nil {
@@ -275,6 +321,9 @@ func textLendOffer(d any) string {
 		screen = "no screen"
 	}
 	terms := fmt.Sprintf("%s %s %s (%s), %s rights, %s, lease %ds", o.Platform, o.DeviceKind, o.DeviceID, o.DeviceName, o.Rights, screen, o.TTLSec)
+	if o.AttachedLeaseID != "" {
+		terms += ", attached_lease=" + o.AttachedLeaseID
+	}
 	if o.DryRun {
 		return fmt.Sprintf("Would offer: %s\nClaim window: %ds via %s\n(dry run: nothing reserved, spawned, or dialed)\n", terms, o.ClaimTTLSec, o.Broker)
 	}

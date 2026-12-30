@@ -279,7 +279,7 @@ type ControlStarter func(stateDir, leaseID string, fence uint64, onRevoke func(r
 // (lease_id, fence) generation is still active. Runs off the activation and
 // terminal supervisor path so pool.lock contention never delays OnGrantActivated
 // or the Stop/teardown path.
-func recordActiveLendFallback(ctx context.Context, cfg WorkerConfig, serial, leaseID string, fence uint64, fallback tunnel.FallbackReason) {
+func recordActiveLendFallback(ctx context.Context, cfg WorkerConfig, serial, leaseID string, fence uint64, attachedWatch bool, fallback tunnel.FallbackReason) {
 	if cfg.StateDir == "" || serial == "" || leaseID == "" || !fallback.Valid() || fallback == "" {
 		return
 	}
@@ -288,6 +288,15 @@ func recordActiveLendFallback(ctx context.Context, cfg WorkerConfig, serial, lea
 		return
 	}
 	defer h.Release()
+	if attachedWatch {
+		wrec, ok, err := store.ReadWatchRaw(cfg.StateDir, serial)
+		if err != nil || !ok || wrec.LeaseID != leaseID || wrec.Fence != fence || wrec.Lend == nil {
+			return
+		}
+		wrec.Lend.FallbackReason = string(fallback)
+		_ = store.WriteWatchAtomic(cfg.StateDir, serial, wrec)
+		return
+	}
 	rec, ok, err := store.ReadLeaseRaw(cfg.StateDir, serial)
 	if err != nil || !ok || rec.LeaseID != leaseID || rec.Fence != fence || rec.Lend == nil {
 		return
@@ -570,6 +579,10 @@ type reservedGrant struct {
 	model          string
 	transportID    uint64
 	deviceProps    map[string]string
+	attachedWatch  bool
+	parentLeaseID  string
+	parentFence    uint64
+	parentOwner    string
 }
 
 type termSignal struct {
@@ -1115,13 +1128,16 @@ func serveGrantedHostSession(
 	if err != nil {
 		if envelope.As(err).Code == envelope.CodeCleanupPending {
 			parkErr := markLendWDACleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, envelope.As(err).Message, cfg.now(), cfg.poolLockTimeout())
+			if parkErr == nil && granted.attachedWatch {
+				_ = releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, true, cfg.poolLockTimeout())
+			}
 			_ = ctlSrv.Close()
 			if parkErr != nil {
 				return WorkerResult{}, envelope.New(envelope.CodeCleanupPending, "%s (mark cleanup_pending failed: %v)", envelope.As(err).Message, parkErr)
 			}
 			return WorkerResult{}, err
 		}
-		relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout())
+		relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, granted.attachedWatch, cfg.poolLockTimeout())
 		_ = ctlSrv.Close()
 		if relErr != nil {
 			return WorkerResult{}, envelope.New(envelope.As(err).Code, "%s (pool release failed: %v)", envelope.As(err).Message, relErr)
@@ -1382,7 +1398,7 @@ func serveGrantedHostSession(
 				fallbackPersistWG.Add(1)
 				go func() {
 					defer fallbackPersistWG.Done()
-					recordActiveLendFallback(fallbackPersistCtx, cfg, tk.Serial, tk.LeaseID, tk.Fence, dialFallback)
+					recordActiveLendFallback(fallbackPersistCtx, cfg, tk.Serial, tk.LeaseID, tk.Fence, granted.attachedWatch, dialFallback)
 				}()
 			}
 
@@ -1516,14 +1532,19 @@ func serveGrantedHostSession(
 	if bridge.CleanupPending() {
 		lgate.settleReuse(envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending: device cleanup could not be verified", RedactedDeviceID(tk.Platform, tk.Serial)))
 		type wdaOnlyCleanup interface{ WDACleanupPendingOnly() bool }
+		var parkErr error
 		if wc, ok := bridge.(wdaOnlyCleanup); ok && wc.WDACleanupPendingOnly() {
-			recordCleanupErr(markLendWDACleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "WDA runner cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
+			parkErr = markLendWDACleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "WDA runner cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout())
 		} else {
-			recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "device cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
+			parkErr = markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "device cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout())
+		}
+		recordCleanupErr(parkErr)
+		if parkErr == nil && granted.attachedWatch {
+			_ = releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, true, cfg.poolLockTimeout())
 		}
 	} else {
 		lgate.settleReuse(nil)
-		recordCleanupErr(releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout()))
+		recordCleanupErr(releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, granted.attachedWatch, cfg.poolLockTimeout()))
 	}
 
 	endedAt := cfg.now().UTC()
@@ -1673,7 +1694,7 @@ func appendSessionAudit(cfg WorkerConfig, event, hostID, approver, executor, cal
 
 //go:noinline
 func rollbackReservedSlot(cfg WorkerConfig, serial string, resSlot reservedGrant, callerFP, executor, hostID, approver, event string, profile tunnel.Profile, reason string) error {
-	relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, serial, resSlot.leaseID, resSlot.fence, cfg.poolLockTimeout())
+	relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, serial, resSlot.leaseID, resSlot.fence, resSlot.attachedWatch, cfg.poolLockTimeout())
 	if resSlot.ctlSrv != nil {
 		_ = resSlot.ctlSrv.Close()
 	}
@@ -1902,6 +1923,11 @@ func FilterAndAnnotateDevicesForFilter(
 	if err != nil {
 		return nil, err
 	}
+	watches, err := store.ReadAndReapWatches(stateDir, live, now, pidAlive, false)
+	if err != nil {
+		return nil, err
+	}
+	mutexLive := mergeLiveWithWatches(live, watches)
 	effCleanup, err := store.ReadEffectiveCleanupPending(stateDir, now, pidAlive)
 	if err != nil {
 		return nil, err
@@ -1940,7 +1966,7 @@ func FilterAndAnnotateDevicesForFilter(
 		} else if cur, busy := live[d.Serial]; busy {
 			d.Busy = true
 			d.BusyReason = fmt.Sprintf("leased by %s (%s)", cur.Owner, cur.LeaseID)
-		} else if blocked, _ := CheckVirtualDeviceMutex(d.Serial, d.DeviceKind, live, effCleanup, expScoped); blocked {
+		} else if blocked, _ := CheckVirtualDeviceMutex(d.Serial, d.DeviceKind, mutexLive, effCleanup, expScoped); blocked {
 			d.Busy = true
 			d.BusyReason = DenyReasonVirtualDeviceExclusive
 		}
@@ -1998,6 +2024,11 @@ func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, er
 	if err != nil {
 		return reservedGrant{}, err
 	}
+	watches, err := store.ReadAndReapWatches(r.stateDir, live, now, r.pidAlive, false)
+	if err != nil {
+		return reservedGrant{}, err
+	}
+	mutexLive := mergeLiveWithWatches(live, watches)
 	effCleanup, err := store.ReadEffectiveCleanupPending(r.stateDir, now, r.pidAlive)
 	if err != nil {
 		return reservedGrant{}, err
@@ -2024,7 +2055,7 @@ func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, er
 	}
 	// Early symmetric virtual-device mutex check BEFORE discovery or fence bump
 	// (catches M1 unconditionally and M2 whenever target kind is already known).
-	if blocked, _ := CheckVirtualDeviceMutex(r.serial, r.expectedDeviceKind, live, effCleanup, expScoped); blocked {
+	if blocked, _ := CheckVirtualDeviceMutex(r.serial, r.expectedDeviceKind, mutexLive, effCleanup, expScoped); blocked {
 		return reservedGrant{}, VirtualMutexError()
 	}
 
@@ -2089,7 +2120,7 @@ func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, er
 
 	// Full symmetric virtual-device mutex check with freshly verified kind
 	// BEFORE bumping the fence (v1.0.0 spec §3).
-	if blocked, _ := CheckVirtualDeviceMutex(r.serial, kind, live, effCleanup, expScoped); blocked {
+	if blocked, _ := CheckVirtualDeviceMutex(r.serial, kind, mutexLive, effCleanup, expScoped); blocked {
 		return reservedGrant{}, VirtualMutexError()
 	}
 
@@ -2260,10 +2291,10 @@ func verifyDeviceIdentity(chosen *DeviceOption, plat, kind string, want deviceId
 	return observedTID, nil
 }
 
-func releaseLendSlotInPoolWithRetry(stateDir, serial, leaseID string, fence uint64, lockTimeout time.Duration) error {
+func releaseLendSlotInPoolWithRetry(stateDir, serial, leaseID string, fence uint64, attachedWatch bool, lockTimeout time.Duration) error {
 	var lastErr error
 	for attempt := 0; attempt < poolReleaseRetryAttempts; attempt++ {
-		err := releaseLendSlotInPool(stateDir, serial, leaseID, fence, lockTimeout)
+		err := releaseLendSlotInPool(stateDir, serial, leaseID, fence, attachedWatch, lockTimeout)
 		if err == nil {
 			return nil
 		}
@@ -2278,12 +2309,23 @@ func releaseLendSlotInPoolWithRetry(stateDir, serial, leaseID string, fence uint
 	return lastErr
 }
 
-func releaseLendSlotInPool(stateDir, serial, leaseID string, fence uint64, lockTimeout time.Duration) error {
+func releaseLendSlotInPool(stateDir, serial, leaseID string, fence uint64, attachedWatch bool, lockTimeout time.Duration) error {
 	h, err := lock.Acquire(context.Background(), stateDir, lockTimeout)
 	if err != nil {
 		return err
 	}
 	defer h.Release()
+
+	if attachedWatch {
+		wrec, ok, err := store.ReadWatchRaw(stateDir, serial)
+		if err != nil || !ok {
+			return err
+		}
+		if wrec.LeaseID != leaseID || wrec.Fence != fence {
+			return nil
+		}
+		return store.DeleteWatch(stateDir, serial)
+	}
 
 	rec, ok, err := store.ReadLeaseRaw(stateDir, serial)
 	if err != nil || !ok {

@@ -732,6 +732,10 @@ func ReadAndReapLeases(stateDir string, now time.Time, pidAlive func(int) bool, 
 		}
 	}
 
+	if _, err := readAndReapWatchesInto(stateDir, live, now, pidAlive, mutate, liveIDs); err != nil {
+		return nil, err
+	}
+
 	if mutate {
 		for _, dirName := range ownedSocketDirs {
 			if !liveIDs[dirName] {
@@ -773,6 +777,31 @@ func ReadExpiredLiveScopedLeases(stateDir string, now time.Time, pidAlive func(i
 		}
 		if rec.Scoped && IsLeaseExpired(rec, now) && IsLeasePIDAlive(rec, pidAlive) {
 			out = append(out, rec)
+		}
+	}
+	// Also surface expired or parent-orphaned watch-alongs whose worker PID is
+	// still alive so callers run their synchronous revocation barrier before
+	// reusing the slot.
+	wdir := WatchesDir(stateDir)
+	if wEntries, werr := os.ReadDir(wdir); werr == nil {
+		sort.Slice(wEntries, func(i, j int) bool { return wEntries[i].Name() < wEntries[j].Name() })
+		for _, e := range wEntries {
+			name := e.Name()
+			if e.Type()&os.ModeSymlink != 0 || e.IsDir() || !strings.HasSuffix(name, ".json") {
+				continue
+			}
+			serial := strings.TrimSuffix(name, ".json")
+			if sanitize.Check(sanitize.ID, serial) != "" {
+				continue
+			}
+			wrec, ok, err := ReadWatchRaw(stateDir, serial)
+			if err != nil || !ok {
+				continue
+			}
+			parent, hasParent, _ := ReadLeaseRaw(stateDir, serial)
+			if wrec.Scoped && IsLeasePIDAlive(wrec.LeaseRecord, pidAlive) && !IsWatchAlive(wrec, parent, hasParent, now, pidAlive) {
+				out = append(out, wrec.LeaseRecord)
+			}
 		}
 	}
 	return out, nil
@@ -925,10 +954,15 @@ func ReadEffectiveCleanupPending(stateDir string, now time.Time, pidAlive func(i
 		}
 		liveRec, hasLease, _ := ReadLeaseRaw(stateDir, serial)
 		leaseAlive := hasLease && IsLeaseAlive(liveRec, now, pidAlive)
+		liveWatch, hasWatch, _ := ReadWatchRaw(stateDir, serial)
+		watchAlive := hasWatch && IsWatchAlive(liveWatch, liveRec, hasLease, now, pidAlive)
 		var stale []string
 		updatedAt := ""
 		for _, r := range recs {
 			if leaseAlive && r.LeaseID == liveRec.LeaseID && r.Fence == liveRec.Fence {
+				continue
+			}
+			if watchAlive && r.LeaseID == liveWatch.LeaseID && r.Fence == liveWatch.Fence {
 				continue
 			}
 			stale = append(stale, r.SCID)

@@ -1786,8 +1786,9 @@ type activeLendStatus struct {
 	RemainingSec  int64  `json:"remaining_sec"`
 	ControlSocket string `json:"control_socket"`
 	// Phase is offered or active for a `lend offer` lease; empty otherwise.
-	Phase          string                `json:"phase,omitempty"`
-	FallbackReason tunnel.FallbackReason `json:"fallback_reason,omitempty"`
+	Phase           string                `json:"phase,omitempty"`
+	FallbackReason  tunnel.FallbackReason `json:"fallback_reason,omitempty"`
+	AttachedLeaseID string                `json:"attached_lease_id,omitempty"`
 }
 
 type lendStatusOutput struct {
@@ -1796,7 +1797,12 @@ type lendStatusOutput struct {
 	Opened []string            `json:"opened,omitempty"`
 }
 
-func readActiveLendsReadOnly(ctx context.Context, stateDir string, now time.Time, pidAlive func(int) bool) ([]store.LeaseRecord, error) {
+type activeLendRecord struct {
+	store.LeaseRecord
+	AttachedLeaseID string
+}
+
+func readActiveLendsReadOnly(ctx context.Context, stateDir string, now time.Time, pidAlive func(int) bool) ([]activeLendRecord, error) {
 	h, err := lock.AcquireIfExists(ctx, stateDir, lock.DefaultTimeout)
 	if err != nil {
 		return nil, err
@@ -1807,13 +1813,27 @@ func readActiveLendsReadOnly(ctx context.Context, stateDir string, now time.Time
 	if err != nil {
 		return nil, err
 	}
-	var out []store.LeaseRecord
+	watches, err := store.ReadAndReapWatches(stateDir, live, now, pidAlive, false)
+	if err != nil {
+		return nil, err
+	}
+	var out []activeLendRecord
 	for _, rec := range live {
 		if rec.Transport == "lend" {
-			out = append(out, rec)
+			out = append(out, activeLendRecord{LeaseRecord: rec})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Serial < out[j].Serial })
+	for _, w := range watches {
+		if w.Transport == "lend" {
+			out = append(out, activeLendRecord{LeaseRecord: w.LeaseRecord, AttachedLeaseID: w.ParentLeaseID})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Serial != out[j].Serial {
+			return out[i].Serial < out[j].Serial
+		}
+		return out[i].LeaseID < out[j].LeaseID
+	})
 	return out, nil
 }
 
@@ -1851,16 +1871,17 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 		}
 		ctlSock, _ := store.ResolveLeaseControlSocket(stateDir, rec.LeaseID)
 		item := activeLendStatus{
-			LeaseID:       rec.LeaseID,
-			Platform:      rec.Platform,
-			DeviceKind:    rec.Kind,
-			Serial:        lendDeviceID(rec),
-			Fence:         rec.Fence,
-			StartedAt:     rec.CreatedAt,
-			ExpiresAt:     rec.ExpiresAt,
-			TTLSec:        rec.TTLSec,
-			RemainingSec:  rem,
-			ControlSocket: ctlSock,
+			LeaseID:         rec.LeaseID,
+			Platform:        rec.Platform,
+			DeviceKind:      rec.Kind,
+			Serial:          lendDeviceID(rec.LeaseRecord),
+			Fence:           rec.Fence,
+			StartedAt:       rec.CreatedAt,
+			ExpiresAt:       rec.ExpiresAt,
+			TTLSec:          rec.TTLSec,
+			RemainingSec:    rem,
+			ControlSocket:   ctlSock,
+			AttachedLeaseID: rec.AttachedLeaseID,
 		}
 		if rec.Lend != nil {
 			item.Rights = rec.Lend.Rights
@@ -1899,12 +1920,12 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 				} else {
 					failedReopens = append(failedReopens, rerr)
 				}
-				warnings = append(warnings, fmt.Sprintf("reopen %s (%s): %s", lendDeviceID(rec), rec.LeaseID, ae.Message))
+				warnings = append(warnings, fmt.Sprintf("reopen %s (%s): %s", lendDeviceID(rec.LeaseRecord), rec.LeaseID, ae.Message))
 				continue
 			}
 			if oerr := openLendPageURL(ctx, svc.mac, launchURL); oerr != nil {
 				failedReopens = append(failedReopens, oerr)
-				warnings = append(warnings, fmt.Sprintf("open browser for %s (%s): %s", lendDeviceID(rec), rec.LeaseID, envelope.As(oerr).Message))
+				warnings = append(warnings, fmt.Sprintf("open browser for %s (%s): %s", lendDeviceID(rec.LeaseRecord), rec.LeaseID, envelope.As(oerr).Message))
 				continue
 			}
 			opened = append(opened, rec.LeaseID)
@@ -1986,6 +2007,9 @@ func textLendStatus(d any) string {
 		}
 		if a.FallbackReason != "" {
 			phase += "  fallback=" + string(a.FallbackReason)
+		}
+		if a.AttachedLeaseID != "" {
+			phase += "  attached_lease=" + a.AttachedLeaseID
 		}
 		fmt.Fprintf(&b, "  %s  lease=%s  fence=%d  rights=%s  caller_fp=%s  remaining=%ds%s\n",
 			name, a.LeaseID, a.Fence, a.Rights, a.CallerFP, a.RemainingSec, phase)
@@ -2078,7 +2102,7 @@ func runLendStop(env *registry.Env, in registry.Input) (registry.Result, error) 
 			Stopped: false,
 			DryRun:  true,
 			LeaseID: target.LeaseID,
-			Serial:  lendDeviceID(target),
+			Serial:  lendDeviceID(target.LeaseRecord),
 			Fence:   target.Fence,
 			Rights:  rights,
 		})
@@ -2091,17 +2115,24 @@ func runLendStop(env *registry.Env, in registry.Input) (registry.Result, error) 
 	}
 	// Generation-conditioned release ensures the pool file is gone immediately
 	// when `lend stop` returns, without ever touching a newer generation.
-	// Propagate any failure rather than claiming full cleanup (S2-5).
-	if relErr := mgr.ReleaseGeneration(ctx, stateDir, target.Serial, target.LeaseID, target.Fence); relErr != nil {
+	// For a watch-along, delete only watches/<serial>.json so the parent local
+	// lease remains intact.
+	var relErr error
+	if target.AttachedLeaseID != "" {
+		relErr = mgr.ReleaseWatchGeneration(ctx, stateDir, target.Serial, target.LeaseID, target.Fence)
+	} else {
+		relErr = mgr.ReleaseGeneration(ctx, stateDir, target.Serial, target.LeaseID, target.Fence)
+	}
+	if relErr != nil {
 		ae := envelope.As(relErr)
 		return registry.Result{}, envelope.New(
 			ae.Code,
 			"revocation barrier completed for %s (lease %s fence %d), but pool lease cleanup failed: %s",
-			lendDeviceID(target), target.LeaseID, target.Fence, ae.Message,
+			lendDeviceID(target.LeaseRecord), target.LeaseID, target.Fence, ae.Message,
 		).WithDetails(map[string]any{
 			"barrier_completed": true,
 			"pool_released":     false,
-			"serial":            lendDeviceID(target),
+			"serial":            lendDeviceID(target.LeaseRecord),
 			"lease_id":          target.LeaseID,
 			"fence":             target.Fence,
 		})
@@ -2113,35 +2144,35 @@ func runLendStop(env *registry.Env, in registry.Input) (registry.Result, error) 
 		PoolReleased:     true,
 		DryRun:           false,
 		LeaseID:          target.LeaseID,
-		Serial:           lendDeviceID(target),
+		Serial:           lendDeviceID(target.LeaseRecord),
 		Fence:            target.Fence,
 		Rights:           rights,
 	})
 }
 
-func selectLendToStop(program string, path []string, recs []store.LeaseRecord, serialFilter, leaseFilter string, hasFence bool, fenceFilter uint64) (store.LeaseRecord, error) {
+func selectLendToStop(program string, path []string, recs []activeLendRecord, serialFilter, leaseFilter string, hasFence bool, fenceFilter uint64) (activeLendRecord, error) {
 	if serialFilter != "" {
 		for _, rec := range recs {
-			if rec.Serial != serialFilter && lendDeviceID(rec) != serialFilter {
+			if rec.Serial != serialFilter && lendDeviceID(rec.LeaseRecord) != serialFilter {
 				continue
 			}
 			if leaseFilter != "" && rec.LeaseID != leaseFilter {
-				return store.LeaseRecord{}, envelope.New(
+				return activeLendRecord{}, envelope.New(
 					envelope.CodeFenceMismatch,
 					"slot %s is held by newer lend %s (fence %d), not %s",
-					lendDeviceID(rec), rec.LeaseID, rec.Fence, leaseFilter,
+					lendDeviceID(rec.LeaseRecord), rec.LeaseID, rec.Fence, leaseFilter,
 				)
 			}
 			if hasFence && rec.Fence != fenceFilter {
-				return store.LeaseRecord{}, envelope.New(
+				return activeLendRecord{}, envelope.New(
 					envelope.CodeFenceMismatch,
 					"slot %s active lend %s has fence %d, not %d",
-					lendDeviceID(rec), rec.LeaseID, rec.Fence, fenceFilter,
+					lendDeviceID(rec.LeaseRecord), rec.LeaseID, rec.Fence, fenceFilter,
 				)
 			}
 			return rec, nil
 		}
-		return store.LeaseRecord{}, envelope.New(envelope.CodeNotFound, "no active lend on slot %s", serialFilter)
+		return activeLendRecord{}, envelope.New(envelope.CodeNotFound, "no active lend on slot %s", serialFilter)
 	}
 
 	if leaseFilter != "" {
@@ -2150,33 +2181,33 @@ func selectLendToStop(program string, path []string, recs []store.LeaseRecord, s
 				continue
 			}
 			if hasFence && rec.Fence != fenceFilter {
-				return store.LeaseRecord{}, envelope.New(
+				return activeLendRecord{}, envelope.New(
 					envelope.CodeFenceMismatch,
 					"active lend %s on %s has fence %d, not %d",
-					rec.LeaseID, lendDeviceID(rec), rec.Fence, fenceFilter,
+					rec.LeaseID, lendDeviceID(rec.LeaseRecord), rec.Fence, fenceFilter,
 				)
 			}
 			return rec, nil
 		}
 		if len(recs) > 0 && hasFence {
-			return store.LeaseRecord{}, envelope.New(
+			return activeLendRecord{}, envelope.New(
 				envelope.CodeFenceMismatch,
 				"lease %s (fence %d) is no longer active",
 				leaseFilter, fenceFilter,
 			)
 		}
-		return store.LeaseRecord{}, envelope.New(envelope.CodeNotFound, "no active lend with lease_id %s", leaseFilter)
+		return activeLendRecord{}, envelope.New(envelope.CodeNotFound, "no active lend with lease_id %s", leaseFilter)
 	}
 
 	if len(recs) == 0 {
-		return store.LeaseRecord{}, envelope.New(envelope.CodeNotFound, "no active click-to-lend sessions")
+		return activeLendRecord{}, envelope.New(envelope.CodeNotFound, "no active click-to-lend sessions")
 	}
 	if len(recs) > 1 {
 		serials := make([]string, 0, len(recs))
 		for _, rec := range recs {
-			serials = append(serials, lendDeviceID(rec))
+			serials = append(serials, lendDeviceID(rec.LeaseRecord))
 		}
-		return store.LeaseRecord{}, registry.UsageFor(
+		return activeLendRecord{}, registry.UsageFor(
 			program, path,
 			"%d active lends (%s); specify one: %s lend stop <slot>",
 			len(recs), strings.Join(serials, ", "), program,
@@ -2184,10 +2215,10 @@ func selectLendToStop(program string, path []string, recs []store.LeaseRecord, s
 	}
 	rec := recs[0]
 	if hasFence && rec.Fence != fenceFilter {
-		return store.LeaseRecord{}, envelope.New(
+		return activeLendRecord{}, envelope.New(
 			envelope.CodeFenceMismatch,
 			"active lend %s on %s has fence %d, not %d",
-			rec.LeaseID, lendDeviceID(rec), rec.Fence, fenceFilter,
+			rec.LeaseID, lendDeviceID(rec.LeaseRecord), rec.Fence, fenceFilter,
 		)
 	}
 	return rec, nil
