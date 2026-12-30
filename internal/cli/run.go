@@ -235,7 +235,10 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		return envelope.Write(p.Streams, format, r, render)
 	}
 	ensureNextAction := func(e *envelope.Error, verb *registry.Verb, group string) *envelope.Error {
-		if e != nil && e.NextAction == "" {
+		if e == nil || e.HasExplicitNextAction() {
+			return e
+		}
+		if e.NextAction == "" || e.NextAction == registry.DefaultProgram+" --help" {
 			switch {
 			case verb != nil:
 				e.WithNextAction(program + " " + strings.Join(verb.Path, " ") + " --help")
@@ -243,6 +246,12 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 				e.WithNextAction(program + " " + group + " --help")
 			default:
 				e.WithNextAction(program + " --help")
+			}
+			return e
+		}
+		if program != registry.DefaultProgram {
+			if rest, ok := strings.CutPrefix(e.NextAction, registry.DefaultProgram+" "); ok {
+				e.WithNextAction(program + " " + rest)
 			}
 		}
 		return e

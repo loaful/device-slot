@@ -825,7 +825,7 @@ func (m *Manager) tryAcquireOnce(
 	}
 	if opts.Serial != "" {
 		if cp, parked := cleanupPending[opts.Serial]; parked {
-			return LeaseResult{}, false, cleanupPendingError(env.prog(), opts.Serial, cp.Detail)
+			return LeaseResult{}, false, cleanupPendingError(env.prog(), env.StateDir, opts.Serial, cp.Detail)
 		}
 		if rec, blocked := blockedScoped[opts.Serial]; blocked {
 			return LeaseResult{}, false, envelope.New(
@@ -862,7 +862,7 @@ func (m *Manager) tryAcquireOnce(
 			// Never re-enter or extend a live lease whose slot is already parked
 			// as cleanup_pending (S6).
 			if cp, parked := cleanupPending[heldSerial]; parked {
-				return LeaseResult{}, false, cleanupPendingError(env.prog(), heldSerial, cp.Detail)
+				return LeaseResult{}, false, cleanupPendingError(env.prog(), env.StateDir, heldSerial, cp.Detail)
 			}
 			// Scoped one-shot leases (`exec --scoped`, `devtools`) bind an
 			// immutable host bridge PID and deadline; refuse ordinary `lease`
@@ -1016,7 +1016,7 @@ func (m *Manager) tryAcquireOnce(
 			).WithNextAction(env.prog() + " ls")
 		}
 		if leasedMatches == 0 && len(parkedMatches) > 0 {
-			return LeaseResult{}, false, cleanupPendingError(env.prog(), parkedMatches[0].Slot, parkedMatches[0].Detail)
+			return LeaseResult{}, false, cleanupPendingError(env.prog(), env.StateDir, parkedMatches[0].Slot, parkedMatches[0].Detail)
 		}
 		return LeaseResult{}, false, nil
 	}
@@ -1279,7 +1279,7 @@ func (m *Manager) Takeover(ctx context.Context, env RuntimeEnv, opts TakeoverOpt
 	}
 	if !exists {
 		if cp, parked := cleanupPending[spec.Serial]; parked {
-			return LeaseResult{}, cleanupPendingError(env.prog(), spec.Serial, cp.Detail)
+			return LeaseResult{}, cleanupPendingError(env.prog(), env.StateDir, spec.Serial, cp.Detail)
 		}
 		return LeaseResult{}, envelope.New(
 			envelope.CodeSuperseded,
@@ -1323,7 +1323,7 @@ func (m *Manager) Takeover(ctx context.Context, env RuntimeEnv, opts TakeoverOpt
 	}
 
 	if cp, parked := cleanupPending[spec.Serial]; parked {
-		return LeaseResult{}, cleanupPendingError(env.prog(), spec.Serial, cp.Detail)
+		return LeaseResult{}, cleanupPendingError(env.prog(), env.StateDir, spec.Serial, cp.Detail)
 	}
 
 	ttlSec, newExp, newExpISO := computeLeaseExpiry(now, opts.TTL)
@@ -1412,7 +1412,7 @@ func (m *Manager) Takeover(ctx context.Context, env RuntimeEnv, opts TakeoverOpt
 			return LeaseResult{}, perr
 		}
 		if cp, parked := curParked[spec.Serial]; parked {
-			return LeaseResult{}, cleanupPendingError(env.prog(), spec.Serial, cp.Detail)
+			return LeaseResult{}, cleanupPendingError(env.prog(), env.StateDir, spec.Serial, cp.Detail)
 		}
 		now = m.now()
 		ttlSec, newExp, newExpISO = computeLeaseExpiry(now, opts.TTL)
@@ -1613,7 +1613,7 @@ func (m *Manager) Renew(ctx context.Context, env RuntimeEnv, opts RenewOptions) 
 		return RenewResult{}, err
 	}
 	if cp, parked := cleanupPending[chosen.Serial]; parked {
-		return RenewResult{}, cleanupPendingError(env.prog(), chosen.Serial, cp.Detail)
+		return RenewResult{}, cleanupPendingError(env.prog(), env.StateDir, chosen.Serial, cp.Detail)
 	}
 	// Scoped one-shot leases (`exec --scoped`, `devtools`) enforce a fixed
 	// startup deadline inside their live HostBridge; refuse renewal rather than
@@ -1698,7 +1698,8 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 				envelope.CodeGuardRefused,
 				"--force release is refused inside an agent session (%s is set)",
 				strings.Join(set, ", "),
-			).WithNextAction(env.prog() + " ls").
+			).WithHint("agent sessions refuse destructive --force release; wait for release or run interactively outside the agent harness").
+				WithNextAction(env.prog() + " ls").
 				WithDetails(map[string]any{
 					"reason":      "agent_session",
 					"session_env": set,
@@ -2035,15 +2036,20 @@ func (m *Manager) parkFailedSimulatorShutdownLocked(program, stateDir, serial, d
 	if program == "" {
 		program = "device-slot"
 	}
+	cleanupPath := store.CleanupPendingFile(stateDir, serial)
+	auditPath := store.AuditLogPath(stateDir)
 	return envelope.New(
 		envelope.CodeCleanupPending,
 		"simulator %s shutdown failed; slot parked as cleanup_pending: %v",
 		serial, shutErr,
-	).WithNextAction(fmt.Sprintf("%s unpark %s", program, serial)).
+	).WithHint(fmt.Sprintf("inspect %s and %s, shut down the simulator if still running, then run `%s unpark %s`", cleanupPath, auditPath, program, serial)).
+		WithNextAction(fmt.Sprintf("%s unpark %s", program, serial)).
 		WithDetails(map[string]any{
-			"serial":   serial,
-			"platform": string(PlatformIOS),
-			"kind":     string(KindSimulator),
+			"serial":               serial,
+			"platform":             string(PlatformIOS),
+			"kind":                 string(KindSimulator),
+			"cleanup_pending_path": cleanupPath,
+			"audit_log_path":       auditPath,
 		})
 }
 
@@ -2567,15 +2573,30 @@ func checkLocalProfile(program string, p Profile) error {
 	return nil
 }
 
-func cleanupPendingError(program, serial, detail string) error {
+func cleanupPendingError(program, stateDir, serial, detail string) error {
+	if program == "" {
+		program = "device-slot"
+	}
+	cleanupPath := store.CleanupPendingFile(stateDir, serial)
+	auditPath := store.AuditLogPath(stateDir)
+	details := map[string]any{
+		"serial": serial,
+		"detail": detail,
+	}
+	hint := fmt.Sprintf("inspect %s and %s, verify device cleanup, then run `%s unpark %s`", cleanupPath, auditPath, program, serial)
+	if stateDir != "" {
+		details["cleanup_pending_path"] = cleanupPath
+		details["audit_log_path"] = auditPath
+	} else {
+		hint = fmt.Sprintf("inspect <stateDir>/cleanup_pending/%s.json and <stateDir>/audit.jsonl, then run `%s unpark %s`", serial, program, serial)
+	}
 	return envelope.New(
 		envelope.CodeCleanupPending,
 		"slot %s is parked as cleanup_pending (%s)",
 		serial, detail,
-	).WithDetails(map[string]any{
-		"serial": serial,
-		"detail": detail,
-	}).WithNextAction(program + " doctor")
+	).WithHint(hint).
+		WithDetails(details).
+		WithNextAction(program + " unpark " + serial)
 }
 
 func dirExists(path string) bool {

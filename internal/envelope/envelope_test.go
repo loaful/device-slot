@@ -31,8 +31,25 @@ func TestExitCodeMapIntegrity(t *testing.T) {
 		if row.Description == "" {
 			t.Errorf("code %q has empty description", row.Code)
 		}
+		if row.Hint == "" {
+			t.Errorf("code %q has empty default hint", row.Code)
+		}
+		if row.NextAction == "" {
+			t.Errorf("code %q has empty default next_action", row.Code)
+		}
 		if got := ExitCode(row.Code); got != row.Exit {
 			t.Errorf("ExitCode(%q) = %d, want %d", row.Code, got, row.Exit)
+		}
+		built := New(row.Code, "sample failure")
+		if built.Hint != row.Hint || built.NextAction != row.NextAction || built.Retryable != row.Retryable {
+			t.Errorf("New(%q) defaults = (%q, %q, %v), want (%q, %q, %v)",
+				row.Code, built.Hint, built.NextAction, built.Retryable, row.Hint, row.NextAction, row.Retryable)
+		}
+		if built.HasExplicitNextAction() {
+			t.Errorf("New(%q) unexpectedly marked default next_action explicit", row.Code)
+		}
+		if summary, ok := CodeMap()[row.Code]; !ok || summary.Hint != row.Hint || summary.NextAction != row.NextAction {
+			t.Errorf("CodeMap()[%q] = %+v, want hint=%q next_action=%q", row.Code, summary, row.Hint, row.NextAction)
 		}
 	}
 	// Every spec §9 error code must exist.
@@ -132,12 +149,16 @@ func TestWriteJSONAndTextStreams(t *testing.T) {
 
 func TestAsWrapsUntypedErrors(t *testing.T) {
 	e := As(errors.New("plain error"))
-	if e.Code != CodeInternal || e.ExitStatus() != 1 {
-		t.Fatalf("got %+v, want internal/1", e)
+	if e.Code != CodeInternal || e.ExitStatus() != 1 || e.Hint == "" || e.NextAction == "" || e.Retryable {
+		t.Fatalf("got %+v, want internal/1 with default hint and next_action", e)
 	}
 	typed := New(CodeSuperseded, "gone")
 	if As(typed) != typed {
 		t.Fatalf("typed error was not preserved")
+	}
+	typed.WithNextAction("device-slot ls")
+	if !typed.HasExplicitNextAction() {
+		t.Fatalf("WithNextAction did not mark next_action explicit")
 	}
 }
 

@@ -494,7 +494,7 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 		_ = bridge.Revoke(envelope.CodeLeaseExpired)
 		preserve := envelope.As(err).Code == envelope.CodeCleanupPending || bridge.CleanupPending()
 		releaseLease(preserve)
-		return nil, screenServeInfo{}, nil, err
+		return nil, screenServeInfo{}, nil, enrichScreenCleanupDiagHint(err, rt.StateDir, leaseRes.Serial)
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -693,7 +693,7 @@ func startLocalIOSScreenSession(
 			}
 		}
 		releaseLease(preserve)
-		return nil, screenServeInfo{}, nil, err
+		return nil, screenServeInfo{}, nil, enrichScreenCleanupDiagHint(err, rt.StateDir, leaseRes.Serial)
 	}
 
 	parkIfUnconfirmed := func(cleanErr error) bool {

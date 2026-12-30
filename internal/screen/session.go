@@ -141,10 +141,13 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		if s != nil {
 			s.abort(err)
 		}
+		if cfg.Bridge != nil {
+			err = withScreenDiagHint(err, cfg.StateDir, cfg.Bridge.LeaseInfo().Serial)
+		}
 		return nil, err
 	}
 	if err := s.connect(ctx); err != nil {
-		return nil, err
+		return nil, withScreenDiagHint(err, cfg.StateDir, s.meta.Serial)
 	}
 	return s, nil
 }
@@ -163,7 +166,10 @@ func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		return nil, err
 	}
 	if cfg.Bridge.CleanupPending() {
-		return nil, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", cfg.Bridge.LeaseInfo().Serial)
+		return nil, withScreenDiagHint(
+			envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", cfg.Bridge.LeaseInfo().Serial),
+			cfg.StateDir, cfg.Bridge.LeaseInfo().Serial,
+		)
 	}
 	meta := cfg.Bridge.LeaseInfo()
 
@@ -175,7 +181,10 @@ func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 			return nil, err
 		}
 		if rec, parked := markers[meta.Serial]; parked {
-			return nil, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending (%s)", meta.Serial, rec.Detail)
+			return nil, withScreenDiagHint(
+				envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending (%s)", meta.Serial, rec.Detail),
+				cfg.StateDir, meta.Serial,
+			)
 		}
 		existingJournals, err := store.ReadScreenJournalsForSerial(cfg.StateDir, meta.Serial)
 		if err != nil {
@@ -189,11 +198,11 @@ func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 			}
 		}
 		if stale > 0 {
-			return nil, envelope.New(
+			return nil, withScreenDiagHint(envelope.New(
 				envelope.CodeCleanupPending,
 				"slot %s has %d unreconciled screen journal(s); reconcile or unpark before starting a new screen session",
 				meta.Serial, stale,
-			)
+			), cfg.StateDir, meta.Serial)
 		}
 	}
 

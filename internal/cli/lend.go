@@ -1600,6 +1600,10 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 				}
 				if info.FallbackReason != "" {
 					ev["fallback_reason"] = info.FallbackReason
+					if w := fallbackDiagnosticWarning(info.FallbackReason); w != "" {
+						ev["hint"] = w
+						ev["warnings"] = []string{w}
+					}
 				}
 				if info.OwnerAttribution != nil {
 					ev["owner_attribution"] = info.OwnerAttribution
@@ -1611,6 +1615,9 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 				fmt.Fprintf(env.Streams.Err, "Lend active: %s (%s) lease=%s fence=%d rights=%s until %s (Ctrl-C or `%s lend stop %s` to stop)\n",
 					sanitize.Strip(info.Model), info.Serial, info.LeaseID, info.Fence, info.Rights,
 					info.ExpiresAt.Local().Format("15:04:05"), env.Program, info.Serial)
+				if w := fallbackDiagnosticWarning(info.FallbackReason); w != "" {
+					fmt.Fprintf(env.Streams.Err, "warning: %s\n", w)
+				}
 			}
 		}
 	}
@@ -1779,7 +1786,8 @@ type activeLendStatus struct {
 	RemainingSec  int64  `json:"remaining_sec"`
 	ControlSocket string `json:"control_socket"`
 	// Phase is offered or active for a `lend offer` lease; empty otherwise.
-	Phase string `json:"phase,omitempty"`
+	Phase          string                `json:"phase,omitempty"`
+	FallbackReason tunnel.FallbackReason `json:"fallback_reason,omitempty"`
 }
 
 type lendStatusOutput struct {
@@ -1860,6 +1868,9 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 			item.Broker = rec.Lend.Broker
 			item.Model = rec.Lend.Model
 			item.Phase = rec.Lend.Phase
+			if fb := tunnel.FallbackReason(rec.Lend.FallbackReason); fb.Valid() {
+				item.FallbackReason = fb
+			}
 		}
 		active = append(active, item)
 	}
@@ -1873,7 +1884,7 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 
 	var (
 		opened        []string
-		warnings      []string
+		warnings      = lendStatusFallbackWarnings(active, recent)
 		headlessCount int
 		failedReopens []error
 	)
@@ -1933,6 +1944,7 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 			Active: active,
 			Recent: recent,
 		},
+		Warnings: warnings,
 	}, nil
 }
 
@@ -1971,6 +1983,9 @@ func textLendStatus(d any) string {
 		phase := ""
 		if a.Phase != "" {
 			phase = "  phase=" + a.Phase
+		}
+		if a.FallbackReason != "" {
+			phase += "  fallback=" + string(a.FallbackReason)
 		}
 		fmt.Fprintf(&b, "  %s  lease=%s  fence=%d  rights=%s  caller_fp=%s  remaining=%ds%s\n",
 			name, a.LeaseID, a.Fence, a.Rights, a.CallerFP, a.RemainingSec, phase)

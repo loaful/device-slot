@@ -476,7 +476,17 @@ func (b *HostBridge) markCleanupPending(detail string) error {
 		envelope.CodeCleanupPending,
 		"reverse cleanup unconfirmed on %s (%s); slot parked as cleanup_pending",
 		b.cfg.Meta.Serial, detail,
-	).WithDetails(details)
+	)
+	if b.cfg.RevSocketRoot != "" && filepath.Base(b.cfg.RevSocketRoot) == "rev" {
+		stateDir := filepath.Dir(b.cfg.RevSocketRoot)
+		cleanupPath := filepath.Join(stateDir, "cleanup_pending", b.cfg.Meta.Serial+".json")
+		auditPath := filepath.Join(stateDir, "audit.jsonl")
+		details["cleanup_pending_path"] = cleanupPath
+		details["audit_log_path"] = auditPath
+		err.WithHint(fmt.Sprintf("inspect %s and %s, verify reverse rules are cleared, then run `device-slot unpark %s`", cleanupPath, auditPath, b.cfg.Meta.Serial))
+		err.WithNextAction("device-slot unpark " + b.cfg.Meta.Serial)
+	}
+	err.WithDetails(details)
 	b.ioMu.Lock()
 	b.cleanupPend = true
 	if b.cleanupErr == nil {
