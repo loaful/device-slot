@@ -1787,7 +1787,6 @@ type activeLendStatus struct {
 	ControlSocket string `json:"control_socket"`
 	// Phase is offered or active for a `lend offer` lease; empty otherwise.
 	Phase          string                `json:"phase,omitempty"`
-	Path           string                `json:"path,omitempty"`
 	FallbackReason tunnel.FallbackReason `json:"fallback_reason,omitempty"`
 }
 
@@ -1869,7 +1868,6 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 			item.Broker = rec.Lend.Broker
 			item.Model = rec.Lend.Model
 			item.Phase = rec.Lend.Phase
-			item.Path = rec.Lend.Path
 			if fb := tunnel.FallbackReason(rec.Lend.FallbackReason); fb.Valid() {
 				item.FallbackReason = fb
 			}
@@ -1985,9 +1983,6 @@ func textLendStatus(d any) string {
 		phase := ""
 		if a.Phase != "" {
 			phase = "  phase=" + a.Phase
-		}
-		if a.Path != "" {
-			phase += "  path=" + a.Path
 		}
 		if a.FallbackReason != "" {
 			phase += "  fallback=" + string(a.FallbackReason)

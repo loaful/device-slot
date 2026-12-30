@@ -402,9 +402,9 @@ var codeTable = []CodeInfo{
 		Code:        CodeGuardRefused,
 		Exit:        6,
 		Retryable:   false,
-		Description: "an agent session (a harness session variable is set) refused --force release",
-		Hint:        "agent sessions refuse destructive --force release; wait for release or run interactively outside the agent harness",
-		NextAction:  "device-slot ls",
+		Description: "a safety or policy guard refused the operation (such as --force release in an agent session or a protected system target)",
+		Hint:        "the operation was blocked by a safety or policy guard; inspect the error message and avoid protected targets or guarded actions",
+		NextAction:  "device-slot --help",
 	},
 	{
 		Code:        CodeServiceNotAllowed,

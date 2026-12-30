@@ -1698,7 +1698,8 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 				envelope.CodeGuardRefused,
 				"--force release is refused inside an agent session (%s is set)",
 				strings.Join(set, ", "),
-			).WithNextAction(env.prog() + " ls").
+			).WithHint("agent sessions refuse destructive --force release; wait for release or run interactively outside the agent harness").
+				WithNextAction(env.prog() + " ls").
 				WithDetails(map[string]any{
 					"reason":      "agent_session",
 					"session_env": set,

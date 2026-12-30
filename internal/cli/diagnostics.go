@@ -19,7 +19,7 @@ import (
 func fallbackDiagnosticWarning(reason tunnel.FallbackReason) string {
 	switch reason {
 	case tunnel.FallbackICETimeout:
-		return "direct UDP timed out (ice_timeout); if Clash/Surge TUN Fake-IP is active, add +.cloudflare.com and your broker domain to fake-ip-filter and DIRECT rules; across symmetric NAT configure an owner TURN relay via `device-slot lend setup --turn-uri <uri> --turn-secret <secret>`; for smoother relayed screen video pass `--relay-max-fps 60 --relay-bit-rate 2000000`"
+		return "direct UDP timed out (ice_timeout); if Clash/Surge TUN Fake-IP is active, add +.cloudflare.com and your broker domain to fake-ip-filter and DIRECT rules; across symmetric NAT configure an owner TURN relay via `device-slot lend setup --turn-uri <uri> --turn-secret-stdin` (providing the shared secret on stdin); for smoother relayed screen video pass `--relay-max-fps 60 --relay-bit-rate 2000000`"
 	case tunnel.FallbackUDPBlocked:
 		return "direct LAN UDP was blocked by the OS (udp_blocked); on macOS keep the SSH session that started a detached worker (`lend offer`, `borrow --detach`, `borrow claim --detach`) open until the lend ends, or allow Local Network access for the terminal app"
 	default:
@@ -42,10 +42,15 @@ func lendStatusFallbackWarnings(active []activeLendStatus, recent []lend.History
 			out = append(out, w)
 		}
 	}
-	if len(active) > 0 {
-		for _, a := range active {
-			add(a.FallbackReason)
+	hasServing := false
+	for _, a := range active {
+		if a.Phase == store.LendPhaseOffered {
+			continue
 		}
+		hasServing = true
+		add(a.FallbackReason)
+	}
+	if hasServing {
 		return out
 	}
 	if len(recent) > 0 {

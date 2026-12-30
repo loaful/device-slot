@@ -73,10 +73,9 @@ type LendLeaseMeta struct {
 	// Phase is set on a `lend offer` lease: offered until a valid claim
 	// activates it, then active. Empty on a consent-granted lend.
 	Phase string `json:"phase,omitempty"`
-	// Path and FallbackReason record the committed data-plane path and any
-	// closed-enum direct-path fallback reason once the lend is active (zero
-	// secrets), so `lend status` can surface live fallback diagnostics.
-	Path           string `json:"path,omitempty"`
+	// FallbackReason records the immutable commit-time closed-enum direct-path
+	// fallback reason once the lend is active (zero secrets), so `lend status`
+	// can surface live fallback diagnostics without storing a stale path copy.
 	FallbackReason string `json:"fallback_reason,omitempty"`
 }
 

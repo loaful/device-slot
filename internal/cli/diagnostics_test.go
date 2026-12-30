@@ -79,7 +79,7 @@ func TestFallbackDiagnosticsZeroSecretAndActionable(t *testing.T) {
 	}{
 		{
 			reason:       tunnel.FallbackICETimeout,
-			wantContains: []string{"ice_timeout", "Fake-IP", "fake-ip-filter", "DIRECT", "--turn-uri", "--relay-max-fps"},
+			wantContains: []string{"ice_timeout", "Fake-IP", "fake-ip-filter", "DIRECT", "--turn-uri", "--turn-secret-stdin", "--relay-max-fps", "--relay-bit-rate"},
 		},
 		{
 			reason:       tunnel.FallbackUDPBlocked,
@@ -104,6 +104,83 @@ func TestFallbackDiagnosticsZeroSecretAndActionable(t *testing.T) {
 	}
 	if w := fallbackDiagnosticWarning(tunnel.FallbackForcedRelay); w != "" {
 		t.Fatalf("unexpected warning for forced_relay: %q", w)
+	}
+
+	// Verify every CLI flag advertised in fallback warnings is registered on its target verb (S1).
+	reg := BuildFor(registry.DefaultProgram)
+	hasFlag := func(verbPath []string, flagName string) bool {
+		v := reg.Find(verbPath...)
+		if v == nil {
+			return false
+		}
+		for _, f := range v.Flags {
+			if f.Name == flagName {
+				return true
+			}
+		}
+		return false
+	}
+	for _, check := range []struct {
+		verb []string
+		flag string
+	}{
+		{[]string{"lend", "setup"}, "turn-uri"},
+		{[]string{"lend", "setup"}, "turn-secret-stdin"},
+		{[]string{"borrow", "run"}, "relay-max-fps"},
+		{[]string{"borrow", "run"}, "relay-bit-rate"},
+	} {
+		if !hasFlag(check.verb, check.flag) {
+			t.Errorf("advertised flag --%s is not registered on %v", check.flag, check.verb)
+		}
+	}
+	if strings.Contains(fallbackDiagnosticWarning(tunnel.FallbackICETimeout), "--turn-secret ") {
+		t.Fatalf("ice_timeout warning must never advertise secret-in-argv flag --turn-secret")
+	}
+
+	// Unclaimed phase=offered reservations must not suppress recent ended fallback warnings (S4).
+	recent := []lend.HistoryEntry{{
+		LeaseID:     "sl-recent1",
+		CloseReport: &lend.CloseReport{FallbackReason: tunnel.FallbackICETimeout},
+	}}
+	offeredOnly := []activeLendStatus{{LeaseID: "sl-offer1", Phase: store.LendPhaseOffered}}
+	if got := lendStatusFallbackWarnings(offeredOnly, recent); len(got) != 1 || !strings.Contains(got[0], "ice_timeout") {
+		t.Fatalf("offered-only active list suppressed recent warning: %v", got)
+	}
+	servingClean := []activeLendStatus{{LeaseID: "sl-live1", Phase: store.LendPhaseActive}}
+	if got := lendStatusFallbackWarnings(servingClean, recent); len(got) != 0 {
+		t.Fatalf("healthy active serving lend should not inherit stale recent warning: %v", got)
+	}
+}
+
+func TestGuardRefusedHintMatchesNonForceGuardSite(t *testing.T) {
+	reg := BuildFor(registry.DefaultProgram)
+	var out, errb bytes.Buffer
+	code := Execute(reg, Process{
+		Argv0:   registry.DefaultProgram,
+		Args:    []string{"ios", "uninstall", "com.apple.Preferences", "--socket", "/tmp/fake-ios.sock", "--dry-run", "--json"},
+		Getenv:  func(string) string { return "" },
+		Environ: func() []string { return nil },
+		Home:    t.TempDir(),
+		Cwd:     t.TempDir(),
+		Streams: envelope.Streams{Out: &out, Err: &errb},
+	})
+	if code != 6 {
+		t.Fatalf("expected guard_refused exit 6, got code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	var doc struct {
+		Error *envelope.Error `json:"error"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Error == nil {
+		t.Fatalf("parse error envelope: %v (%s)", err, out.String())
+	}
+	if doc.Error.Code != envelope.CodeGuardRefused {
+		t.Fatalf("code = %s, want guard_refused", doc.Error.Code)
+	}
+	if strings.Contains(doc.Error.Hint, "--force") || strings.Contains(doc.Error.Hint, "agent harness") {
+		t.Fatalf("non-force guard_refused got force-release hint: %+v", doc.Error)
+	}
+	if doc.Error.NextAction != "device-slot ios uninstall --help" {
+		t.Fatalf("next_action = %q, want verb-specific help", doc.Error.NextAction)
 	}
 }
 
@@ -276,7 +353,29 @@ func TestBorrowConnectedAndLendStatusEmitFallbackDiagnostics(t *testing.T) {
 					}
 				}
 			}
-			// Wait briefly for recordActiveLendPath persistence after lend_active.
+			// Wait briefly for async recordActiveLendFallback persistence after lend_active.
+			waitActive := time.Now().Add(3 * time.Second)
+			for time.Now().Before(waitActive) {
+				var stOut, stErr bytes.Buffer
+				env := map[string]string{"DEVICE_SLOT_STATE_DIR": ownerState, "HOME": ownerHome}
+				if Execute(reg, Process{
+					Argv0:   registry.DefaultProgram,
+					Args:    []string{"lend", "status", "--json"},
+					Getenv:  func(k string) string { return env[k] },
+					Environ: func() []string { return nil },
+					Home:    ownerHome,
+					Cwd:     ownerHome,
+					Streams: envelope.Streams{Out: &stOut, Err: &stErr},
+				}) == 0 {
+					var stDoc struct {
+						Data lendStatusOutput `json:"data"`
+					}
+					if json.Unmarshal(stOut.Bytes(), &stDoc) == nil && len(stDoc.Data.Active) == 1 && stDoc.Data.Active[0].FallbackReason == tc.reason {
+						break
+					}
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
 			checkLendStatus("active", true)
 
 			// Release the borrow cleanly and verify `lend status` still emits the warning from recent history.

@@ -457,7 +457,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
 | `superseded` | 5 | false | a concurrent or prior transition already replaced the expected lease generation |
 | `capability_not_trusted` | 6 | false | requested capability is disallowed under the executor's trust mode |
 | `executor_isolation_unverified` | 6 | false | executor tenant isolation is unverified and the profile is not enrolled |
-| `guard_refused` | 6 | false | an agent session (a harness session variable is set) refused --force release |
+| `guard_refused` | 6 | false | a safety or policy guard refused the operation (such as --force release in an agent session or a protected system target) |
 | `lend_own_invitation` | 6 | false | the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead |
 | `service_not_allowed` | 6 | false | the ADB service string is refused under the active lease profile |
 | `share_disabled` | 6 | false | retired: device-slot share was removed and no command emits this code |

@@ -274,18 +274,13 @@ type ControlHandle interface {
 // <stateDir>/ctl/<leaseID>.json for one live lend.
 type ControlStarter func(stateDir, leaseID string, fence uint64, onRevoke func(reason envelope.Code) error) (ControlHandle, error)
 
-// recordActiveLendPath persists the committed zero-secret data-plane path and
-// closed-enum fallback reason onto the active lease record under pool.lock if
-// the same (lease_id, fence) generation is still active. Best-effort: failure
-// never disrupts the live session.
-func recordActiveLendPath(ctx context.Context, cfg WorkerConfig, serial, leaseID string, fence uint64, path string, fallback tunnel.FallbackReason) {
-	if cfg.StateDir == "" || serial == "" || leaseID == "" {
-		return
-	}
-	if !fallback.Valid() {
-		fallback = ""
-	}
-	if path == "" && fallback == "" {
+// recordActiveLendFallback persists the immutable commit-time closed-enum
+// fallback reason onto the active lease record under pool.lock if the same
+// (lease_id, fence) generation is still active. Runs off the activation and
+// terminal supervisor path so pool.lock contention never delays OnGrantActivated
+// or the Stop/teardown path.
+func recordActiveLendFallback(ctx context.Context, cfg WorkerConfig, serial, leaseID string, fence uint64, fallback tunnel.FallbackReason) {
+	if cfg.StateDir == "" || serial == "" || leaseID == "" || !fallback.Valid() || fallback == "" {
 		return
 	}
 	h, err := lock.Acquire(ctx, cfg.StateDir, cfg.poolLockTimeout())
@@ -297,7 +292,6 @@ func recordActiveLendPath(ctx context.Context, cfg WorkerConfig, serial, leaseID
 	if err != nil || !ok || rec.LeaseID != leaseID || rec.Fence != fence || rec.Lend == nil {
 		return
 	}
-	rec.Lend.Path = path
 	rec.Lend.FallbackReason = string(fallback)
 	_ = store.WriteLeaseAtomic(cfg.StateDir, serial, rec)
 }
@@ -1226,6 +1220,13 @@ func serveGrantedHostSession(
 		}
 	}
 
+	var fallbackPersistWG sync.WaitGroup
+	fallbackPersistCtx, cancelFallbackPersist := context.WithCancel(ctx)
+	defer func() {
+		cancelFallbackPersist()
+		fallbackPersistWG.Wait()
+	}()
+
 	if !hasChosen {
 		negCtx, cancelNeg := context.WithCancelCause(ctx)
 		negStop := make(chan struct{})
@@ -1349,7 +1350,6 @@ func serveGrantedHostSession(
 			}
 			if serveErr == nil && !gate.Stopped() {
 				go sendBootPhases(lease, bootPhases)
-				recordActiveLendPath(ctx, cfg, tk.Serial, tk.LeaseID, tk.Fence, string(lease.Path()), dialFallback)
 			}
 			if serveErr == nil && !gate.Stopped() && cfg.OnGrantActivated != nil {
 				var actOwnerAttr *PathAttribution
@@ -1377,6 +1377,13 @@ func serveGrantedHostSession(
 					Link:             lease.LinkStatus,
 					WDAStatus:        getWDAStatus,
 				})
+			}
+			if serveErr == nil && !gate.Stopped() && dialFallback != "" {
+				fallbackPersistWG.Add(1)
+				go func() {
+					defer fallbackPersistWG.Done()
+					recordActiveLendFallback(fallbackPersistCtx, cfg, tk.Serial, tk.LeaseID, tk.Fence, dialFallback)
+				}()
 			}
 
 			if sig := earlySig.Load(); sig != nil {
@@ -1432,6 +1439,8 @@ func serveGrantedHostSession(
 			ticker.Stop()
 		}
 	}
+
+	cancelFallbackPersist()
 
 	// Single ordered teardown (spec §5.3, v0.9.0 spec §10):
 	//  1. End admission immediately.
@@ -1503,6 +1512,7 @@ func serveGrantedHostSession(
 	}
 
 	bridge.WaitCleanup()
+	fallbackPersistWG.Wait()
 	if bridge.CleanupPending() {
 		lgate.settleReuse(envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending: device cleanup could not be verified", RedactedDeviceID(tk.Platform, tk.Serial)))
 		type wdaOnlyCleanup interface{ WDACleanupPendingOnly() bool }
