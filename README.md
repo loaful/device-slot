@@ -22,7 +22,7 @@ At a terminal it then asks two questions:
 - whether to install the agent skill (default yes);
 - the URL of your team's relay broker, which it saves with `device-slot lend setup --broker` so that no command needs it again. Press Enter to skip. On macOS, saving it also installs `~/Applications/device-slot Approver.app`, which opens lend links.
 
-It does not ask about a skill or broker that is already set up; rerunning it updates the skill. Without a terminal, or with `--no-input`, it asks nothing, installs the skill, and ends with the command that saves a broker.
+It does not ask about a skill or broker that is already set up; rerunning it at a terminal updates an already-installed skill. Without a terminal, or with `--no-input`, it asks nothing, installs the binary only (skipping `~/.agents/skills` and `~/.claude/skills` unless `--install-skill` or `--skill-dir <dir>` is passed), and ends with the command that saves a broker.
 
 On **Windows**, `device-slot` currently runs inside **WSL2** (there is no native Windows binary yet). Run the command above in your WSL terminal, or run it directly from PowerShell:
 
@@ -30,7 +30,7 @@ On **Windows**, `device-slot` currently runs inside **WSL2** (there is no native
 wsl -- sh -c "curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh"
 ```
 
-Pass installer flags via `sh -s --` (for example `--version v2.3.0`, `--dir /usr/local/bin`, `--skill-dir <dir>`, `--no-skill`, `--broker <url>`, `--no-input`, or `--no-modify-path`):
+Pass installer flags via `sh -s --` (for example `--version v2.3.0`, `--dir /usr/local/bin`, `--install-skill`, `--skill-dir <dir>`, `--no-skill`, `--broker <url>`, `--no-input`, or `--no-modify-path`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh -s -- --no-input --broker https://relay.example.com/slot

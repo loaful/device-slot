@@ -2,10 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,16 +71,23 @@ func TestBorrowExecByLeaseUnitAndroidAndIOS(t *testing.T) {
 	androidLease := "sl-androidexec1"
 	androidSock := "localfilesystem:" + filepath.Join(stateDir, "adb.sock")
 	screenSock := filepath.Join(stateDir, "screen.sock")
+	expiresUnix := time.Now().Add(5 * time.Minute).Unix()
 	released := false
 	androidCtl, err := startBorrowControlServer(stateDir, androidLease, borrowControlStatus{
-		Platform:        tunnel.PlatformAndroid,
-		DeviceKind:      "physical",
-		Serial:          "USB-EXEC-1",
-		Rights:          lend.RightsDebug,
-		ExpiresUnix:     time.Now().Add(5 * time.Minute).Unix(),
-		ADBServerSocket: androidSock,
-		AndroidSerial:   "USB-EXEC-1",
-		ScreenSocket:    screenSock,
+		Serial:       "USB-EXEC-1",
+		Rights:       lend.RightsDebug,
+		ExpiresUnix:  expiresUnix,
+		ScreenSocket: screenSock,
+		execEnv: &borrowControlExecEnv{
+			Platform:        tunnel.PlatformAndroid,
+			DeviceKind:      "physical",
+			Serial:          "USB-EXEC-1",
+			Rights:          lend.RightsDebug,
+			ExpiresUnix:     expiresUnix,
+			ADBServerSocket: androidSock,
+			AndroidSerial:   "USB-EXEC-1",
+			ScreenSocket:    screenSock,
+		},
 	}, func() bool {
 		released = true
 		return true
@@ -87,6 +96,34 @@ func TestBorrowExecByLeaseUnitAndroidAndIOS(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = androidCtl.Close() })
+
+	// Cross-version wire contract (S3): `status <lease>` MUST stay strictly
+	// within the pre-upgrade 6c04a85 schema so older CLIs with
+	// DisallowUnknownFields() can attach screen UI to a newer borrow worker.
+	statusReply, _, err := borrowControlCall(context.Background(), stateDir, androidLease, "status")
+	if err != nil {
+		t.Fatalf("status call failed: %v", err)
+	}
+	statusJSON, ok := strings.CutPrefix(statusReply, "OK ")
+	if !ok {
+		t.Fatalf("unexpected status reply: %q", statusReply)
+	}
+	var legacyStatus struct {
+		LeaseID      string           `json:"lease_id"`
+		Serial       string           `json:"serial"`
+		Rights       lend.Rights      `json:"rights,omitempty"`
+		ExpiresUnix  int64            `json:"expires_unix"`
+		ScreenSocket string           `json:"screen_socket,omitempty"`
+		Link         *lend.LinkStatus `json:"link,omitempty"`
+	}
+	dec := json.NewDecoder(strings.NewReader(statusJSON))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&legacyStatus); err != nil {
+		t.Fatalf("new worker status reply broke legacy strict decoder: %v\nraw=%s", err, statusJSON)
+	}
+	if legacyStatus.LeaseID != androidLease || legacyStatus.ScreenSocket != screenSock {
+		t.Fatalf("unexpected legacy status decoded: %+v", legacyStatus)
+	}
 
 	runProc := func(args []string, extraEnv ...string) (int, string, string) {
 		t.Helper()
@@ -168,13 +205,19 @@ func TestBorrowExecByLeaseUnitAndroidAndIOS(t *testing.T) {
 	iosLease := "sl-iosexec1"
 	iosSock := filepath.Join(stateDir, "ios.sock")
 	iosCtl, err := startBorrowControlServer(stateDir, iosLease, borrowControlStatus{
-		Platform:     tunnel.PlatformIOS,
-		DeviceKind:   "simulator",
 		Serial:       "ios-sim-redacted",
 		Rights:       lend.RightsDebug,
-		ExpiresUnix:  time.Now().Add(5 * time.Minute).Unix(),
-		IOSSocket:    iosSock,
+		ExpiresUnix:  expiresUnix,
 		ScreenSocket: screenSock,
+		execEnv: &borrowControlExecEnv{
+			Platform:     tunnel.PlatformIOS,
+			DeviceKind:   "simulator",
+			Serial:       "ios-sim-redacted",
+			Rights:       lend.RightsDebug,
+			ExpiresUnix:  expiresUnix,
+			IOSSocket:    iosSock,
+			ScreenSocket: screenSock,
+		},
 	}, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
@@ -227,6 +270,217 @@ func TestBorrowExecByLeaseUnitAndroidAndIOS(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBorrowExecCrossVersionAndAdmissionGuards(t *testing.T) {
+	reg := BuildFor(registry.DefaultProgram)
+	stateDir := shortCLIStateDir(t, "ds-bxg-")
+	home := t.TempDir()
+	marker := filepath.Join(home, "child-ran")
+
+	runProc := func(args ...string) (int, string, *envelope.Error) {
+		t.Helper()
+		envMap := map[string]string{
+			"DEVICE_SLOT_STATE_DIR": stateDir,
+			"HOME":                  home,
+			"PATH":                  "/usr/bin:/bin",
+		}
+		var out, errb bytes.Buffer
+		code := Execute(reg, Process{
+			Argv0:   registry.DefaultProgram,
+			Args:    args,
+			Getenv:  func(k string) string { return envMap[k] },
+			Environ: func() []string { return []string{"PATH=/usr/bin:/bin"} },
+			Home:    home,
+			Cwd:     home,
+			Streams: envelope.Streams{Out: &out, Err: &errb},
+		})
+		var envDoc struct {
+			Error *envelope.Error `json:"error"`
+		}
+		_ = json.Unmarshal(out.Bytes(), &envDoc)
+		return code, out.String(), envDoc.Error
+	}
+
+	assertRefused := func(t *testing.T, wantCode envelope.Code, args ...string) *envelope.Error {
+		t.Helper()
+		_ = os.Remove(marker)
+		code, out, errObj := runProc(args...)
+		if code == 0 || errObj == nil {
+			t.Fatalf("args=%v expected error %s, got code=%d out=%s", args, wantCode, code, out)
+		}
+		if errObj.Code != wantCode {
+			t.Fatalf("args=%v code=%s want=%s out=%s", args, errObj.Code, wantCode, out)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("args=%v launched child despite refusal", args)
+		}
+		return errObj
+	}
+
+	// 1. Pre-upgrade legacy foreground hold (only knows status + release, returns 6c04a85 fields
+	//    with a redacted iOS serial and no platform/endpoints): MUST be refused with
+	//    capability_unsupported and an actionable hint, never fabricating ANDROID_SERIAL.
+	legacyLease := "sl-legacyhold1"
+	legacySrv, err := bindBorrowControl(stateDir, legacyLease, "lease", map[string]int{"status": 0, "release": 0}, func(op string, _ []string) string {
+		if op == "status" {
+			return replyJSON(borrowControlStatus{
+				LeaseID:     legacyLease,
+				Serial:      "ios-redacted",
+				Rights:      lend.RightsDebug,
+				ExpiresUnix: time.Now().Add(5 * time.Minute).Unix(),
+			})
+		}
+		return "OK confirmed=true"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = legacySrv.Close() })
+
+	e := assertRefused(t, envelope.CodeCapabilityUnsupported, "borrow", "exec", "--lease", legacyLease, "--json", "--", "/bin/sh", "-c", "touch "+marker)
+	if !strings.Contains(e.Hint, "--request") {
+		t.Fatalf("legacy compatibility error missing actionable hint: %+v", e)
+	}
+	assertRefused(t, envelope.CodeCapabilityUnsupported, "borrow", "exec", "--lease", legacyLease, "--dry-run", "--json", "--", "/bin/sh", "-c", "touch "+marker)
+
+	// 2. Incomplete exec_env (missing platform or missing endpoints): refused before dry-run or child launch.
+	incompleteLease := "sl-incomp1"
+	incompleteSrv, err := startBorrowControlServer(stateDir, incompleteLease, borrowControlStatus{
+		Serial:      "ios-redacted",
+		ExpiresUnix: time.Now().Add(5 * time.Minute).Unix(),
+		execEnv: &borrowControlExecEnv{
+			Platform:    tunnel.PlatformIOS,
+			Serial:      "ios-redacted",
+			ExpiresUnix: time.Now().Add(5 * time.Minute).Unix(),
+			// Neither IOSSocket nor ScreenSocket populated.
+		},
+	}, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = incompleteSrv.Close() })
+	assertRefused(t, envelope.CodeCapabilityUnsupported, "borrow", "exec", "--lease", incompleteLease, "--dry-run", "--json", "--", "true")
+
+	// 3. Expired lease snapshot rejected on --lease before dry-run or child launch (S2).
+	expiredLease := "sl-expired1"
+	pastUnix := time.Now().Add(-10 * time.Second).Unix()
+	expiredSrv, err := startBorrowControlServer(stateDir, expiredLease, borrowControlStatus{
+		Serial:      "USB-EXP-1",
+		ExpiresUnix: pastUnix,
+		execEnv: &borrowControlExecEnv{
+			Platform:        tunnel.PlatformAndroid,
+			Serial:          "USB-EXP-1",
+			ExpiresUnix:     pastUnix,
+			ADBServerSocket: "localfilesystem:/tmp/fake.sock",
+			AndroidSerial:   "USB-EXP-1",
+		},
+	}, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = expiredSrv.Close() })
+	assertRefused(t, envelope.CodeLeaseExpired, "borrow", "exec", "--lease", expiredLease, "--json", "--", "/bin/sh", "-c", "touch "+marker)
+	assertRefused(t, envelope.CodeLeaseExpired, "borrow", "exec", "--lease", expiredLease, "--dry-run", "--json", "--", "/bin/sh", "-c", "touch "+marker)
+
+	// 4. Closing admission check rejects --lease while teardown is underway (S2).
+	var closing atomic.Bool
+	closingLease := "sl-closing1"
+	futureUnix := time.Now().Add(5 * time.Minute).Unix()
+	closingSrv, err := startBorrowControlServer(stateDir, closingLease, borrowControlStatus{
+		Serial:      "USB-CLS-1",
+		ExpiresUnix: futureUnix,
+		execEnv: &borrowControlExecEnv{
+			Platform:        tunnel.PlatformAndroid,
+			Serial:          "USB-CLS-1",
+			ExpiresUnix:     futureUnix,
+			ADBServerSocket: "localfilesystem:/tmp/fake.sock",
+			AndroidSerial:   "USB-CLS-1",
+		},
+		acceptExec: func() error {
+			if closing.Load() {
+				return envelope.New(envelope.CodeLeaseExpired, "borrow session %s is ending", closingLease)
+			}
+			return nil
+		},
+	}, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closingSrv.Close() })
+
+	// Before closing: dry-run succeeds.
+	code, out, _ := runProc("borrow", "exec", "--lease", closingLease, "--dry-run", "--json", "--", "true")
+	if code != 0 {
+		t.Fatalf("expected open lease dry-run to succeed, got code=%d out=%s", code, out)
+	}
+	// Once closing begins: refused before dry-run or child launch.
+	closing.Store(true)
+	assertRefused(t, envelope.CodeLeaseExpired, "borrow", "exec", "--lease", closingLease, "--json", "--", "/bin/sh", "-c", "touch "+marker)
+	assertRefused(t, envelope.CodeLeaseExpired, "borrow", "exec", "--lease", closingLease, "--dry-run", "--json", "--", "/bin/sh", "-c", "touch "+marker)
+
+	// 5. Detached request closing admission check rejects --request during teardown (S2).
+	var reqClosing atomic.Bool
+	req, err := startBorrowRequest(stateDir, os.Getpid(), time.Now, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { req.finish(nil, false) })
+	req.live(borrowHoldInfo{
+		LeaseID:         "sl-reqclose1",
+		Platform:        tunnel.PlatformAndroid,
+		DeviceKind:      "physical",
+		Serial:          "USB-REQ-1",
+		Rights:          lend.RightsDebug,
+		ExpiresAt:       time.Now().Add(5 * time.Minute).UTC().Format(time.RFC3339),
+		ADBServerSocket: "localfilesystem:/tmp/req.sock",
+		AndroidSerial:   "USB-REQ-1",
+		DeviceSlotLease: "sl-reqclose1",
+	}, func() bool { return true }, func() error {
+		if reqClosing.Load() {
+			return envelope.New(envelope.CodeLeaseExpired, "borrow request is ending")
+		}
+		return nil
+	})
+	code, out, _ = runProc("borrow", "exec", "--request", req.id, "--dry-run", "--json", "--", "true")
+	if code != 0 {
+		t.Fatalf("expected live request dry-run to succeed, got code=%d out=%s", code, out)
+	}
+	reqClosing.Store(true)
+	assertRefused(t, envelope.CodeLeaseExpired, "borrow", "exec", "--request", req.id, "--json", "--", "/bin/sh", "-c", "touch "+marker)
+	assertRefused(t, envelope.CodeLeaseExpired, "borrow", "exec", "--request", req.id, "--dry-run", "--json", "--", "/bin/sh", "-c", "touch "+marker)
+
+	// 6. Legacy detached worker (no `exec_env` op, only `status`/`wait`/`release`) still works via
+	//    `--request` fallback when live and unexpired, and rejects expired snapshots client-side.
+	legacyReqID := "br-0123456789abcdef"
+	legacyReqExp := time.Now().Add(5 * time.Minute).UTC().Format(time.RFC3339)
+	legacyReqSrv, err := bindBorrowControl(stateDir, legacyReqID, "request", map[string]int{"status": 0, "wait": 1, "release": 0}, func(op string, _ []string) string {
+		return replyJSON(borrowRequestStatus{
+			RequestID: legacyReqID,
+			Phase:     borrowPhaseLive,
+			LeaseID:   "sl-legreq1",
+			Hold: &borrowHoldInfo{
+				LeaseID:             "sl-legreq1",
+				Platform:            tunnel.PlatformIOS,
+				DeviceKind:          "simulator",
+				Serial:              "ios-sim-legacy",
+				Rights:              lend.RightsDebug,
+				ExpiresAt:           legacyReqExp,
+				DeviceSlotIOSSocket: "/tmp/legacy-ios.sock",
+				DeviceSlotLease:     "sl-legreq1",
+			},
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = legacyReqSrv.Close() })
+	code, out, _ = runProc("borrow", "exec", "--request", legacyReqID, "--dry-run", "--json", "--", "true")
+	if code != 0 || !strings.Contains(out, `"/tmp/legacy-ios.sock"`) {
+		t.Fatalf("legacy detached worker --request fallback failed: code=%d out=%s", code, out)
+	}
+	legacyReqExp = time.Now().Add(-10 * time.Second).UTC().Format(time.RFC3339)
+	assertRefused(t, envelope.CodeLeaseExpired, "borrow", "exec", "--request", legacyReqID, "--dry-run", "--json", "--", "true")
 }
 
 func TestBorrowExecDetachE2E(t *testing.T) {

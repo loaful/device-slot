@@ -231,20 +231,52 @@ func TestInstallScript(t *testing.T) {
 			t.Fatalf("expected unchanged skill status on opt-in rerun, got:\n%s", stdout2)
 		}
 
-		// Even when a skill is already installed, a plain --no-input rerun skips touching it.
-		if err := os.WriteFile(skillPath, []byte("custom-local-marker"), 0o644); err != nil {
+		// Even when both ~/.agents/skills and ~/.claude/skills already exist,
+		// plain piped and --no-input reruns must leave both untouched.
+		claudeSkillDir := filepath.Join(home, ".claude", "skills", skill.Name)
+		if err := os.MkdirAll(claudeSkillDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		stdout3, stderr3, err := runPiped(t, env, "--no-input")
+		claudeSkillPath := filepath.Join(claudeSkillDir, "SKILL.md")
+		if err := os.WriteFile(skillPath, []byte("custom-agents-marker"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(claudeSkillPath, []byte("custom-claude-marker"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name    string
+			args    []string
+			wantMsg string
+		}{
+			{"piped_rerun", nil, "Skill: skipped (non-interactive binary-only default"},
+			{"no_input_rerun", []string{"--no-input"}, "Skill: skipped (--no-input binary-only default"},
+		} {
+			outRun, errRun, rerr := runPiped(t, env, tc.args...)
+			if rerr != nil {
+				t.Fatalf("%s failed: %v\nstdout:\n%s\nstderr:\n%s", tc.name, rerr, outRun, errRun)
+			}
+			if !strings.Contains(outRun, tc.wantMsg) {
+				t.Fatalf("%s expected %q, got:\n%s", tc.name, tc.wantMsg, outRun)
+			}
+			if got, err := os.ReadFile(skillPath); err != nil || string(got) != "custom-agents-marker" {
+				t.Fatalf("%s modified ~/.agents skill: err=%v got=%q", tc.name, err, string(got))
+			}
+			if got, err := os.ReadFile(claudeSkillPath); err != nil || string(got) != "custom-claude-marker" {
+				t.Fatalf("%s modified ~/.claude skill: err=%v got=%q", tc.name, err, string(got))
+			}
+		}
+
+		// Opting back in with --install-skill updates both existing targets.
+		stdout4, stderr4, err := runPiped(t, env, "--no-input", "--install-skill")
 		if err != nil {
-			t.Fatalf("--no-input binary-only rerun failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout3, stderr3)
+			t.Fatalf("--no-input --install-skill rerun failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout4, stderr4)
 		}
-		if !strings.Contains(stdout3, "Skill: skipped (--no-input binary-only default") {
-			t.Fatalf("expected --no-input binary-only skip summary, got:\n%s", stdout3)
+		if got, err := os.ReadFile(skillPath); err != nil || string(got) != skill.Doc {
+			t.Fatalf("--install-skill did not update ~/.agents skill: err=%v", err)
 		}
-		gotAfter, err := os.ReadFile(skillPath)
-		if err != nil || string(gotAfter) != "custom-local-marker" {
-			t.Fatalf("--no-input binary-only rerun must not overwrite existing skill: err=%v got=%q", err, string(gotAfter))
+		if got, err := os.ReadFile(claudeSkillPath); err != nil || string(got) != skill.Doc {
+			t.Fatalf("--install-skill did not update ~/.claude skill: err=%v", err)
 		}
 	})
 
@@ -537,12 +569,30 @@ func TestInstallScript(t *testing.T) {
 			{"bad_repo", nil, []string{"DEVICE_SLOT_REPO=a/b/c"}},
 			{"bad_scheme", nil, []string{"DEVICE_SLOT_RELEASES_BASE=ftp://example.com"}},
 			{"unknown_flag", []string{"--bogus"}, nil},
-			{"conflicting_skill_flags", []string{"--no-skill", "--install-skill"}, nil},
 		} {
 			_, _, err := runPiped(t, append(append([]string{}, env...), tc.extra...), tc.args...)
 			if err == nil {
 				t.Fatalf("%s: expected non-zero exit", tc.name)
 			}
+		}
+
+		// Conflicting --no-skill and --install-skill must fail before any download.
+		srv := upgradetest.Serve(t, upgradetest.Release{
+			Tag:    testTag,
+			GOOS:   runtime.GOOS,
+			GOARCH: runtime.GOARCH,
+			Binary: upgradetest.ScriptReporting(testTag),
+		})
+		conflictEnv := baseEnv(t.TempDir(), cleanSystemPath, "/bin/sh", srv.URL)
+		_, conflictErr, err := runPiped(t, conflictEnv, "--no-skill", "--install-skill")
+		if err == nil {
+			t.Fatal("expected --no-skill --install-skill to fail")
+		}
+		if !strings.Contains(conflictErr, "--no-skill and --install-skill cannot be used together") {
+			t.Fatalf("unexpected conflict stderr:\n%s", conflictErr)
+		}
+		if srv.Downloads() != 0 || srv.Hits("/"+upgrade.Repo+"/releases/latest") != 0 {
+			t.Fatalf("conflicting skill flags must make zero network calls (downloads=%d latest=%d)", srv.Downloads(), srv.Hits("/"+upgrade.Repo+"/releases/latest"))
 		}
 	})
 }

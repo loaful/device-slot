@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/execrun"
@@ -37,6 +38,37 @@ type borrowExecTarget struct {
 	AndroidSer string
 	IOSSocket  string
 	ScreenSock string
+	ExpiresAt  time.Time
+}
+
+// validate enforces that a borrow exec target carries an explicit platform,
+// unexpired deadline, and at least one real scoped endpoint before dry-run
+// preview or child launch (never fabricating Android env from incomplete or
+// legacy control replies).
+func (t borrowExecTarget) validate(now time.Time) error {
+	if t.LeaseID == "" {
+		return envelope.New(envelope.CodeCapabilityUnsupported, "borrow session returned incomplete exec endpoints (missing lease_id)")
+	}
+	if !t.ExpiresAt.IsZero() && !t.ExpiresAt.After(now) {
+		return envelope.New(envelope.CodeLeaseExpired, "borrow lease %s has expired", t.LeaseID)
+	}
+	switch t.Platform {
+	case tunnel.PlatformIOS:
+		if t.IOSSocket == "" && t.ScreenSock == "" {
+			return envelope.New(envelope.CodeCapabilityUnsupported, "iOS borrow %s exposes no iOS or screen endpoint", t.LeaseID)
+		}
+		return nil
+	case tunnel.PlatformAndroid:
+		if t.AndroidSer == "" {
+			return envelope.New(envelope.CodeCapabilityUnsupported, "Android borrow %s returned incomplete exec endpoints (missing android_serial)", t.LeaseID)
+		}
+		if t.ADBServer == "" && t.ScreenSock == "" {
+			return envelope.New(envelope.CodeCapabilityUnsupported, "Android borrow %s exposes no scoped ADB or screen endpoint", t.LeaseID)
+		}
+		return nil
+	default:
+		return legacyBorrowExecError(t.LeaseID)
+	}
 }
 
 func (t borrowExecTarget) injectEnv() map[string]string {
@@ -58,13 +90,7 @@ func (t borrowExecTarget) injectEnv() map[string]string {
 	}
 	inject := map[string]string{
 		"DEVICE_SLOT_LEASE": t.LeaseID,
-	}
-	serial := t.AndroidSer
-	if serial == "" {
-		serial = t.Serial
-	}
-	if serial != "" {
-		inject["ANDROID_SERIAL"] = serial
+		"ANDROID_SERIAL":    t.AndroidSer,
 	}
 	if t.ADBServer != "" {
 		inject["ADB_SERVER_SOCKET"] = t.ADBServer
@@ -92,6 +118,7 @@ func borrowExecVerb(program string) *registry.Verb {
 			"injects the active remote borrow's exact lease env (ADB_SERVER_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_SCREEN_SOCKET, DEVICE_SLOT_IOS_SOCKET, DEVICE_SLOT_LEASE) into the child only and strips stale lease env keys",
 			"keeps the remote borrow alive after the child exits so repeated commands share one borrowed session until `borrow release`",
 			"requires explicit --request <id> or --lease <id> (or DEVICE_SLOT_LEASE); never attaches to a latest session",
+			"refuses expired, closing, or incomplete endpoint replies before dry-run preview or child launch",
 			"returns the child's exact exit status; pre-launch errors (pending, ended, missing command, missing borrow) use the standard envelope/text format",
 		},
 		Examples: []string{
@@ -134,7 +161,7 @@ func runBorrowExec(env *registry.Env, in registry.Input) (registry.Result, error
 		if rerr != nil {
 			return registry.Result{}, rerr
 		}
-		st, qerr := queryBorrowRequest(context.Background(), stateDir, reqID, "status", 0)
+		st, qerr := queryBorrowRequestExec(context.Background(), stateDir, reqID)
 		if qerr != nil {
 			return registry.Result{}, qerr
 		}
@@ -144,6 +171,12 @@ func runBorrowExec(env *registry.Env, in registry.Input) (registry.Result, error
 				return registry.Result{}, envelope.New(envelope.CodeInternal, "borrow request %s is live without endpoints", reqID)
 			}
 			h := st.Hold
+			var exp time.Time
+			if h.ExpiresAt != "" {
+				if parsed, perr := time.Parse(time.RFC3339, h.ExpiresAt); perr == nil {
+					exp = parsed
+				}
+			}
 			target = borrowExecTarget{
 				RequestID:  reqID,
 				LeaseID:    h.LeaseID,
@@ -155,6 +188,7 @@ func runBorrowExec(env *registry.Env, in registry.Input) (registry.Result, error
 				AndroidSer: h.AndroidSerial,
 				IOSSocket:  h.DeviceSlotIOSSocket,
 				ScreenSock: h.DeviceSlotScreenSocket,
+				ExpiresAt:  exp,
 			}
 		case borrowPhaseEnded:
 			return registry.Result{}, borrowRequestTerminalError(st)
@@ -177,21 +211,30 @@ func runBorrowExec(env *registry.Env, in registry.Input) (registry.Result, error
 		if why := sanitize.Check(sanitize.ID, leaseID); why != "" {
 			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "lease %q %s", leaseID, why)
 		}
-		st, serr := requestBorrowControlStatus(context.Background(), stateDir, leaseID)
+		ev, serr := requestBorrowControlExecEnv(context.Background(), stateDir, leaseID)
 		if serr != nil {
 			return registry.Result{}, serr
 		}
-		target = borrowExecTarget{
-			LeaseID:    st.LeaseID,
-			Platform:   st.Platform,
-			DeviceKind: st.DeviceKind,
-			Serial:     st.Serial,
-			Rights:     st.Rights,
-			ADBServer:  st.ADBServerSocket,
-			AndroidSer: st.AndroidSerial,
-			IOSSocket:  st.IOSSocket,
-			ScreenSock: st.ScreenSocket,
+		var exp time.Time
+		if ev.ExpiresUnix > 0 {
+			exp = time.Unix(ev.ExpiresUnix, 0).UTC()
 		}
+		target = borrowExecTarget{
+			LeaseID:    ev.LeaseID,
+			Platform:   ev.Platform,
+			DeviceKind: ev.DeviceKind,
+			Serial:     ev.Serial,
+			Rights:     ev.Rights,
+			ADBServer:  ev.ADBServerSocket,
+			AndroidSer: ev.AndroidSerial,
+			IOSSocket:  ev.IOSSocket,
+			ScreenSock: ev.ScreenSocket,
+			ExpiresAt:  exp,
+		}
+	}
+
+	if err := target.validate(env.Now()); err != nil {
+		return registry.Result{}, err
 	}
 
 	inject := target.injectEnv()
