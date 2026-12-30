@@ -48,6 +48,10 @@ type ScreenOpenRequest struct {
 	// of TURN, up to their ceilings. A direct picture does not follow them.
 	RelayMaxFPS       int `json:"relay_max_fps,omitempty"`
 	RelayVideoBitRate int `json:"relay_video_bit_rate,omitempty"`
+	// ReportDeviceSize opts into receiving physical device_width/device_height
+	// in HelloMessage. Older Callers omit it so strict Hello decoders never
+	// see unknown fields.
+	ReportDeviceSize bool `json:"report_device_size,omitempty"`
 }
 
 // ScreenStats counts what the screens of a lease carried, in records and their

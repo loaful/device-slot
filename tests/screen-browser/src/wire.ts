@@ -85,6 +85,8 @@ export interface HelloMessage {
   epoch: number;
   width: number;
   height: number;
+  device_width?: number;
+  device_height?: number;
   device_name?: string;
   initial_credits?: number;
   /** Stream generation (canonical decimal, >= 1); a new one restarts the decoder. */
@@ -408,6 +410,8 @@ const HELLO_FIELDS = new Set([
   "epoch",
   "width",
   "height",
+  "device_width",
+  "device_height",
   "device_name",
   "initial_credits",
   "stream_gen",
@@ -784,6 +788,11 @@ function validateHelloFields(msg: HelloMessage): void {
   if (msg.input !== undefined) {
     asInputOps(msg.input);
   }
+  const hasDevW = msg.device_width !== undefined && msg.device_width !== 0;
+  const hasDevH = msg.device_height !== undefined && msg.device_height !== 0;
+  if (hasDevW !== hasDevH) {
+    throw new WireError("screen hello device dimensions must set both device_width and device_height or neither");
+  }
 }
 
 export function decodeHelloBody(body: Uint8Array): HelloMessage {
@@ -798,6 +807,14 @@ export function decodeHelloBody(body: Uint8Array): HelloMessage {
     width: asUint(obj.width, MAX_UINT32, "width")!,
     height: asUint(obj.height, MAX_UINT32, "height")!,
   };
+  const deviceWidth = asUint(obj.device_width, MAX_UINT32, "device_width", true);
+  if (deviceWidth !== undefined && deviceWidth !== 0) {
+    out.device_width = deviceWidth;
+  }
+  const deviceHeight = asUint(obj.device_height, MAX_UINT32, "device_height", true);
+  if (deviceHeight !== undefined && deviceHeight !== 0) {
+    out.device_height = deviceHeight;
+  }
   const fallback = asString(obj.fallback, "fallback", true);
   if (fallback) out.fallback = fallback;
   const input = asInputOps(obj.input);
@@ -835,6 +852,12 @@ export function encodeHelloRecord(msg: HelloMessage): Uint8Array {
     ["width", checkUint(msg.width, MAX_UINT32, "width")],
     ["height", checkUint(msg.height, MAX_UINT32, "height")],
   );
+  if (msg.device_width) {
+    entries.push(["device_width", checkUint(msg.device_width, MAX_UINT32, "device_width")]);
+  }
+  if (msg.device_height) {
+    entries.push(["device_height", checkUint(msg.device_height, MAX_UINT32, "device_height")]);
+  }
   if (msg.device_name) {
     entries.push(["device_name", msg.device_name]);
   }

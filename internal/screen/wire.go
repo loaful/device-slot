@@ -117,15 +117,22 @@ type HelloMessage struct {
 	Rights   Rights `json:"rights"`
 	Codec    string `json:"codec"`
 	// Fallback is why an iOS screen shows MJPEG and not H.264.
-	Fallback       string   `json:"fallback,omitempty"`
-	Platform       string   `json:"platform"`
-	DeviceKind     string   `json:"device_kind"`
-	Input          []string `json:"input,omitempty"`
-	Epoch          uint32   `json:"epoch"`
-	Width          uint32   `json:"width"`
-	Height         uint32   `json:"height"`
-	DeviceName     string   `json:"device_name,omitempty"`
-	InitialCredits uint32   `json:"initial_credits,omitempty"`
+	Fallback   string   `json:"fallback,omitempty"`
+	Platform   string   `json:"platform"`
+	DeviceKind string   `json:"device_kind"`
+	Input      []string `json:"input,omitempty"`
+	Epoch      uint32   `json:"epoch"`
+	Width      uint32   `json:"width"`
+	Height     uint32   `json:"height"`
+	// DeviceWidth and DeviceHeight carry the device's effective display pixel
+	// dimensions oriented to match Width x Height (Android `wm size` preferring
+	// Override size over Physical size to match Android input/UI coordinates;
+	// iOS simulator main display pixels from `simctl io enumerate`; omitted
+	// when unknown).
+	DeviceWidth    uint32 `json:"device_width,omitempty"`
+	DeviceHeight   uint32 `json:"device_height,omitempty"`
+	DeviceName     string `json:"device_name,omitempty"`
+	InitialCredits uint32 `json:"initial_credits,omitempty"`
 	// StreamGen identifies the capture attachment this Hello belongs to: a
 	// decimal uint64 (JSON string for JS uint64 fidelity), >= 1, that
 	// strictly increases every time a lease-scoped capture is attached to a
@@ -151,6 +158,19 @@ func (h HelloMessage) sameSize(o HelloMessage) bool {
 func (h HelloMessage) sameShape(o HelloMessage) bool {
 	a, b := uint64(h.Width)*uint64(o.Height), uint64(o.Width)*uint64(h.Height)
 	return max(a, b)-min(a, b) <= max(a, b)/32
+}
+
+// alignDeviceDims returns (physW, physH) oriented to match the encoded frame's
+// aspect orientation (portrait vs landscape). Returns (0, 0) when physical
+// dimensions are unknown so callers never receive fabricated device dimensions.
+func alignDeviceDims(physW, physH, frameW, frameH uint32) (uint32, uint32) {
+	if physW == 0 || physH == 0 {
+		return 0, 0
+	}
+	if frameW > 0 && frameH > 0 && (physW > physH) != (frameW > frameH) {
+		return physH, physW
+	}
+	return physW, physH
 }
 
 // ValidateHello enforces device-slot-screen/2's closed Hello contract:
@@ -179,6 +199,9 @@ func ValidateHello(h HelloMessage) error {
 	}
 	if h.Epoch == 0 {
 		return fmt.Errorf("screen hello epoch must be >= 1")
+	}
+	if (h.DeviceWidth == 0) != (h.DeviceHeight == 0) {
+		return fmt.Errorf("screen hello device dimensions must set both device_width and device_height or neither")
 	}
 	if len(h.Input) > 16 {
 		return fmt.Errorf("screen hello input list exceeds cap (%d)", len(h.Input))

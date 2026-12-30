@@ -1039,6 +1039,9 @@ func (b *HostBridge) OpenServiceWithFence(ctx context.Context, fence uint64, ser
 	}
 	stopAbort()
 	_ = conn.SetDeadline(time.Time{})
+	if b.policy.InspectInstallRestriction && adbproto.IsPackageInstallService(service) {
+		return wrapInstallGuardStream(fs, adbproto.IsShellV2FramedService(service)), nil
+	}
 	return fs, nil
 }
 

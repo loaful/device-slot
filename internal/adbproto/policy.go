@@ -42,6 +42,16 @@ type Policy struct {
 	// AuthorizeWebViewPID verifies on h5 leases that pid belongs to an enrolled
 	// package (spec §5.4, H10). When nil on h5, all webview sockets fail closed.
 	AuthorizeWebViewPID func(ctx context.Context, pid int) (bool, error)
+
+	// DenyUnboundedLogcat rejects streaming `adb logcat` invocations that lack
+	// a bounding flag (-d/--dump, -t, -m/--max-count, -c, -g, -S, -h/--help,
+	// --version) or an on-device `timeout` wrapper. Enabled on remote leases.
+	DenyUnboundedLogcat bool
+
+	// InspectInstallRestriction enables HostBridge stream inspection on
+	// package-install services to surface a clear non-retryable hint when the
+	// device reports INSTALL_FAILED_USER_RESTRICTED. Enabled on remote leases.
+	InspectInstallRestriction bool
 }
 
 // ValidProfile reports whether p is a recognized lease capability profile.
@@ -412,11 +422,17 @@ func (p Policy) AuthorizeDeviceService(ctx context.Context, service string) erro
 		if p.Profile != ProfileFull {
 			return &ServiceNotAllowedError{Service: service, Reason: "shell requires full profile"}
 		}
+		if p.DenyUnboundedLogcat && IsUnboundedLogcatService(service) {
+			return &ServiceNotAllowedError{Service: service, Reason: UnboundedLogcatReason, WireHint: UnboundedLogcatReason}
+		}
 		return nil
 
 	case isAllowedExecService(service):
 		if p.Profile != ProfileFull {
 			return &ServiceNotAllowedError{Service: service, Reason: "exec requires full profile"}
+		}
+		if p.DenyUnboundedLogcat && IsUnboundedLogcatService(service) {
+			return &ServiceNotAllowedError{Service: service, Reason: UnboundedLogcatReason, WireHint: UnboundedLogcatReason}
 		}
 		return nil
 

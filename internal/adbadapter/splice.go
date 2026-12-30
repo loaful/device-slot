@@ -12,10 +12,14 @@
 package adbadapter
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"sync"
 	"time"
+
+	"github.com/loaful/device-slot/internal/adbproto"
 )
 
 type closeWriter interface {
@@ -134,4 +138,134 @@ func spliceADBService(ctx context.Context, clientConn, deviceStream io.ReadWrite
 	wg.Wait()
 	_ = clientConn.Close()
 	_ = deviceStream.Close()
+}
+
+var installRestrictedTokenBytes = []byte(adbproto.InstallUserRestrictedToken)
+
+// installRestrictedObserver inspects device -> client output on package-install
+// streams and fires onDetect at most once when INSTALL_FAILED_USER_RESTRICTED
+// appears, without modifying any wire bytes and while preserving CloseWrite.
+type installRestrictedObserver struct {
+	inner       io.ReadWriteCloser
+	framedV2    bool
+	passthrough bool
+	onDetect    func()
+	once        sync.Once
+
+	tail     []byte
+	hdrBuf   [5]byte
+	hdrHave  int
+	frameID  byte
+	frameRem uint32
+}
+
+func newInstallRestrictedObserver(inner io.ReadWriteCloser, framedV2 bool, onDetect func()) io.ReadWriteCloser {
+	return &installRestrictedObserver{
+		inner:    inner,
+		framedV2: framedV2,
+		onDetect: onDetect,
+	}
+}
+
+func (o *installRestrictedObserver) Write(p []byte) (int, error) { return o.inner.Write(p) }
+func (o *installRestrictedObserver) Close() error                { return o.inner.Close() }
+
+func (o *installRestrictedObserver) CloseWrite() error {
+	if cw, ok := o.inner.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return o.inner.Close()
+}
+
+func (o *installRestrictedObserver) SetDeadline(t time.Time) error {
+	if d, ok := o.inner.(deadliner); ok {
+		return d.SetDeadline(t)
+	}
+	return nil
+}
+
+func (o *installRestrictedObserver) Read(p []byte) (int, error) {
+	n, err := o.inner.Read(p)
+	if n > 0 {
+		if o.framedV2 && !o.passthrough {
+			o.scanFramedV2(p[:n])
+		} else {
+			o.scanRaw(p[:n])
+		}
+	}
+	return n, err
+}
+
+func (o *installRestrictedObserver) scanRaw(chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	overlap := len(installRestrictedTokenBytes) - 1
+	if len(o.tail) > 0 {
+		window := make([]byte, 0, len(o.tail)+len(chunk))
+		window = append(window, o.tail...)
+		window = append(window, chunk...)
+		if bytes.Contains(window, installRestrictedTokenBytes) {
+			o.tail = nil
+			o.once.Do(o.onDetect)
+			return
+		}
+		if len(window) > overlap {
+			o.tail = append(o.tail[:0], window[len(window)-overlap:]...)
+		} else {
+			o.tail = append(o.tail[:0], window...)
+		}
+		return
+	}
+	if bytes.Contains(chunk, installRestrictedTokenBytes) {
+		o.once.Do(o.onDetect)
+		return
+	}
+	if len(chunk) > overlap {
+		o.tail = append(o.tail[:0], chunk[len(chunk)-overlap:]...)
+	} else {
+		o.tail = append(o.tail[:0], chunk...)
+	}
+}
+
+func (o *installRestrictedObserver) scanFramedV2(chunk []byte) {
+	const (
+		idStdout    = 1
+		idStderr    = 2
+		maxID       = 5
+		maxFrameLen = 4 * 1024 * 1024
+	)
+	for len(chunk) > 0 {
+		if o.passthrough {
+			o.scanRaw(chunk)
+			return
+		}
+		if o.frameRem > 0 {
+			take := min(len(chunk), int(o.frameRem))
+			if o.frameID == idStdout || o.frameID == idStderr {
+				o.scanRaw(chunk[:take])
+			}
+			o.frameRem -= uint32(take)
+			chunk = chunk[take:]
+			continue
+		}
+		need := 5 - o.hdrHave
+		take := min(len(chunk), need)
+		copy(o.hdrBuf[o.hdrHave:], chunk[:take])
+		o.hdrHave += take
+		chunk = chunk[take:]
+		if o.hdrHave < 5 {
+			return
+		}
+		id := o.hdrBuf[0]
+		length := binary.LittleEndian.Uint32(o.hdrBuf[1:5])
+		o.hdrHave = 0
+		if id > maxID || length > maxFrameLen {
+			o.passthrough = true
+			o.scanRaw(o.hdrBuf[:])
+			continue
+		}
+		o.frameID = id
+		o.frameRem = length
+	}
 }

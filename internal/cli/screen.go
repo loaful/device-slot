@@ -1163,6 +1163,11 @@ type screenShotResult struct {
 	CaptureAgeMs uint32 `json:"capture_age_ms"`
 	Width        uint32 `json:"width,omitempty"`
 	Height       uint32 `json:"height,omitempty"`
+	// Effective display pixel dimensions oriented to match Width x Height
+	// (Android `wm size` Override/Physical size; iOS simulator main display
+	// pixels; omitted when unknown).
+	DeviceWidth  uint32 `json:"device_width,omitempty"`
+	DeviceHeight uint32 `json:"device_height,omitempty"`
 	Fresh        bool   `json:"fresh"`
 	LastObserved bool   `json:"last_observed"`
 	Socket       string `json:"socket,omitempty"`
@@ -1174,7 +1179,11 @@ func textScreenShot(d any) string {
 	if r.DryRun {
 		return fmt.Sprintf("dry-run screen shot out=%s format=%s fresh=%v socket=%s", r.Path, r.Format, r.Fresh, r.Socket)
 	}
-	return fmt.Sprintf("saved %s (%s, %d bytes, %dx%d, epoch=%d, seq=%d, age=%dms)", r.Path, r.Format, r.Bytes, r.Width, r.Height, r.Epoch, r.Seq, r.CaptureAgeMs)
+	dims := fmt.Sprintf("%dx%d", r.Width, r.Height)
+	if r.DeviceWidth > 0 && r.DeviceHeight > 0 {
+		dims += fmt.Sprintf(", device %dx%d", r.DeviceWidth, r.DeviceHeight)
+	}
+	return fmt.Sprintf("saved %s (%s, %d bytes, %s, epoch=%d, seq=%d, age=%dms)", r.Path, r.Format, r.Bytes, dims, r.Epoch, r.Seq, r.CaptureAgeMs)
 }
 
 func runScreenShot(env *registry.Env, in registry.Input) (registry.Result, error) {
@@ -1257,6 +1266,8 @@ func runScreenShot(env *registry.Env, in registry.Input) (registry.Result, error
 			CaptureAgeMs: shot.CaptureAgeMs,
 			Width:        shot.Width,
 			Height:       shot.Height,
+			DeviceWidth:  shot.DeviceWidth,
+			DeviceHeight: shot.DeviceHeight,
 			Fresh:        fresh,
 			LastObserved: true,
 			Socket:       sockPath,

@@ -18,11 +18,11 @@
     "tests/screen-browser/src/ui/page.ts": "748a3df4a58514d3aaeb409a2ea34852412f87130bed31c6463adc7f520f655a",
     "tests/screen-browser/src/ui/session.ts": "12149657592d60bd98ecdaa4e8d77bd52bc9b50ae0d5b1f54992b49da5f7a4ee",
     "tests/screen-browser/src/ui/tokens.css": "596c5fcfa9c5fe0a19855bac4409b5094bb6232b46272d869bf01965a028a496",
-    "tests/screen-browser/src/wire.ts": "95001a99691d11d46d25e811e1a67dcfbea07cea99844ea4836daed7cde4f129"
+    "tests/screen-browser/src/wire.ts": "b5ef3fc964b54c1554d819e690219e4c84e75e412dd9e61f6894335d7b95030e"
   },
   "outputs": {
     "internal/screenui/assets/app.css": "86c7e63fdc9e7196601309dcca475e8c159d4cd3ba747d413c5b581c80150959",
-    "internal/screenui/assets/app.js": "aa07fb081f7cc42160aec8c722857e635eba5f6fbcfb5b604ec574c26a0ff53b",
+    "internal/screenui/assets/app.js": "04479c78a123917bfefa7fdde738a72207890610179586bf82ff2f1203ae059c",
     "internal/screenui/assets/index.html": "91f9ec026036ac99e3f1b3a4a9db6549cf1b8fbd88b2a7dd233265193d57affd",
     "internal/screenui/assets/tokens.css": "596c5fcfa9c5fe0a19855bac4409b5094bb6232b46272d869bf01965a028a496"
   }

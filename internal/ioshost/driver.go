@@ -61,6 +61,10 @@ type WDAHandle struct {
 	SessionID string
 	// Window is the cached WDA window size in iOS points.
 	Window wda.WindowSize
+	// DisplayWidth and DisplayHeight are the simulator's physical display pixel
+	// dimensions when available (0 when unknown).
+	DisplayWidth  uint32
+	DisplayHeight uint32
 	// DeleteSession runs DELETE /session/{sid} ONLY on a normal release before
 	// the Owner Stop barrier begins (never called under Owner Stop or after the barrier).
 	DeleteSession func(ctx context.Context) error
@@ -571,16 +575,18 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 				audit(why)
 			}
 			scr, err := screen.NewIOSHostScreen(screen.IOSScreenConfig{
-				WDA:         handle.Source,
-				Video:       handle.Video,
-				OnFallback:  onFallback,
-				SessionID:   handle.SessionID,
-				Rights:      screen.Rights(d.ticket.Rights),
-				DeviceKind:  d.ticket.DeviceKind,
-				DeviceName:  d.deviceModel,
-				Window:      handle.Window,
-				CheckActive: d.CheckActive,
-				Now:         spec.Now,
+				WDA:          handle.Source,
+				Video:        handle.Video,
+				OnFallback:   onFallback,
+				SessionID:    handle.SessionID,
+				Rights:       screen.Rights(d.ticket.Rights),
+				DeviceKind:   d.ticket.DeviceKind,
+				DeviceName:   d.deviceModel,
+				Window:       handle.Window,
+				DeviceWidth:  handle.DisplayWidth,
+				DeviceHeight: handle.DisplayHeight,
+				CheckActive:  d.CheckActive,
+				Now:          spec.Now,
 			})
 			if err != nil {
 				if handle.Abort != nil {
@@ -675,6 +681,8 @@ type wdaLaunchParams struct {
 	lsofPath         string
 	usbmuxSock       string
 	onCleanupPending func(err error)
+	displayW         int
+	displayH         int
 }
 
 func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error) {
@@ -773,8 +781,38 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 		return WDAHandle{}, err
 	}
 
+	videoProcs := ios.NewProcessTracker()
+	var (
+		dispCancel context.CancelFunc
+		dispCh     chan [2]uint32
+		dispDone   chan struct{}
+	)
+	if p.target.IsSimulator && p.xcrunPath != "" {
+		dispCtx, cancel := context.WithTimeout(ctx, time.Second)
+		dispCancel = cancel
+		dispCh = make(chan [2]uint32, 1)
+		dispDone = make(chan struct{})
+		go func() {
+			defer close(dispDone)
+			defer cancel()
+			if dw, dh, derr := (ios.Runner{Environ: p.environ}).SimulatorDisplay(dispCtx, videoProcs, p.xcrunPath, p.target); derr == nil && dw > 0 && dh > 0 {
+				dispCh <- [2]uint32{uint32(dw), uint32(dh)}
+			}
+		}()
+	}
+	stopDisp := func() {
+		if dispCancel != nil {
+			dispCancel()
+		}
+		if dispDone != nil {
+			<-dispDone
+		}
+	}
+
 	sid, err := client.CreateSession(ctx)
 	if err != nil {
+		stopDisp()
+		_ = videoProcs.Abort(envelope.CodeCapabilityUnsupported)
 		_ = client.Abort(envelope.CodeCapabilityUnsupported)
 		aerr := runner.Abort(envelope.CodeCapabilityUnsupported)
 		cerr := runner.WaitCleanup()
@@ -785,6 +823,8 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 	}
 	win, err := client.WindowSize(ctx, sid)
 	if err != nil {
+		stopDisp()
+		_ = videoProcs.Abort(envelope.CodeCapabilityUnsupported)
 		_ = client.Abort(envelope.CodeCapabilityUnsupported)
 		aerr := runner.Abort(envelope.CodeCapabilityUnsupported)
 		cerr := runner.WaitCleanup()
@@ -794,12 +834,33 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "query WDA window size"}
 	}
 
-	videoProcs := ios.NewProcessTracker()
+	var displayW, displayH uint32
+	if dispCh != nil {
+		select {
+		case dims := <-dispCh:
+			displayW, displayH = dims[0], dims[1]
+		default:
+			t := time.NewTimer(200 * time.Millisecond)
+			select {
+			case dims := <-dispCh:
+				displayW, displayH = dims[0], dims[1]
+			case <-t.C:
+			case <-ctx.Done():
+			}
+			t.Stop()
+		}
+		stopDisp()
+		if displayW > 0 && displayH > 0 {
+			p.displayW, p.displayH = int(displayW), int(displayH)
+		}
+	}
 	return WDAHandle{
-		Source:    client,
-		Video:     videoSource(p, client, sid, runner.Alive, videoProcs),
-		SessionID: sid,
-		Window:    win,
+		Source:        client,
+		Video:         videoSource(p, client, sid, runner.Alive, videoProcs),
+		SessionID:     sid,
+		Window:        win,
+		DisplayWidth:  displayW,
+		DisplayHeight: displayH,
 		DeleteSession: func(dctx context.Context) error {
 			return client.DeleteSession(dctx, sid)
 		},

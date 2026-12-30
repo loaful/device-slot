@@ -34,24 +34,29 @@ type Config struct {
 	// before leaseDir is locked to 0500, allowing sibling per-lease sockets such
 	// as screen.sock to share the same 0500 directory (v0.5.0 spec §3.1).
 	BeforeLockDir func(leaseDir string) error
+	// OnInstallUserRestricted optionally runs when a package-install stream
+	// emits INSTALL_FAILED_USER_RESTRICTED, letting the CLI emit a structured
+	// non-retryable device_prompt_required diagnostic event.
+	OnInstallUserRestricted func(service string)
 }
 
 // Server serves the ADB smart-socket protocol over a private per-lease AF_UNIX
 // socket inside a 0500 tool-owned lease directory (spec §5, §5.1–§5.4, §8.2).
 type Server struct {
-	session   adbbridge.LeaseSession
-	policy    adbproto.Policy
-	stateDir  string
-	leaseID   string
-	leaseDir  string
-	sockPath  string
-	ln        net.Listener
-	srvCtx    context.Context
-	srvCancel context.CancelFunc
-	revoked   atomic.Bool
-	closing   chan struct{}
-	watchDone chan struct{}
-	closeOnce sync.Once
+	session                 adbbridge.LeaseSession
+	policy                  adbproto.Policy
+	stateDir                string
+	leaseID                 string
+	leaseDir                string
+	sockPath                string
+	ln                      net.Listener
+	srvCtx                  context.Context
+	srvCancel               context.CancelFunc
+	revoked                 atomic.Bool
+	closing                 chan struct{}
+	watchDone               chan struct{}
+	closeOnce               sync.Once
+	onInstallUserRestricted func(service string)
 
 	connMu sync.Mutex
 	closed bool
@@ -174,20 +179,21 @@ func Start(cfg Config) (*Server, error) {
 
 	srvCtx, srvCancel := context.WithCancel(context.Background())
 	s := &Server{
-		session:   cfg.Session,
-		policy:    cfg.Policy,
-		stateDir:  cfg.StateDir,
-		leaseID:   meta.LeaseID,
-		leaseDir:  leaseDir,
-		sockPath:  sockPath,
-		ln:        ln,
-		srvCtx:    srvCtx,
-		srvCancel: srvCancel,
-		closing:   make(chan struct{}),
-		watchDone: make(chan struct{}),
-		conns:     map[net.Conn]struct{}{},
-		forwards:  map[uint16]*forwardEntry{},
-		reverses:  map[uint16]*reverseClientEntry{},
+		session:                 cfg.Session,
+		policy:                  cfg.Policy,
+		stateDir:                cfg.StateDir,
+		leaseID:                 meta.LeaseID,
+		leaseDir:                leaseDir,
+		sockPath:                sockPath,
+		ln:                      ln,
+		srvCtx:                  srvCtx,
+		srvCancel:               srvCancel,
+		closing:                 make(chan struct{}),
+		watchDone:               make(chan struct{}),
+		onInstallUserRestricted: cfg.OnInstallUserRestricted,
+		conns:                   map[net.Conn]struct{}{},
+		forwards:                map[uint16]*forwardEntry{},
+		reverses:                map[uint16]*reverseClientEntry{},
 	}
 	// On h5 leases without a custom PID authorizer, delegate single-PID
 	// authorization directly to LeaseSession.AuthorizeWebViewPID with a strict
@@ -540,6 +546,11 @@ func (s *Server) handleConn(conn net.Conn) {
 			return
 		}
 		pf.Detach()
+		if s.onInstallUserRestricted != nil && adbproto.IsPackageInstallService(req) {
+			stream = newInstallRestrictedObserver(stream, adbproto.IsShellV2FramedService(req), func() {
+				s.onInstallUserRestricted(req)
+			})
+		}
 		spliceADBService(ctx, prefetchedConn{Conn: conn, pf: pf}, stream)
 		return
 	}

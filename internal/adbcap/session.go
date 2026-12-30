@@ -99,10 +99,14 @@ func decodeRPCError(r rpcResponse) error {
 		return nil
 	}
 	if r.Code == envelope.CodeServiceNotAllowed {
-		return &adbproto.ServiceNotAllowedError{
+		sna := &adbproto.ServiceNotAllowedError{
 			Service: r.Service,
 			Reason:  r.Reason,
 		}
+		if r.Reason == adbproto.UnboundedLogcatReason {
+			sna.WireHint = r.Reason
+		}
+		return sna
 	}
 	code := r.Code
 	if code == "" {
