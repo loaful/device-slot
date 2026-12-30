@@ -165,6 +165,7 @@ func borrowVerbs(program string) []*registry.Verb {
 			Text: textBorrowPreview,
 		},
 		borrowClaimVerb(program),
+		borrowExecVerb(program),
 		borrowWaitVerb(program),
 		borrowStatusVerb(program),
 		{
@@ -248,7 +249,9 @@ func resolveBorrowControlSocket(stateDir, leaseID string) (string, error) {
 
 // borrowControlStatus is the reply to a `status <lease>` request on the
 // borrow --hold control socket: the hold deadline and the screen.sock this
-// hold serves ("" without screen rights).
+// hold serves ("" without screen rights). Its JSON fields stay strictly
+// frozen so older CLIs with DisallowUnknownFields() can attach screen UI to
+// a newer borrow worker.
 type borrowControlStatus struct {
 	LeaseID      string      `json:"lease_id"`
 	Serial       string      `json:"serial"`
@@ -260,6 +263,26 @@ type borrowControlStatus struct {
 	Link *lend.LinkStatus `json:"link,omitempty"`
 	// linkFn reads Link (nil: none); never serialized.
 	linkFn func() lend.LinkStatus
+	// execEnv and acceptExec serve the separate `exec_env <lease>` op without
+	// changing the `status <lease>` wire shape; never serialized.
+	execEnv    *borrowControlExecEnv
+	acceptExec func() error
+}
+
+// borrowControlExecEnv is the reply to an `exec_env <lease>` request on the
+// borrow --hold control socket: the complete, typed endpoints needed by
+// `borrow exec --lease`.
+type borrowControlExecEnv struct {
+	LeaseID         string      `json:"lease_id"`
+	Platform        string      `json:"platform"`
+	DeviceKind      string      `json:"device_kind,omitempty"`
+	Serial          string      `json:"serial"`
+	Rights          lend.Rights `json:"rights,omitempty"`
+	ExpiresUnix     int64       `json:"expires_unix"`
+	ADBServerSocket string      `json:"adb_server_socket,omitempty"`
+	AndroidSerial   string      `json:"android_serial,omitempty"`
+	IOSSocket       string      `json:"ios_socket,omitempty"`
+	ScreenSocket    string      `json:"screen_socket,omitempty"`
 }
 
 // borrowControlServer serves one-line `<op> <id> [args]` requests on an
@@ -286,8 +309,9 @@ func startBorrowControlServer(stateDir, leaseID string, status borrowControlStat
 	if onRelease == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "borrow control server requires stateDir, leaseID, and onRelease")
 	}
-	return bindBorrowControl(stateDir, leaseID, "lease", map[string]int{"status": 0, "release": 0}, func(op string, _ []string) string {
-		if op == "status" {
+	return bindBorrowControl(stateDir, leaseID, "lease", map[string]int{"status": 0, "exec_env": 0, "release": 0}, func(op string, _ []string) string {
+		switch op {
+		case "status":
 			st := status
 			st.LeaseID = leaseID
 			if st.linkFn != nil {
@@ -296,8 +320,23 @@ func startBorrowControlServer(stateDir, leaseID string, status borrowControlStat
 			}
 			raw, _ := json.Marshal(st)
 			return "OK " + string(raw)
+		case "exec_env":
+			if status.acceptExec != nil {
+				if err := status.acceptExec(); err != nil {
+					ae := envelope.As(err)
+					return fmt.Sprintf("ERR %s %s", ae.Code, ae.Message)
+				}
+			}
+			if status.execEnv == nil {
+				return fmt.Sprintf("ERR %s borrow session %s does not expose exec endpoints", envelope.CodeCapabilityUnsupported, leaseID)
+			}
+			ev := *status.execEnv
+			ev.LeaseID = leaseID
+			raw, _ := json.Marshal(ev)
+			return "OK " + string(raw)
+		default:
+			return fmt.Sprintf("OK confirmed=%v", onRelease())
 		}
-		return fmt.Sprintf("OK confirmed=%v", onRelease())
 	})
 }
 
@@ -496,6 +535,41 @@ func requestBorrowControlStatus(ctx context.Context, stateDir, leaseID string) (
 		return borrowControlStatus{}, envelope.New(envelope.CodeInternal, "malformed borrow status reply for lease %s", leaseID)
 	}
 	return st, nil
+}
+
+// requestBorrowControlExecEnv reads typed exec endpoints from a live
+// borrow --hold worker via the dedicated `exec_env <lease>` control op.
+func requestBorrowControlExecEnv(ctx context.Context, stateDir, leaseID string) (borrowControlExecEnv, error) {
+	reply, _, err := borrowControlCall(ctx, stateDir, leaseID, "exec_env")
+	if err != nil {
+		return borrowControlExecEnv{}, err
+	}
+	raw, ok := strings.CutPrefix(reply, "OK ")
+	if !ok {
+		if isLegacyUnsupportedControlOp(reply) {
+			return borrowControlExecEnv{}, legacyBorrowExecError(leaseID)
+		}
+		return borrowControlExecEnv{}, borrowControlReplyError(reply)
+	}
+	var ev borrowControlExecEnv
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ev); err != nil || ev.LeaseID != leaseID {
+		return borrowControlExecEnv{}, envelope.New(envelope.CodeInternal, "malformed borrow exec_env reply for lease %s", leaseID)
+	}
+	return ev, nil
+}
+
+func isLegacyUnsupportedControlOp(reply string) bool {
+	return reply == "ERR invalid_input malformed borrow control request"
+}
+
+func legacyBorrowExecError(leaseID string) *envelope.Error {
+	return envelope.New(
+		envelope.CodeCapabilityUnsupported,
+		"borrow --hold session %s was started by an older device-slot version that does not support `borrow exec --lease`",
+		leaseID,
+	).WithHint("restart the foreground borrow session with the updated device-slot binary, or use `device-slot borrow exec --request <id> -- <cmd...>` for detached borrows")
 }
 
 func requestBorrowControlRelease(ctx context.Context, stateDir, leaseID string) (bool, error) {
@@ -1192,10 +1266,11 @@ type callerGrantedRun struct {
 	// stopSignals ends ctx's signal capture before command mode forwards
 	// SIGINT/SIGTERM to its child.
 	stopSignals func()
-	// onLive, when set, receives the hold endpoints and the release a
-	// `borrow release` would run, instead of printing the hold envelope
-	// (a detached request). onEnded receives the cause the hold ended with.
-	onLive  func(info borrowHoldInfo, release func() bool)
+	// onLive, when set, receives the hold endpoints, the release a
+	// `borrow release` would run, and an admission check for new `borrow exec`
+	// lookups instead of printing the hold envelope (a detached request).
+	// onEnded receives the cause the hold ended with.
+	onLive  func(info borrowHoldInfo, release func() bool, acceptExec func() error)
 	onEnded func(cause tunnel.CloseCause)
 }
 
@@ -1790,12 +1865,59 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 	// owner_revoked/disconnect.
 	holdStopCh := make(chan struct{}, 1)
 	teardownDone := make(chan struct{})
+	var holdClosing atomic.Bool
+	acceptExec := func() error {
+		if holdClosing.Load() {
+			return envelope.New(envelope.CodeLeaseExpired, "borrow session %s is ending", tk.LeaseID)
+		}
+		if leaseDL.IsExpired() {
+			return envelope.New(envelope.CodeLeaseExpired, "borrow lease %s has expired", tk.LeaseID)
+		}
+		if _, revoked := remoteSess.TerminalNotice(); revoked {
+			return envelope.New(envelope.CodePreempted, "borrow session %s was revoked", tk.LeaseID)
+		}
+		select {
+		case <-remoteSess.Done():
+			return envelope.New(envelope.CodeLeaseExpired, "borrow session %s has ended", tk.LeaseID)
+		default:
+		}
+		return nil
+	}
 	linkNow := lease.LinkStatus
-	bctlStatus := borrowControlStatus{Serial: displaySerial, Rights: grantedRights, ExpiresUnix: expiresWall.Unix(), linkFn: linkNow}
+	execEnv := &borrowControlExecEnv{
+		LeaseID:     tk.LeaseID,
+		Platform:    tk.Platform,
+		DeviceKind:  tk.DeviceKind,
+		Serial:      displaySerial,
+		Rights:      grantedRights,
+		ExpiresUnix: expiresWall.Unix(),
+	}
+	if tk.Platform == tunnel.PlatformIOS {
+		if iosSockSrv != nil {
+			execEnv.IOSSocket = iosSockSrv.SocketPath()
+		}
+	} else {
+		execEnv.AndroidSerial = tk.Serial
+		if adapterSrv != nil {
+			execEnv.ADBServerSocket = adapterSrv.ADBServerSocketEnv()
+		}
+	}
+	if screenProxy != nil {
+		execEnv.ScreenSocket = screenProxy.SocketPath()
+	}
+	bctlStatus := borrowControlStatus{
+		Serial:      displaySerial,
+		Rights:      grantedRights,
+		ExpiresUnix: expiresWall.Unix(),
+		linkFn:      linkNow,
+		execEnv:     execEnv,
+		acceptExec:  acceptExec,
+	}
 	if screenProxy != nil {
 		bctlStatus.ScreenSocket = screenProxy.SocketPath()
 	}
 	releaseHold := func() bool {
+		holdClosing.Store(true)
 		select {
 		case holdStopCh <- struct{}{}:
 		default:
@@ -1847,6 +1969,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 			screenui.Lease{LeaseID: tk.LeaseID, Serial: displaySerial, ExpiresAt: expiresWall},
 			linkNow,
 			func(rctx context.Context) error {
+				holdClosing.Store(true)
 				select {
 				case holdStopCh <- struct{}{}:
 				default:
@@ -1868,7 +1991,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		}
 	}
 	if r.onLive != nil {
-		r.onLive(holdInfo, releaseHold)
+		r.onLive(holdInfo, releaseHold, acceptExec)
 	} else {
 		meta := envelope.MetaFor(r.command, env.Now(), true)
 		meta.TraceID = env.TraceID
@@ -1923,6 +2046,8 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		}
 	}
 	ticker.Stop()
+	// Refuse new `borrow exec` lookups immediately before teardown starts.
+	holdClosing.Store(true)
 
 	releaseDetail := string(endCause)
 	if wdaFatalEnd != nil {

@@ -364,6 +364,10 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--relay-max-fps`: H.264 max video FPS while the lease runs over the relay or TURN (<= 60, default 20); more is smoother and costs the broker more messages; a direct path keeps its own 60
   - `--relay-bit-rate`: H.264 video bit rate bps while the lease runs over the relay or TURN (<= 2000000, default 1000000); a direct path keeps its own 8000000
   - `--dry-run`: read and check the link (grammar, clock, trusted broker) and print its terms without contacting the broker
+- `device-slot borrow exec [--request <id>] [--lease <id>] [--dry-run] -- <cmd...>` — run one command with an active remote borrow's env injected without releasing the borrow (mutating, --dry-run)
+  - `--request`: request id printed by borrow --detach or borrow claim --detach (br-...)
+  - `--lease`: exact lease id of an active borrow --hold or borrow --ui session (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: resolve live borrow endpoints and command without running the command
 - `device-slot borrow wait [--request <id>] [--timeout <duration>]` — wait for a `borrow --detach` request to go live and print its endpoints (read-only)
   - `--request`: request id printed by borrow --detach (br-...)
   - `--timeout`: how long to wait for live (0..10m, default 5m); never cancels the request

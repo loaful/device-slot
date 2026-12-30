@@ -71,7 +71,8 @@ type borrowRequest struct {
 	offerExpires time.Time
 	leaseID      string
 	hold         *borrowHoldInfo
-	release      func() bool // live-phase release; nil before live
+	release      func() bool  // live-phase release; nil before live
+	acceptExec   func() error // live-phase admission check for new borrow exec lookups
 	releasing    bool
 	unpublished  bool
 	finishing    bool
@@ -100,7 +101,7 @@ func startBorrowRequest(stateDir string, pid int, now func() time.Time, cancel c
 	if err := store.WriteBorrowRequest(stateDir, r.rec, now()); err != nil {
 		return nil, err
 	}
-	srv, err := bindBorrowControl(stateDir, id, "request", map[string]int{"status": 0, "wait": 1, "release": 0}, r.handle)
+	srv, err := bindBorrowControl(stateDir, id, "request", map[string]int{"status": 0, "wait": 1, "exec_env": 0, "release": 0}, r.handle)
 	if err != nil {
 		r.rec.Outcome, r.rec.Code, r.rec.EndedUnix = store.BorrowOutcomeFailed, envelope.As(err).Code, now().Unix()
 		_ = store.WriteBorrowRequest(stateDir, r.rec, now())
@@ -137,13 +138,13 @@ func (r *borrowRequest) connecting() {
 	}
 }
 
-func (r *borrowRequest) live(info borrowHoldInfo, release func() bool) {
+func (r *borrowRequest) live(info borrowHoldInfo, release func() bool, acceptExec func() error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.phase == borrowPhaseEnded {
 		return
 	}
-	r.hold, r.release, r.leaseID = &info, release, info.LeaseID
+	r.hold, r.release, r.acceptExec, r.leaseID = &info, release, acceptExec, info.LeaseID
 	r.transitionLocked(borrowPhaseLive)
 }
 
@@ -203,7 +204,7 @@ func (r *borrowRequest) finish(runErr error, interrupted bool) {
 	_ = store.WriteBorrowRequest(r.stateDir, rec, r.now())
 	r.mu.Lock()
 	r.rec = rec
-	r.hold, r.release = nil, nil
+	r.hold, r.release, r.acceptExec = nil, nil, nil
 	r.transitionLocked(borrowPhaseEnded)
 	r.mu.Unlock()
 	_ = r.srv.Close()
@@ -264,6 +265,22 @@ func (r *borrowRequest) handle(op string, args []string) string {
 		}
 		st := r.statusLocked()
 		r.mu.Unlock()
+		return replyJSON(st)
+	case "exec_env":
+		r.mu.Lock()
+		if r.phase == borrowPhaseLive && (r.releasing || r.finishing) {
+			r.mu.Unlock()
+			return fmt.Sprintf("ERR %s borrow request %s is ending", envelope.CodeLeaseExpired, r.id)
+		}
+		accept := r.acceptExec
+		st := r.statusLocked()
+		r.mu.Unlock()
+		if st.Phase == borrowPhaseLive && accept != nil {
+			if err := accept(); err != nil {
+				ae := envelope.As(err)
+				return fmt.Sprintf("ERR %s %s", ae.Code, ae.Message)
+			}
+		}
 		return replyJSON(st)
 	case "release":
 		return fmt.Sprintf("OK confirmed=%v", r.doRelease())
@@ -348,6 +365,34 @@ func queryBorrowRequest(ctx context.Context, stateDir, id, op string, waitFor ti
 		dec.DisallowUnknownFields()
 		if derr := dec.Decode(&st); derr != nil || st.RequestID != id {
 			return borrowRequestStatus{}, envelope.New(envelope.CodeInternal, "malformed borrow request reply for %s", id)
+		}
+		return st, nil
+	}
+	if envelope.As(err).Code != envelope.CodeNotFound {
+		return borrowRequestStatus{}, err
+	}
+	return borrowRequestFromRecord(stateDir, id)
+}
+
+// queryBorrowRequestExec asks the worker via `exec_env` (which enforces live
+// deadline and teardown admission before returning Hold), falling back to
+// `status` only for legacy detached workers that predate `exec_env`, and to
+// the persisted terminal record once the worker has exited.
+func queryBorrowRequestExec(ctx context.Context, stateDir, id string) (borrowRequestStatus, error) {
+	reply, _, err := borrowControlCallWithin(ctx, stateDir, id, borrowControlDialTimeout, "exec_env")
+	if err == nil {
+		raw, ok := strings.CutPrefix(reply, "OK ")
+		if !ok {
+			if isLegacyUnsupportedControlOp(reply) {
+				return queryBorrowRequest(ctx, stateDir, id, "status", 0)
+			}
+			return borrowRequestStatus{}, borrowControlReplyError(reply)
+		}
+		var st borrowRequestStatus
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if derr := dec.Decode(&st); derr != nil || st.RequestID != id {
+			return borrowRequestStatus{}, envelope.New(envelope.CodeInternal, "malformed borrow request exec_env reply for %s", id)
 		}
 		return st, nil
 	}

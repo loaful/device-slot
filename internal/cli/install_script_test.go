@@ -132,18 +132,18 @@ func TestInstallScript(t *testing.T) {
 			t.Fatalf("installed version check failed: err=%v out=%s", err, string(verOut))
 		}
 
-		// Verify skill files installed by real `device-slot skill install`.
-		skillPath := filepath.Join(home, ".agents", "skills", skill.Name, "SKILL.md")
-		gotSkill, err := os.ReadFile(skillPath)
-		if err != nil || string(gotSkill) != skill.Doc {
-			t.Fatalf("installed SKILL.md mismatch: err=%v", err)
-		}
-		for _, ref := range skill.ReferenceNames() {
-			refPath := filepath.Join(home, ".agents", "skills", skill.Name, "references", ref)
-			gotRef, rerr := os.ReadFile(refPath)
-			if rerr != nil || string(gotRef) != skill.References[ref] {
-				t.Fatalf("installed reference %s mismatch: err=%v", ref, rerr)
+		// Non-interactive piped install defaults to binary-only: never touch
+		// ~/.agents/skills or ~/.claude/skills without --install-skill or --skill-dir.
+		for _, untouched := range []string{
+			filepath.Join(home, ".agents"),
+			filepath.Join(home, ".claude"),
+		} {
+			if _, statErr := os.Stat(untouched); !os.IsNotExist(statErr) {
+				t.Fatalf("non-interactive default must not touch %s (err=%v)", untouched, statErr)
 			}
+		}
+		if !strings.Contains(stdout, "Skill: skipped (non-interactive binary-only default") {
+			t.Fatalf("expected binary-only skill skip summary, got:\n%s", stdout)
 		}
 
 		// Verify .bashrc and .zshrc were updated cleanly and actually put device-slot on PATH.
@@ -169,13 +169,21 @@ func TestInstallScript(t *testing.T) {
 			t.Fatalf("sourcing .bashrc did not expose installed device-slot: err=%v out=%q want=%q", err, string(whichOut), installedBin)
 		}
 
-		// Second run must be idempotent: zero duplicate PATH blocks and unchanged skill.
+		// Second run must be idempotent: zero duplicate PATH blocks and still binary-only.
 		stdout2, stderr2, err := runPiped(t, env)
 		if err != nil {
 			t.Fatalf("second install.sh run failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout2, stderr2)
 		}
-		if !strings.Contains(stdout2, "(unchanged)") {
-			t.Fatalf("expected unchanged skill status on rerun, got:\n%s", stdout2)
+		if !strings.Contains(stdout2, "Skill: skipped (non-interactive binary-only default") {
+			t.Fatalf("expected binary-only skill skip summary on rerun, got:\n%s", stdout2)
+		}
+		for _, untouched := range []string{
+			filepath.Join(home, ".agents"),
+			filepath.Join(home, ".claude"),
+		} {
+			if _, statErr := os.Stat(untouched); !os.IsNotExist(statErr) {
+				t.Fatalf("non-interactive rerun must not touch %s (err=%v)", untouched, statErr)
+			}
 		}
 		bashAfter2, _ := os.ReadFile(bashrc)
 		zshAfter2, _ := os.ReadFile(zshrc)
@@ -184,6 +192,91 @@ func TestInstallScript(t *testing.T) {
 		}
 		if !bytes.Equal(zshAfter1, zshAfter2) {
 			t.Fatalf(".zshrc changed on idempotent rerun:\n--- before\n%s\n--- after\n%s", zshAfter1, zshAfter2)
+		}
+	})
+
+	t.Run("piped_install_skill_opt_in_and_idempotent_rerun", func(t *testing.T) {
+		srv := upgradetest.Serve(t, upgradetest.Release{
+			Tag:    testTag,
+			GOOS:   runtime.GOOS,
+			GOARCH: runtime.GOARCH,
+			Binary: string(realBinBytes),
+		})
+		home := t.TempDir()
+		env := baseEnv(home, cleanSystemPath, "/bin/bash", srv.URL)
+
+		stdout, stderr, err := runPiped(t, env, "--no-input", "--install-skill")
+		if err != nil {
+			t.Fatalf("install.sh --no-input --install-skill failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		skillPath := filepath.Join(home, ".agents", "skills", skill.Name, "SKILL.md")
+		gotSkill, err := os.ReadFile(skillPath)
+		if err != nil || string(gotSkill) != skill.Doc {
+			t.Fatalf("installed SKILL.md mismatch: err=%v", err)
+		}
+		for _, ref := range skill.ReferenceNames() {
+			refPath := filepath.Join(home, ".agents", "skills", skill.Name, "references", ref)
+			gotRef, rerr := os.ReadFile(refPath)
+			if rerr != nil || string(gotRef) != skill.References[ref] {
+				t.Fatalf("installed reference %s mismatch: err=%v", ref, rerr)
+			}
+		}
+
+		// Rerunning with DEVICE_SLOT_INSTALL_SKILL=1 stays idempotent and reports unchanged.
+		stdout2, stderr2, err := runPiped(t, append(append([]string{}, env...), "DEVICE_SLOT_INSTALL_SKILL=1"), "--no-input")
+		if err != nil {
+			t.Fatalf("second opt-in install.sh run failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout2, stderr2)
+		}
+		if !strings.Contains(stdout2, "(unchanged)") {
+			t.Fatalf("expected unchanged skill status on opt-in rerun, got:\n%s", stdout2)
+		}
+
+		// Even when both ~/.agents/skills and ~/.claude/skills already exist,
+		// plain piped and --no-input reruns must leave both untouched.
+		claudeSkillDir := filepath.Join(home, ".claude", "skills", skill.Name)
+		if err := os.MkdirAll(claudeSkillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		claudeSkillPath := filepath.Join(claudeSkillDir, "SKILL.md")
+		if err := os.WriteFile(skillPath, []byte("custom-agents-marker"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(claudeSkillPath, []byte("custom-claude-marker"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name    string
+			args    []string
+			wantMsg string
+		}{
+			{"piped_rerun", nil, "Skill: skipped (non-interactive binary-only default"},
+			{"no_input_rerun", []string{"--no-input"}, "Skill: skipped (--no-input binary-only default"},
+		} {
+			outRun, errRun, rerr := runPiped(t, env, tc.args...)
+			if rerr != nil {
+				t.Fatalf("%s failed: %v\nstdout:\n%s\nstderr:\n%s", tc.name, rerr, outRun, errRun)
+			}
+			if !strings.Contains(outRun, tc.wantMsg) {
+				t.Fatalf("%s expected %q, got:\n%s", tc.name, tc.wantMsg, outRun)
+			}
+			if got, err := os.ReadFile(skillPath); err != nil || string(got) != "custom-agents-marker" {
+				t.Fatalf("%s modified ~/.agents skill: err=%v got=%q", tc.name, err, string(got))
+			}
+			if got, err := os.ReadFile(claudeSkillPath); err != nil || string(got) != "custom-claude-marker" {
+				t.Fatalf("%s modified ~/.claude skill: err=%v got=%q", tc.name, err, string(got))
+			}
+		}
+
+		// Opting back in with --install-skill updates both existing targets.
+		stdout4, stderr4, err := runPiped(t, env, "--no-input", "--install-skill")
+		if err != nil {
+			t.Fatalf("--no-input --install-skill rerun failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout4, stderr4)
+		}
+		if got, err := os.ReadFile(skillPath); err != nil || string(got) != skill.Doc {
+			t.Fatalf("--install-skill did not update ~/.agents skill: err=%v", err)
+		}
+		if got, err := os.ReadFile(claudeSkillPath); err != nil || string(got) != skill.Doc {
+			t.Fatalf("--install-skill did not update ~/.claude skill: err=%v", err)
 		}
 	})
 
@@ -416,6 +509,14 @@ func TestInstallScript(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(customSkillDir, skill.Name, "SKILL.md")); err != nil {
 			t.Fatalf("custom skill dir missing SKILL.md: %v", err)
 		}
+		for _, untouched := range []string{
+			filepath.Join(home, ".agents"),
+			filepath.Join(home, ".claude"),
+		} {
+			if _, statErr := os.Stat(untouched); !os.IsNotExist(statErr) {
+				t.Fatalf("--skill-dir must not touch %s (err=%v)", untouched, statErr)
+			}
+		}
 
 		// Rerunning must not duplicate the fish_add_path entry.
 		_, _, err = runPiped(t, env, "--version=v2.3.0", "--dir", customDir, "--skill-dir", customSkillDir)
@@ -473,6 +574,25 @@ func TestInstallScript(t *testing.T) {
 			if err == nil {
 				t.Fatalf("%s: expected non-zero exit", tc.name)
 			}
+		}
+
+		// Conflicting --no-skill and --install-skill must fail before any download.
+		srv := upgradetest.Serve(t, upgradetest.Release{
+			Tag:    testTag,
+			GOOS:   runtime.GOOS,
+			GOARCH: runtime.GOARCH,
+			Binary: upgradetest.ScriptReporting(testTag),
+		})
+		conflictEnv := baseEnv(t.TempDir(), cleanSystemPath, "/bin/sh", srv.URL)
+		_, conflictErr, err := runPiped(t, conflictEnv, "--no-skill", "--install-skill")
+		if err == nil {
+			t.Fatal("expected --no-skill --install-skill to fail")
+		}
+		if !strings.Contains(conflictErr, "--no-skill and --install-skill cannot be used together") {
+			t.Fatalf("unexpected conflict stderr:\n%s", conflictErr)
+		}
+		if srv.Downloads() != 0 || srv.Hits("/"+upgrade.Repo+"/releases/latest") != 0 {
+			t.Fatalf("conflicting skill flags must make zero network calls (downloads=%d latest=%d)", srv.Downloads(), srv.Hits("/"+upgrade.Repo+"/releases/latest"))
 		}
 	})
 }
