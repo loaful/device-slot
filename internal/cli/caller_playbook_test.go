@@ -125,6 +125,8 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"**Remote Caller**",
 		"**Provider helper**",
 		"**Local agent**",
+		"**Local agent + watch-along (`lease` + `lend offer --lease`)**",
+		`lend offer --lease "$DEVICE_SLOT_LEASE" --rights view`,
 		"`references/provider.md`",
 		"`references/local-slots.md`",
 		"never clicks Grant, approves, denies, or confirms on the owner's behalf",
@@ -256,6 +258,8 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"`adb logcat -d -t 200`",
 		"`timeout 15s adb logcat --pid=\"$PID\"`",
 		"`ADB_SERVER_SOCKET`",
+		"`device-slot borrow exec --request <id> -- <cmd...>`",
+		"`device_width`/`device_height`",
 		"`adb kill-server`",
 		"`adb connect`",
 		"`adb root`",
@@ -271,7 +275,8 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"Only when `borrow` or an in-lease `adb` command fails",
 		"`device-slot version`",
 		"`adb version`",
-		"`INSTALL_FAILED_USER_RESTRICTED`",
+		"`error.hint`",
+		"`error.next_action`",
 		"`borrow_ended`",
 		"emits `borrow_ended` on stderr only on abnormal termination",
 	} {
@@ -279,10 +284,20 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 			t.Errorf("references/troubleshooting.md lacks %q", want)
 		}
 	}
+	// Redundant manual error-code prose table is pruned now that every envelope
+	// error carries actionable hint/next_action and commands.md auto-generates it.
+	if strings.Contains(troubleDoc, "**Errors.**") {
+		t.Errorf("references/troubleshooting.md should not duplicate the manual **Errors.** lookup table")
+	}
 
 	provDoc := skill.References["provider.md"]
-	if !strings.Contains(provDoc, "device-slot lend setup --broker") {
-		t.Errorf("references/provider.md must route humans to lend setup")
+	for _, want := range []string{
+		"device-slot lend setup --broker",
+		`lend offer --lease "$DEVICE_SLOT_LEASE" --rights view`,
+	} {
+		if !strings.Contains(provDoc, want) {
+			t.Errorf("references/provider.md lacks %q", want)
+		}
 	}
 	for _, doc := range []string{skill.Doc, provDoc, troubleDoc, skill.References["local-slots.md"]} {
 		if strings.Contains(doc, "provider serve") || strings.Contains(doc, "provider setup") || strings.Contains(doc, "auth login") {
@@ -470,39 +485,29 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 	}
 }
 
-// TestCallerPlaybookNamesRealErrorCodes keeps the playbook's error branches
-// in step with the envelope's closed code table: every backticked name at the
-// head of an Errors entry must be a code.
+// TestCallerPlaybookNamesRealErrorCodes verifies the shift-left contract that
+// replaced the manual troubleshooting.md **Errors.** table: every closed
+// envelope error code carries self-describing Hint and NextAction defaults and
+// is published in the auto-generated references/commands.md table.
 func TestCallerPlaybookNamesRealErrorCodes(t *testing.T) {
-	troubleDoc := skill.References["troubleshooting.md"]
-	start := strings.Index(troubleDoc, "**Errors.**")
-	if start < 0 {
-		t.Fatal("references/troubleshooting.md has no **Errors.** table")
+	cmdsDoc := skill.References["commands.md"]
+	if cmdsDoc == "" {
+		t.Fatal("references/commands.md is missing from embedded skill bundle")
 	}
 	codes := envelope.CodeMap()
-	named := 0
-	for _, line := range strings.Split(troubleDoc[start:], "\n")[1:] {
-		entry, isEntry := strings.CutPrefix(strings.TrimSpace(line), "- ")
-		if !isEntry {
-			break
-		}
-		head, _, found := strings.Cut(entry, ":")
-		if !found {
-			t.Fatalf("Errors entry without a ':' after its codes: %q", line)
-		}
-		names := regexp.MustCompile("`([^`]*)`").FindAllStringSubmatch(head, -1)
-		if len(names) == 0 {
-			t.Errorf("playbook Errors entry names no backticked code: %q", line)
-		}
-		for _, m := range names {
-			if _, ok := codes[envelope.Code(m[1])]; !ok {
-				t.Errorf("playbook Errors entry names %q, which is not an envelope error code", m[1])
-			}
-			named++
-		}
+	if len(codes) == 0 {
+		t.Fatal("envelope.CodeMap() is empty")
 	}
-	if named < 8 {
-		t.Fatalf("playbook Errors step names only %d codes", named)
+	for code, info := range codes {
+		if strings.TrimSpace(info.Hint) == "" {
+			t.Errorf("envelope code %q lacks default Hint", code)
+		}
+		if strings.TrimSpace(info.NextAction) == "" {
+			t.Errorf("envelope code %q lacks default NextAction", code)
+		}
+		if !strings.Contains(cmdsDoc, "`"+string(code)+"`") {
+			t.Errorf("references/commands.md does not document envelope code %q", code)
+		}
 	}
 }
 
