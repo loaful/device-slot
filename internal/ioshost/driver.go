@@ -781,8 +781,38 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 		return WDAHandle{}, err
 	}
 
+	videoProcs := ios.NewProcessTracker()
+	var (
+		dispCancel context.CancelFunc
+		dispCh     chan [2]uint32
+		dispDone   chan struct{}
+	)
+	if p.target.IsSimulator && p.xcrunPath != "" {
+		dispCtx, cancel := context.WithTimeout(ctx, time.Second)
+		dispCancel = cancel
+		dispCh = make(chan [2]uint32, 1)
+		dispDone = make(chan struct{})
+		go func() {
+			defer close(dispDone)
+			defer cancel()
+			if dw, dh, derr := (ios.Runner{Environ: p.environ}).SimulatorDisplay(dispCtx, videoProcs, p.xcrunPath, p.target); derr == nil && dw > 0 && dh > 0 {
+				dispCh <- [2]uint32{uint32(dw), uint32(dh)}
+			}
+		}()
+	}
+	stopDisp := func() {
+		if dispCancel != nil {
+			dispCancel()
+		}
+		if dispDone != nil {
+			<-dispDone
+		}
+	}
+
 	sid, err := client.CreateSession(ctx)
 	if err != nil {
+		stopDisp()
+		_ = videoProcs.Abort(envelope.CodeCapabilityUnsupported)
 		_ = client.Abort(envelope.CodeCapabilityUnsupported)
 		aerr := runner.Abort(envelope.CodeCapabilityUnsupported)
 		cerr := runner.WaitCleanup()
@@ -793,6 +823,8 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 	}
 	win, err := client.WindowSize(ctx, sid)
 	if err != nil {
+		stopDisp()
+		_ = videoProcs.Abort(envelope.CodeCapabilityUnsupported)
 		_ = client.Abort(envelope.CodeCapabilityUnsupported)
 		aerr := runner.Abort(envelope.CodeCapabilityUnsupported)
 		cerr := runner.WaitCleanup()
@@ -802,12 +834,24 @@ func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error)
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "query WDA window size"}
 	}
 
-	videoProcs := ios.NewProcessTracker()
 	var displayW, displayH uint32
-	if p.target.IsSimulator && p.xcrunPath != "" {
-		if dw, dh, derr := (ios.Runner{Environ: p.environ}).SimulatorDisplay(ctx, videoProcs, p.xcrunPath, p.target); derr == nil && dw > 0 && dh > 0 {
-			displayW, displayH = uint32(dw), uint32(dh)
-			p.displayW, p.displayH = dw, dh
+	if dispCh != nil {
+		select {
+		case dims := <-dispCh:
+			displayW, displayH = dims[0], dims[1]
+		default:
+			t := time.NewTimer(200 * time.Millisecond)
+			select {
+			case dims := <-dispCh:
+				displayW, displayH = dims[0], dims[1]
+			case <-t.C:
+			case <-ctx.Done():
+			}
+			t.Stop()
+		}
+		stopDisp()
+		if displayW > 0 && displayH > 0 {
+			p.displayW, p.displayH = int(displayW), int(displayH)
 		}
 	}
 	return WDAHandle{

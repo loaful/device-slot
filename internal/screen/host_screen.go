@@ -223,7 +223,8 @@ type androidSource struct {
 	cfg HostScreenConfig
 	jar *deviceJar // of the lease
 
-	single atomic.Bool // the device failed to run two encoders
+	single   atomic.Bool   // the device failed to run two encoders
+	physDims atomic.Uint64 // cached (w<<32)|h effective display dimensions across reconnects
 
 	mu      sync.Mutex
 	closed  bool
@@ -320,6 +321,7 @@ func (a *androidSource) open(ctx context.Context, lane *tunnel.ScreenLane, tier 
 		} else {
 			err := w.s.connect(ctx)
 			if err == nil {
+				a.rememberDeviceDims(w.s)
 				return w.s, nil
 			}
 			if !w.s.absent || ctx.Err() != nil {
@@ -327,7 +329,19 @@ func (a *androidSource) open(ctx context.Context, lane *tunnel.ScreenLane, tier 
 			}
 		}
 	}
-	return StartSession(ctx, cfg)
+	s, err := StartSession(ctx, cfg)
+	if err == nil {
+		a.rememberDeviceDims(s)
+	}
+	return s, err
+}
+
+func (a *androidSource) rememberDeviceDims(s *Session) {
+	if s == nil || s.physW == 0 || s.physH == 0 {
+		return
+	}
+	packed := (uint64(s.physW) << 32) | uint64(s.physH)
+	a.physDims.CompareAndSwap(0, packed)
 }
 
 // take returns the waiting server when it was launched with args. Another one
@@ -353,6 +367,8 @@ func (a *androidSource) take(lane *tunnel.ScreenLane, args string) *waitingServe
 }
 
 func (a *androidSource) session(lane *tunnel.ScreenLane, tier PathClass) SessionConfig {
+	packed := a.physDims.Load()
+	dw, dh := uint32(packed>>32), uint32(packed)
 	return SessionConfig{
 		Bridge:              a.cfg.Bridge,
 		jar:                 a.jar,
@@ -366,6 +382,8 @@ func (a *androidSource) session(lane *tunnel.ScreenLane, tier PathClass) Session
 		MaxGOPBytes:         a.cfg.MaxGOPBytes,
 		InitialCreditWindow: a.cfg.InitialCreditWindow,
 		DeferDeviceCleanup:  true,
+		DeviceWidth:         dw,
+		DeviceHeight:        dh,
 	}
 }
 

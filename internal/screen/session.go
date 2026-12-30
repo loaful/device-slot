@@ -68,6 +68,11 @@ type SessionConfig struct {
 	// Stop during startup never waits on device housekeeping. Standalone
 	// sessions leave it false and clean up synchronously.
 	DeferDeviceCleanup bool
+	// DeviceWidth and DeviceHeight optionally seed pre-discovered effective
+	// display pixel dimensions (Android `wm size` Override/Physical size) so
+	// reconnect captures do not re-query the device.
+	DeviceWidth  uint32
+	DeviceHeight uint32
 }
 
 // Session is one host-managed scrcpy-server v5.0.1 session bound to one
@@ -88,6 +93,10 @@ type Session struct {
 	deviceName string
 	physW      uint32
 	physH      uint32
+	dimMu      sync.Mutex
+	dimCancel  context.CancelFunc
+	dimCh      chan [2]uint32
+	dimDone    chan struct{}
 
 	launchedAt    time.Time
 	absent        bool // nobody answered connect: the server died while it waited, or never listened
@@ -335,6 +344,11 @@ func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	s.launchedAt = time.Now()
 	s.wrapperDone = make(chan struct{})
 	go s.watchWrapperOutput(wrapperStream, s.wrapperDone)
+	if cfg.DeviceWidth > 0 && cfg.DeviceHeight > 0 {
+		s.physW, s.physH = cfg.DeviceWidth, cfg.DeviceHeight
+	} else {
+		s.startDimProbe()
+	}
 	started = true
 	return s, nil
 }
@@ -389,7 +403,7 @@ func (s *Session) connect(ctx context.Context) error {
 	}
 
 	s.deviceName = devName
-	s.physW, s.physH = s.queryDevicePhysicalSize(ctx)
+	s.finishDimProbe(ctx)
 	s.feed.gop = NewGOPCache(initW, initH, s.cfg.MaxGOPBytes)
 	s.ctrlWriter = NewControlWriter(controlStream)
 
@@ -572,23 +586,90 @@ func (s *Session) helloFor(epoch, w, h, initCredits uint32) HelloMessage {
 	}
 }
 
-const wmSizeQueryTimeout = 1500 * time.Millisecond
+const (
+	wmSizeQueryTimeout = 500 * time.Millisecond
+	wmSizeConnectGrace = 50 * time.Millisecond
+)
+
+// startDimProbe runs best-effort `wm size` discovery in parallel with scrcpy
+// startup so optional display-size metadata never blocks media startup on a
+// slow or stalled shell stream.
+func (s *Session) startDimProbe() {
+	if s.bridge == nil {
+		return
+	}
+	qctx, cancel := context.WithTimeout(context.Background(), wmSizeQueryTimeout)
+	ch := make(chan [2]uint32, 1)
+	done := make(chan struct{})
+	s.dimMu.Lock()
+	s.dimCancel = cancel
+	s.dimCh = ch
+	s.dimDone = done
+	s.dimMu.Unlock()
+	go func() {
+		defer close(done)
+		defer cancel()
+		w, h := s.queryDevicePhysicalSize(qctx)
+		if w > 0 && h > 0 {
+			ch <- [2]uint32{w, h}
+		}
+	}()
+}
+
+// finishDimProbe harvests the in-flight `wm size` result within a short grace
+// window after scrcpy startup completes, then cancels and joins the probe.
+func (s *Session) finishDimProbe(ctx context.Context) {
+	s.dimMu.Lock()
+	ch := s.dimCh
+	s.dimMu.Unlock()
+	if ch == nil {
+		return
+	}
+	defer s.stopDimProbe()
+	select {
+	case dims := <-ch:
+		s.physW, s.physH = dims[0], dims[1]
+		return
+	default:
+	}
+	t := time.NewTimer(wmSizeConnectGrace)
+	defer t.Stop()
+	select {
+	case dims := <-ch:
+		s.physW, s.physH = dims[0], dims[1]
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
+
+func (s *Session) stopDimProbe() {
+	s.dimMu.Lock()
+	cancel := s.dimCancel
+	done := s.dimDone
+	s.dimCancel = nil
+	s.dimMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
 
 // queryDevicePhysicalSize queries `wm size` best-effort over the active lease's
-// HostBridge to obtain Android's real display coordinate dimensions (preferring
-// Override size over Physical size when set). Returns (0, 0) on any error or
-// unparseable output without failing the screen session.
+// HostBridge to obtain Android's effective display pixel dimensions (preferring
+// Override size over Physical size when set, matching Android input/UI
+// coordinates). Returns (0, 0) on any error or unparseable output without
+// failing the screen session.
 func (s *Session) queryDevicePhysicalSize(ctx context.Context) (uint32, uint32) {
 	if s.bridge == nil {
 		return 0, 0
 	}
-	qctx, cancel := context.WithTimeout(ctx, wmSizeQueryTimeout)
-	defer cancel()
-	stream, err := s.bridge.OpenHostShell(qctx, "wm size")
+	stream, err := s.bridge.OpenHostShell(ctx, "wm size")
 	if err != nil {
 		return 0, 0
 	}
-	stop := context.AfterFunc(qctx, func() { _ = stream.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
 	raw, rerr := io.ReadAll(io.LimitReader(stream, 4096))
 	stop()
 	_ = stream.Close()
@@ -598,8 +679,9 @@ func (s *Session) queryDevicePhysicalSize(ctx context.Context) (uint32, uint32) 
 	return parseWMSize(string(raw))
 }
 
-// parseWMSize parses Android `wm size` output, preferring Override size over
-// Physical size (matching Android input coordinate space).
+// parseWMSize parses Android `wm size` output into effective display pixel
+// dimensions, preferring Override size over Physical size (matching Android's
+// `input tap` and uiautomator coordinate space).
 func parseWMSize(out string) (uint32, uint32) {
 	var physW, physH uint32
 	var overW, overH uint32
@@ -990,6 +1072,7 @@ func (s *Session) abortAndCleanDevice() error {
 // closeDeviceStreams closes every device stream of the session and joins
 // the wrapper output watcher: after it, no device byte reaches any path.
 func (s *Session) closeDeviceStreams() {
+	s.stopDimProbe()
 	if s.videoStream != nil {
 		_ = s.videoStream.Close()
 	}

@@ -1163,6 +1163,9 @@ type screenShotResult struct {
 	CaptureAgeMs uint32 `json:"capture_age_ms"`
 	Width        uint32 `json:"width,omitempty"`
 	Height       uint32 `json:"height,omitempty"`
+	// Effective display pixel dimensions oriented to match Width x Height
+	// (Android `wm size` Override/Physical size; iOS simulator main display
+	// pixels; omitted when unknown).
 	DeviceWidth  uint32 `json:"device_width,omitempty"`
 	DeviceHeight uint32 `json:"device_height,omitempty"`
 	Fresh        bool   `json:"fresh"`

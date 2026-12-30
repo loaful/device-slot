@@ -203,6 +203,42 @@ func TestAndroidDeviceDimsLandscapeAlignment(t *testing.T) {
 	}
 }
 
+func TestAndroidStartSessionDoesNotBlockOnStalledWMSize(t *testing.T) {
+	f := startFakeUpstreamADB(t, "SER-HANG-1")
+	f.initWidth = 1080
+	f.initHeight = 2400
+	hang := make(chan struct{})
+	defer close(hang)
+	f.wmSizeHang = hang
+
+	bridge := newTestBridge(t, f, adbproto.FullPolicy(), "sl-hang-1", 1)
+	defer bridge.Revoke(envelope.CodePreempted)
+
+	start := time.Now()
+	sess, err := StartSession(context.Background(), SessionConfig{
+		Bridge:         bridge,
+		StateDir:       t.TempDir(),
+		Rights:         RightsView,
+		ConnectTimeout: 5 * time.Second,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer sess.Close()
+
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("StartSession blocked on stalled wm size for %v (want <= 400ms)", elapsed)
+	}
+	h := sess.Info()
+	if h.Width != 1080 || h.Height != 2400 {
+		t.Fatalf("frame dims = %dx%d, want 1080x2400", h.Width, h.Height)
+	}
+	if h.DeviceWidth != 0 || h.DeviceHeight != 0 {
+		t.Fatalf("stalled wm size should omit device dims, got %dx%d", h.DeviceWidth, h.DeviceHeight)
+	}
+}
+
 func TestIOSHelloDeviceDimsOrientation(t *testing.T) {
 	cfg := IOSScreenConfig{
 		Rights:       RightsView,

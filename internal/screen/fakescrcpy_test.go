@@ -137,6 +137,7 @@ type fakeUpstreamADB struct {
 	initWidth               uint32
 	initHeight              uint32
 	wmSizeOutput            string
+	wmSizeHang              chan struct{} // if non-nil, wm size blocks until closed or conn closes
 	deviceName              string
 	autoEmitFrames          bool
 	emitDeltasPerGOP        int
@@ -438,8 +439,22 @@ func (f *fakeUpstreamADB) handleShell(conn net.Conn, cmd string) {
 	if cmd == "wm size" {
 		f.mu.Lock()
 		out := f.wmSizeOutput
+		hang := f.wmSizeHang
 		f.mu.Unlock()
 		_ = adbproto.WriteOKAY(conn)
+		if hang != nil {
+			closed := make(chan struct{})
+			go func() {
+				var b [1]byte
+				_, _ = conn.Read(b[:])
+				close(closed)
+			}()
+			select {
+			case <-hang:
+			case <-closed:
+				return
+			}
+		}
 		if out != "" {
 			_, _ = conn.Write([]byte(out))
 		}

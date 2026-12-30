@@ -262,3 +262,117 @@ func TestRemoteADBGuardrailsEndToEnd(t *testing.T) {
 		t.Fatalf("expected OnInstallUserRestricted fired once for %q, got count=%d svc=%q", installSvc, restrictedEvents.Load(), lastRestrictedService)
 	}
 }
+
+func TestInstallRestrictedAsyncSinkDoesNotBlockADBReplyOrClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				req1, err := adbproto.ReadMessage(conn)
+				if err != nil || !strings.HasPrefix(req1, "host:tport:serial:") {
+					return
+				}
+				_ = adbproto.WriteOKAYTransport(conn, 8)
+				if _, err := adbproto.ReadMessage(conn); err != nil {
+					return
+				}
+				_ = adbproto.WriteOKAY(conn)
+				_, _ = conn.Write([]byte("Failure [INSTALL_FAILED_USER_RESTRICTED: blocked]\n"))
+			}(c)
+		}
+	}()
+
+	policy := adbcap.PolicyFor(tunnel.Capabilities{Profile: tunnel.ProfileFull})
+	now := time.Now()
+	bridge, err := adbbridge.New(adbbridge.Config{
+		Meta: adbbridge.LeaseMeta{
+			LeaseID:   "sl-guard-stall",
+			Serial:    "SER-STALL-1",
+			Fence:     1,
+			Profile:   adbproto.ProfileFull,
+			ExpiresAt: now.Add(5 * time.Minute),
+		},
+		Policy: policy,
+		DialUpstream: func(ctx context.Context) (net.Conn, error) {
+			return net.Dial("tcp", ln.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Revoke(envelope.CodePreempted)
+
+	stateDir, err := os.MkdirTemp("/tmp", "ds-guard-stall-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+
+	// Completely undrained stderr pipe: synchronous writes would deadlock both
+	// ADB reply forwarding and adapter.Close().
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	sink := newAsyncStderrSink(func(ev any) {
+		raw, _ := json.Marshal(ev)
+		_, _ = pw.Write(append(raw, '\n'))
+	}, 2)
+	defer sink.close()
+
+	adapter, err := adbadapter.Start(adbadapter.Config{
+		Session:  bridge,
+		Policy:   policy,
+		StateDir: stateDir,
+		OnInstallUserRestricted: func(svc string) {
+			sink.emit(map[string]any{"event": "device_prompt_required", "service": svc})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Send multiple installs while stderr is completely wedged.
+	for i := 0; i < 4; i++ {
+		conn, err := net.Dial("unix", adapter.SocketPath())
+		if err != nil {
+			t.Fatalf("dial adapter: %v", err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if err := adbproto.SendRequest(conn, "host:transport:SER-STALL-1"); err != nil {
+			t.Fatalf("transport: %v", err)
+		}
+		if err := adbproto.SendRequest(conn, "abb_exec:package\x00install\x00-S\x0010"); err != nil {
+			t.Fatalf("install req: %v", err)
+		}
+		body, err := io.ReadAll(conn)
+		_ = conn.Close()
+		if err != nil {
+			t.Fatalf("read install reply under blocked stderr: %v", err)
+		}
+		if !strings.Contains(string(body), adbproto.InstallUserRestrictedHint) {
+			t.Fatalf("expected inline hint despite blocked stderr, got %q", string(body))
+		}
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- adapter.Close() }()
+	select {
+	case cerr := <-closeDone:
+		if cerr != nil {
+			t.Fatalf("adapter.Close: %v", cerr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("adapter.Close deadlocked on blocked stderr pipe")
+	}
+}

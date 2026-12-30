@@ -117,17 +117,22 @@ type HelloMessage struct {
 	Rights   Rights `json:"rights"`
 	Codec    string `json:"codec"`
 	// Fallback is why an iOS screen shows MJPEG and not H.264.
-	Fallback       string   `json:"fallback,omitempty"`
-	Platform       string   `json:"platform"`
-	DeviceKind     string   `json:"device_kind"`
-	Input          []string `json:"input,omitempty"`
-	Epoch          uint32   `json:"epoch"`
-	Width          uint32   `json:"width"`
-	Height         uint32   `json:"height"`
-	DeviceWidth    uint32   `json:"device_width,omitempty"`
-	DeviceHeight   uint32   `json:"device_height,omitempty"`
-	DeviceName     string   `json:"device_name,omitempty"`
-	InitialCredits uint32   `json:"initial_credits,omitempty"`
+	Fallback   string   `json:"fallback,omitempty"`
+	Platform   string   `json:"platform"`
+	DeviceKind string   `json:"device_kind"`
+	Input      []string `json:"input,omitempty"`
+	Epoch      uint32   `json:"epoch"`
+	Width      uint32   `json:"width"`
+	Height     uint32   `json:"height"`
+	// DeviceWidth and DeviceHeight carry the device's effective display pixel
+	// dimensions oriented to match Width x Height (Android `wm size` preferring
+	// Override size over Physical size to match Android input/UI coordinates;
+	// iOS simulator main display pixels from `simctl io enumerate`; omitted
+	// when unknown).
+	DeviceWidth    uint32 `json:"device_width,omitempty"`
+	DeviceHeight   uint32 `json:"device_height,omitempty"`
+	DeviceName     string `json:"device_name,omitempty"`
+	InitialCredits uint32 `json:"initial_credits,omitempty"`
 	// StreamGen identifies the capture attachment this Hello belongs to: a
 	// decimal uint64 (JSON string for JS uint64 fidelity), >= 1, that
 	// strictly increases every time a lease-scoped capture is attached to a

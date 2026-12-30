@@ -1501,13 +1501,15 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 				return serr
 			}
 		}
+		diagSink := newAsyncStderrSink(emitStderr, 8)
+		defer diagSink.close()
 		adapterSrv, err = adbadapter.Start(adbadapter.Config{
 			Session:       adbRemoteSess,
 			Policy:        adbcap.PolicyFor(tk.Capabilities),
 			StateDir:      sockRoot,
 			BeforeLockDir: beforeLock,
 			OnInstallUserRestricted: func(_ string) {
-				emitStderr(map[string]any{
+				diagSink.emit(map[string]any{
 					"event":       string(envelope.CodeDevicePromptRequired),
 					"code":        envelope.CodeDevicePromptRequired,
 					"retryable":   false,
@@ -2174,6 +2176,49 @@ type borrowReleaseOutput struct {
 	// Set only by `borrow release --request`.
 	RequestID string `json:"request_id,omitempty"`
 	Outcome   string `json:"outcome,omitempty"`
+}
+
+// asyncStderrSink decouples optional diagnostic stderr events (such as
+// OnInstallUserRestricted) from live ADB stream I/O and adapter teardown.
+// When stderr is blocked or undrained, optional events drop instead of stalling
+// ADB replies or deadlocking adbadapter.Server.Close.
+type asyncStderrSink struct {
+	mu     sync.Mutex
+	closed bool
+	ch     chan map[string]any
+}
+
+func newAsyncStderrSink(emit func(any), cap int) *asyncStderrSink {
+	if cap <= 0 {
+		cap = 8
+	}
+	s := &asyncStderrSink{ch: make(chan map[string]any, cap)}
+	go func() {
+		for ev := range s.ch {
+			emit(ev)
+		}
+	}()
+	return s
+}
+
+func (s *asyncStderrSink) emit(ev map[string]any) {
+	s.mu.Lock()
+	if !s.closed {
+		select {
+		case s.ch <- ev:
+		default:
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *asyncStderrSink) close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.ch)
+	}
+	s.mu.Unlock()
 }
 
 func closeBorrowEndpoints(adapterSrv *adbadapter.Server, iosSockSrv *ioscap.LocalServer, screenProxy *screen.RemoteProxy) {
