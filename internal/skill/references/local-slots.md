@@ -21,7 +21,7 @@ Use this reference when devices, Android emulators, or iOS simulators are attach
   device-slot --json screen serve --serial <serial> --detach
   device-slot --json screen serve --platform ios --simulator --detach
   ```
-  Report `data.stop_argv` (`device-slot release <serial> --owner <owner> --lease <id> --fence <n>`); the lease TTL also ends it. `--wait <d>` waits for a busy slot. `screen shot` scales frames to `--max-size` (default `1920`), so pair screenshot coordinates with `device-slot screen tap` (or read `uiautomator` physical bounds before calling `adb shell input tap`).
+  Report `data.stop_argv` (`device-slot release <serial> --owner <owner> --lease <id> --fence <n>`); the lease TTL also ends it. `--wait <d>` waits for a busy slot. `screen shot --json` returns both scaled frame dimensions (`width`/`height`, for `device-slot screen tap`) and effective physical device dimensions (`device_width`/`device_height`, for `adb shell input tap` / `uiautomator`).
   - **Opt-in browser WebUI (`--ui`):** add `--ui` **only** when the user explicitly asks to mirror/preview in a browser (local physical phones are already in front of the user), or attach later with `device-slot screen ui --serial <serial>` against an active `screen.sock`. `--rights view|interact|debug` sets what the page allows (a `view` page has no Return button); `--no-open` returns a single-use `data.screen_ui_url` for the local human only (never relay or log it). Local iOS requires a verified WDA build (`device-slot lend setup --ios`) and targets already-booted simulators or online physical iOS devices.
 - **Expose debuggable Android WebView / Chrome DevTools (CDP) on `127.0.0.1`:**
   ```sh
@@ -38,6 +38,7 @@ adb -s "$ANDROID_SERIAL" shell getprop ro.product.model
 device-slot release "$ANDROID_SERIAL" --lease "$DEVICE_SLOT_LEASE"
 ```
 
+- **Remote WebUI watch-along (`lend offer --lease`)**: to let a human on a Mac watch or tap the device while you keep this local lease, pass `data.lease_id` (or `$DEVICE_SLOT_LEASE` exported via `lease --export-env`) to `device-slot --json lend offer --lease <lease_id> --rights view` (or `interact`) and send `data.claim_url` 1:1 (see [`references/provider.md`](provider.md)).
 - **Generation-named takeover (`--takeover`)**: replaces an incumbent lease owned by the **same principal** only when `--replace-lease <id>` and `--replace-fence <n>` match the active generation (`held_by_other` if another principal holds it; `superseded` if generation moved).
 - **Local `cleanup_pending` recovery**: if reverse-mapping / `scrcpy-server` teardown on Android or WDA / simulator-shutdown teardown on iOS could not be confirmed, the slot parks as `cleanup_pending` until verified clean via:
   ```sh
