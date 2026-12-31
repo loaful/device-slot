@@ -34,7 +34,7 @@ func lendOfferVerb(program string) *registry.Verb {
 			{Name: "broker", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "relay broker URL (default: the only saved one); must be one of `lend setup --broker` when any are saved"},
 			{Name: "device", Kind: registry.FlagString, Input: sanitize.ID, Help: "exact device serial, or the redacted iOS id a --dry-run printed"},
 			{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "attach a screen-only remote watch-along (--rights view|interact) to an active local lease you own"},
-			{Name: "owner", Kind: registry.FlagString, Input: sanitize.Name, Help: "principal owner matching --lease (defaults to current session owner)"},
+			{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "principal owner matching --lease (defaults to current session owner)"},
 			{Name: "platform", Kind: registry.FlagString, Input: sanitize.Name, Help: "android or ios (default: any)"},
 			{Name: "kind", Kind: registry.FlagString, Input: sanitize.Name, Default: string(lend.KindFilterAny), Help: "any (default), physical, or simulator (Android emulators and iOS simulators)"},
 			{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: string(lend.RightsInteract), Help: "view, interact (default), debug, or info (info requires --no-screen)"},
@@ -57,7 +57,7 @@ func lendOfferVerb(program string) *registry.Verb {
 		Examples: []string{
 			program + " --json lend offer --platform android --kind simulator",
 			program + " --json lend offer --platform ios --kind physical --rights view --ttl 30m",
-			program + " --json lend offer --lease sl-01 --rights view",
+			program + " --json lend offer --lease sl-01 --rights interact",
 			program + " lend offer --platform android --rights info --no-screen --dry-run",
 		},
 		Run:  runLendOffer,

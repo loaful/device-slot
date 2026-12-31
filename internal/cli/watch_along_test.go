@@ -150,3 +150,44 @@ func TestLendOfferWatchAlongTakeoverRevokesAttachedWatch(t *testing.T) {
 		t.Fatalf("expected 0 active lends after takeover, got %+v", act)
 	}
 }
+
+func TestLendOfferWatchAlongUUIDv7Owner(t *testing.T) {
+	s := newOfferSandbox(t)
+	t.Cleanup(s.killWatches)
+
+	// Codex / harness sessions inject digit-prefixed UUIDv7 owners (e.g.
+	// CODEX_THREAD_ID=01a2ca1d-...). Both implicit forwarding from the launcher
+	// into the detached child and explicit --owner with sanitize.ID characters
+	// (digits, uppercase, colons) must succeed rather than failing sanitize.Name.
+	codexEnv := map[string]string{"CODEX_THREAD_ID": "01a2ca1d-af69-7e91-b719-8825a976f1e0"}
+	leaseOut := offerData(t, s.run(t, codexEnv, "--json", "lease", "--serial", "USB-OFFER-1", "--ttl", "5m"))
+	parentLeaseID, _ := leaseOut["lease_id"].(string)
+	if leaseOut["owner"] != codexEnv["CODEX_THREAD_ID"] {
+		t.Fatalf("expected CODEX_THREAD_ID owner, got %+v", leaseOut["owner"])
+	}
+
+	watchOut := offerData(t, s.run(t, codexEnv,
+		"--json", "lend", "offer", "--lease", parentLeaseID, "--rights", "interact"))
+	watchLeaseID, _ := watchOut["lease_id"].(string)
+	watchFence := uint64(watchOut["fence"].(float64))
+	if watchOut["attached_lease_id"] != parentLeaseID || watchOut["rights"] != "interact" {
+		t.Fatalf("unexpected watch offer output for UUIDv7 owner: %+v", watchOut)
+	}
+
+	stopOut := offerData(t, s.run(t, nil, "--json", "lend", "stop", "--lease", watchLeaseID, "--fence", strconv.FormatUint(watchFence, 10)))
+	if stopOut["stopped"] != true {
+		t.Fatalf("unexpected stop output: %+v", stopOut)
+	}
+
+	// Explicit --owner with uppercase/colon (valid sanitize.ID, invalid sanitize.Name).
+	dryOut := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--lease", parentLeaseID,
+		"--owner", codexEnv["CODEX_THREAD_ID"], "--rights", "view", "--dry-run"))
+	if dryOut["attached_lease_id"] != parentLeaseID {
+		t.Fatalf("unexpected explicit UUIDv7 --owner dry-run output: %+v", dryOut)
+	}
+
+	relOut := offerData(t, s.run(t, codexEnv, "--json", "release", "USB-OFFER-1", "--lease", parentLeaseID))
+	if relOut["released"] != true {
+		t.Fatalf("expected release true, got %+v", relOut)
+	}
+}

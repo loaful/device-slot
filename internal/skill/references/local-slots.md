@@ -18,7 +18,7 @@ Use this reference when devices, Android emulators, or iOS simulators are attach
   ```
 - **Headless local screen control (default, no browser UI):** leases the slot, runs pinned `scrcpy-server` v5.0.1 (Android, H.264) or verified WebDriverAgent from `lend setup --ios` (iOS: input, `/usr/sbin/lsof` loopback gate; the picture is H.264 when that setup brought an encoder, otherwise MJPEG with the reason in `data.fallback`), serves `screen.sock` for `screen shot`/`tap`/`swipe`/`key`/`text`/`watch`, and exits 0 while a detached worker holds the lease:
   ```sh
-  device-slot --json screen serve --serial <serial> --detach
+  device-slot --json screen serve --phone --detach
   device-slot --json screen serve --platform ios --simulator --detach
   ```
   Report `data.stop_argv` (`device-slot release <serial> --owner <owner> --lease <id> --fence <n>`); the lease TTL also ends it. `--wait <d>` waits for a busy slot. `screen shot --json` returns both scaled frame dimensions (`width`/`height`, for `device-slot screen tap`) and effective physical device dimensions (`device_width`/`device_height`, for `adb shell input tap` / `uiautomator`).
@@ -38,7 +38,7 @@ adb -s "$ANDROID_SERIAL" shell getprop ro.product.model
 device-slot release "$ANDROID_SERIAL" --lease "$DEVICE_SLOT_LEASE"
 ```
 
-- **Remote WebUI watch-along (`lend offer --lease`)**: to let a human on a Mac watch or tap the device while you keep this local lease, pass `data.lease_id` (or `$DEVICE_SLOT_LEASE` exported via `lease --export-env`) to `device-slot --json lend offer --lease <lease_id> --rights view` (or `interact`) and send `data.claim_url` 1:1 (see [`references/provider.md`](provider.md)).
+- **Remote WebUI watch-along (`lend offer --lease`)**: to lease a free local device and give a human on their own Mac a live preview link in one command (skip `ls` unless a specific device was named), run `eval "$(device-slot lease --export-env)" && device-slot --json lend offer --lease "$DEVICE_SLOT_LEASE" --rights interact` (use `--rights view` only for read-only) and send `data.claim_url` 1:1 (see [`references/provider.md`](provider.md)).
 - **Generation-named takeover (`--takeover`)**: replaces an incumbent lease owned by the **same principal** only when `--replace-lease <id>` and `--replace-fence <n>` match the active generation (`held_by_other` if another principal holds it; `superseded` if generation moved).
 - **Local `cleanup_pending` recovery**: if reverse-mapping / `scrcpy-server` teardown on Android or WDA / simulator-shutdown teardown on iOS could not be confirmed, the slot parks as `cleanup_pending` until verified clean via:
   ```sh

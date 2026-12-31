@@ -43,23 +43,25 @@ On a host with no owner at the keyboard (a CI or remote executor holding the dev
 
 1. Run one command; it exits within seconds while a detached worker holds the reservation and waits for the claim:
    ```sh
-   device-slot --json lend offer --platform android --kind simulator
+   device-slot --json lend offer --platform android --kind physical --rights debug
    ```
-   Matches exactly one eligible device (`--device <id>`, `--platform android|ios`, `--kind any|physical|simulator`); multiple matches return `ambiguous_slot` with redacted candidates. `--rights` defaults to `interact` (`view`, `debug`, or `info --no-screen`), `--ttl` to 15m, and `--claim-ttl` to 5m (10s..10m).
-2. Send `data.claim_url` and `data.claim_expires_at` 1:1 to the single intended recipient (never to a shared channel or file).
+   Matches exactly one eligible device (`--device <id>`, `--platform android|ios`, `--kind any|physical|simulator` — Android emulators also use `--kind simulator`). When multiple devices match, `ambiguous_slot` lists redacted candidates in `error.details.candidates`: retry directly with `--device <id>`. `--rights` defaults to `interact` (screen view + tap; use `debug` for ADB + screen, `view` for read-only, or `info --no-screen`), `--ttl` to 15m, and `--claim-ttl` to 5m (10s..10m).
+2. Send `data.claim_url` and `data.claim_expires_at` 1:1 to the single intended recipient (never to a shared channel or file), noting that the remote host is already pre-authorized so they click it directly on their own Mac (zero remote confirmation).
 3. Report `data.stop_argv` (`device-slot lend stop --lease <id> --fence <n>`) and end the turn. `lend status` shows `phase: offered|active` and never reprints the link.
 
 ## Watch-along for an active local lease (`lend offer --lease`)
 
-When an agent already holds a local slot lease on a remote executor (running `adb` / `ios` tests locally) and a human wants to watch or interact from a Mac browser, attach a screen-only watch-along to that local lease without colliding (`held_by_other`) with itself. Pass `data.lease_id` from `device-slot --json lease` explicitly (or bind `$DEVICE_SLOT_LEASE` via `eval "$(device-slot lease --export-env)"` in the same shell):
+When an agent runs on a cloud/remote executor holding attached devices and a human wants to view and operate the phone from their own Mac while the agent keeps local `adb` / `ios` control, acquire the local lease and attach a screen-only watch-along in one command (skip `ls` unless the user named a specific device; default `--rights interact` so the user can view and tap, and use `--rights view` only for read-only):
 
 ```sh
-device-slot --json lend offer --lease <lease_id> --rights view
-# or --rights interact so the human can tap/type in WebUI while the agent keeps local ADB/iOS control
+eval "$(device-slot lease --export-env)" && device-slot --json lend offer --lease "$DEVICE_SLOT_LEASE" --rights interact
+# Already holding a local lease? Do not re-lease—attach directly with its lease_id (use --rights view for read-only):
+device-slot --json lend offer --lease <lease_id> --rights interact
 ```
 
+- **Zero remote confirmation:** running `lend offer --lease` pre-authorizes on the remote executor; tell the user to open `data.claim_url` and click **Open remote device** directly on their own Mac.
 - **Same-principal exclusivity:** only the owner of the local lease can attach (`--owner` defaults to the calling session owner); another principal fails with `held_by_other`.
-- **Screen-only & bounded:** accepts only `--rights view` or `--rights interact` (refuses `debug`/`info`/`--no-screen`) and clamps claim window and TTL to the local lease's remaining TTL.
+- **Screen-only & bounded:** accepts only `--rights interact` or `--rights view` (refuses `debug`/`info`/`--no-screen`) and clamps claim window and TTL to the local lease's remaining TTL.
 - **Independent stop, coupled parent teardown:** `lend status` shows the watch with `attached_lease_id`; running `data.stop_argv` (`lend stop`) ends only the watch while the local lease stays alive; releasing, taking over, or expiring the parent local lease synchronously revokes the watch.
 
 On the Caller receiving any `claim_url`, pipe it on stdin (never argv):
