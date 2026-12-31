@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/relayproto"
+	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -364,7 +364,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 			}
 			return envelope.New(envelope.CodeDeviceCodeExpired, "lend offer expired unclaimed")
 		default:
-			if err := endOffer(auditLendOfferEnded, CauseOfferUnserved, offerEndDetail(cause)); err != nil {
+			if err := endOffer(auditLendOfferEnded, CauseOfferUnserved, offerEndDetail(cause, res.platform, serial, deviceID)); err != nil {
 				return errors.Join(cause, err)
 			}
 			return cause
@@ -475,7 +475,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 			// The Grant went out: OnRollback already released the lease.
 			return WorkerResult{}, err
 		case activated:
-			return WorkerResult{}, errors.Join(err, endOffer("lend_rolled_back", CauseOfferUnserved, offerEndDetail(err)))
+			return WorkerResult{}, errors.Join(err, endOffer("lend_rolled_back", CauseOfferUnserved, offerEndDetail(err, res.platform, serial, deviceID)))
 		}
 		phaseMu.Lock()
 		offered = true // nothing activated: the offer ends unclaimed
@@ -510,11 +510,25 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 // activation rewrites it to "lend:<claimer fingerprint>".
 const offerOwner = "lend:offer"
 
-func offerEndDetail(err error) string {
+func offerEndDetail(err error, platform, rawSerial, deviceID string) string {
 	if err == nil {
 		return "ended"
 	}
-	return string(envelope.As(err).Code)
+	ae := envelope.As(err)
+	code := string(ae.Code)
+	msg := strings.Join(strings.Fields(sanitize.Strip(ae.Message)), " ")
+	if platform == tunnel.PlatformIOS && rawSerial != "" && deviceID != "" {
+		msg = strings.ReplaceAll(msg, rawSerial, deviceID)
+	}
+	if msg == "" || msg == code {
+		return code
+	}
+	const maxDetail = 200
+	detail := code + ": " + msg
+	if len(detail) > maxDetail {
+		detail = detail[:maxDetail]
+	}
+	return detail
 }
 
 // redialClaimOffer re-enters the broker wait on the same rid after an attempt
@@ -616,7 +630,6 @@ func selectOfferDevice(devices []DeviceOption, selector string) (DeviceOption, e
 		for _, d := range eligible {
 			ids = append(ids, RedactedDeviceID(d.EffectivePlatform(), d.Serial))
 		}
-		sort.Strings(ids)
 		return DeviceOption{}, envelope.New(envelope.CodeAmbiguousSlot, "%d devices match; name one with --device", len(eligible)).
 			WithDetails(map[string]any{"candidates": ids})
 	case len(matches) > 0:

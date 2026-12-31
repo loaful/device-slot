@@ -90,15 +90,8 @@ func androidDiscoverRank(d hostcap.DiscoveredDevice) int {
 		offlineRank = 1
 	}
 	wirelessRank := 0
-	if d.DeviceKind == tunnel.DeviceKindPhysical && isWirelessAndroidDevice(d.Serial, d.Props) {
-		wirelessRank = 1
+	if d.DeviceKind == tunnel.DeviceKindPhysical {
+		wirelessRank = adb.PhysicalTransportRank(d.Serial, d.Props)
 	}
-	return kindRank*4 + offlineRank*2 + wirelessRank
-}
-
-func isWirelessAndroidDevice(serial string, props map[string]string) bool {
-	if strings.TrimSpace(props["usb"]) != "" {
-		return false
-	}
-	return strings.Contains(serial, ":") || strings.Contains(serial, "._adb-tls-")
+	return kindRank*6 + offlineRank*3 + wirelessRank
 }

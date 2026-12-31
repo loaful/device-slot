@@ -638,7 +638,9 @@ func claimDialError(role string, resp *http.Response, err error, now time.Time) 
 			"broker refused the claim offer wait (status 400); it predates pre-authorized claims, so upgrade the broker")
 	}
 	if resp != nil && resp.StatusCode == http.StatusNotFound && role == relayproto.RoleClaim {
-		return envelope.New(envelope.CodeNotFound, "no device offer is waiting for this claim link; it was already claimed, stopped, or expired")
+		return envelope.New(envelope.CodeNotFound, "no device offer is waiting for this claim link; it was already claimed, stopped, or expired").
+			WithHint("ask the Provider to check `device-slot lend status` and run `device-slot lend offer` again").
+			WithNextAction("device-slot borrow claim --help")
 	}
 	return mapLendDialError(role, resp, err, now)
 }

@@ -294,3 +294,40 @@ test("a wda_unavailable end reads as a missing picture, not an unsupported devic
     assert.deepEqual(endMessage(lang, { by: "host", code: "toString" }), SCREEN_COPY[lang].ended.fallback);
   }
 });
+
+test("pre-live claim and connection failure codes map to dedicated localized copy", () => {
+  const codes = [
+    "not_found",
+    "device_code_expired",
+    "lend_route_occupied",
+    "broker_unreachable",
+    "broker_rate_limited",
+    "lease_not_approved",
+    "approval_binding_failed",
+    "resource_locked",
+  ];
+  for (const lang of ["en", "zh"] as const) {
+    for (const code of codes) {
+      const entry = endMessage(lang, { by: "host", code, message: "detail" });
+      assert.notDeepEqual(entry, SCREEN_COPY[lang].ended.fallback, `${lang} ${code} fell back to generic copy`);
+      assert.notDeepEqual(entry, SCREEN_COPY[lang].disconnected, `${lang} ${code} showed disconnected copy`);
+      assert.ok(entry.title.length > 0 && entry.detail.length > 0);
+    }
+  }
+  const phase = derivePhase({
+    api: "ended",
+    stateKnown: true,
+    offerOpen: false,
+    offerSeen: false,
+    connected: false,
+    reconnecting: false,
+    transportClosed: true,
+    hasHello: false,
+    end: { code: "not_found", message: "no device offer is waiting" },
+    carrier: null,
+  });
+  assert.deepEqual(phase, {
+    kind: "ended",
+    reason: { by: "host", code: "not_found", message: "no device offer is waiting" },
+  });
+});

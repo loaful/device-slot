@@ -225,7 +225,12 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (_ registry.Result, ru
 		if uiBridge, err = startBorrowUIBridge(env, noOpen); err != nil {
 			return registry.Result{}, err
 		}
-		defer uiBridge.close()
+		defer func() {
+			if runErr != nil {
+				uiBridge.fail(runErr)
+			}
+			uiBridge.close()
+		}()
 		// The page shows connecting (and boot phases) until the session is
 		// live; it never reports success early.
 		origin, pubURL, opened, lerr := uiBridge.launchOnce(env)

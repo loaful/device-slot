@@ -19,6 +19,7 @@ import {
   derivePhase,
   keepsPicture,
   type ApiState,
+  type EndStateView,
   type LeaseStateView,
   type PendingStateView,
   type ScreenPhase,
@@ -239,6 +240,7 @@ export class ScreenPage {
   readonly #notice = byId("notice");
 
   #api: ApiState = "open";
+  #apiEnd: EndStateView | null = null;
   #returning = false;
   #noticeState: Notice = null;
 
@@ -403,7 +405,7 @@ export class ScreenPage {
   // ---- /api/state ----
 
   /** The API is done for good: stop polling and drop the cached lease. */
-  #endApi(state: "released" | "gone"): void {
+  #endApi(state: "released" | "ended" | "gone"): void {
     if (this.#api !== "open") return;
     this.#api = state;
     clearStoredSession();
@@ -483,6 +485,12 @@ export class ScreenPage {
       this.#endApi("released");
       return;
     }
+    if (st.end) {
+      this.#apiEnd = st.end;
+      this.#endApi("ended");
+      if (st.end.message) setText(byId("screen-status"), `${st.end.code}: ${st.end.message}`);
+      return;
+    }
     if (this.#carrierChangePending) {
       // The carrier changed while this first answer was in flight: it may
       // predate the change, so read again now and after the cache.
@@ -505,8 +513,9 @@ export class ScreenPage {
     const hello = st.hello;
     this.#watchTransport(st.connected, st.wsDisconnects, st.carrierStatus?.state);
 
+    const end = st.end ?? this.#apiEnd;
     // The invitation link lives in memory only while an offer waits.
-    if (hello || st.end) this.#pending = null;
+    if (hello || end) this.#pending = null;
     if (this.#pending) this.#offerSeen = true;
 
     const phase = derivePhase({
@@ -518,7 +527,7 @@ export class ScreenPage {
       reconnecting: st.reconnecting,
       transportClosed: st.transportClosed,
       hasHello: hello !== null,
-      end: st.end,
+      end,
       carrier: st.carrierStatus,
     });
     const hasLink = Boolean(this.#pending?.lend_web_url);

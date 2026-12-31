@@ -902,6 +902,33 @@ func (b *borrowUIBridge) activate(sockPath string, lease screenui.Lease, linkFn 
 	b.readyOne.Do(func() { close(b.readyCh) })
 }
 
+const defaultScreenUIEndGrace = 3 * time.Second
+
+func (b *borrowUIBridge) fail(err error) {
+	if b == nil || err == nil {
+		return
+	}
+	ae := envelope.As(err)
+	b.mu.Lock()
+	activated := b.sockPath != ""
+	opened := b.opened
+	if !activated {
+		b.pending = nil
+		if b.sockErr == nil {
+			b.sockErr = ae
+		}
+	}
+	b.mu.Unlock()
+	if activated {
+		return
+	}
+	b.srv.SetEnded(string(ae.Code), ae.Message)
+	b.readyOne.Do(func() { close(b.readyCh) })
+	if opened || b.srv.HasActiveSessions() {
+		b.srv.WaitEndedDelivered(context.Background(), defaultScreenUIEndGrace)
+	}
+}
+
 func (b *borrowUIBridge) close() {
 	if b == nil {
 		return
@@ -1105,7 +1132,12 @@ func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr 
 		if err != nil {
 			return registry.Result{}, err
 		}
-		defer uiBridge.close()
+		defer func() {
+			if runErr != nil {
+				uiBridge.fail(runErr)
+			}
+			uiBridge.close()
+		}()
 	}
 
 	var (

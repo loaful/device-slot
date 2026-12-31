@@ -578,14 +578,20 @@ func TestOfferWorkerSelectsExactlyOneDevice(t *testing.T) {
 	defer cancel()
 	h.devices = func() []lend.DeviceOption {
 		return []lend.DeviceOption{
-			{Serial: "USB-A", State: "device", TransportID: 1},
-			{Serial: "USB-B", State: "device", TransportID: 2},
+			{Serial: "10.0.103.82:5555", State: "device", TransportID: 1},
+			{Serial: "10.0.103.82:35067", State: "device", TransportID: 2},
 		}
 	}
 	run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
 	run.wait(t)
 	if e := envelope.As(run.err); e.Code != envelope.CodeAmbiguousSlot {
 		t.Fatalf("two phones: %v", run.err)
+	} else {
+		details, _ := e.Details.(map[string]any)
+		cands, _ := details["candidates"].([]string)
+		if len(cands) != 2 || cands[0] != "10.0.103.82:5555" || cands[1] != "10.0.103.82:35067" {
+			t.Fatalf("ambiguous_slot candidates = %v, want discovery order [10.0.103.82:5555 10.0.103.82:35067]", details["candidates"])
+		}
 	}
 	cfg := h.config(androidDebugOffer, time.Minute)
 	cfg.Selector.Device = "USB-C"
@@ -672,6 +678,41 @@ func TestOfferWorkerTransportDenyNeverConsumes(t *testing.T) {
 			t.Fatalf("history = %+v, want offer_expired with no caller_fp", hist)
 		}
 	})
+}
+
+func TestOfferWorkerRecordsDetailedSlotOfflineSubReason(t *testing.T) {
+	h := newOfferHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var gone atomic.Bool
+	h.devices = func() []lend.DeviceOption {
+		if gone.Load() {
+			return nil
+		}
+		return []lend.DeviceOption{{Serial: offerSerial, State: "device", Model: "Pixel_9", TransportID: 7}}
+	}
+
+	run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
+	ready := run.waitReady(t)
+	gone.Store(true)
+
+	o, err := lend.ParseClaimURL(ready.ClaimURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = claimOnce(ctx, h, o)
+	run.wait(t)
+	if envelope.As(run.err).Code != envelope.CodeSlotOffline {
+		t.Fatalf("worker err = %v, want slot_offline", run.err)
+	}
+	hist := h.history(t)
+	if len(hist) != 1 || hist[0].Cause != lend.CauseOfferUnserved {
+		t.Fatalf("history = %+v, want offer_unserved", hist)
+	}
+	if !strings.HasPrefix(hist[0].Detail, "slot_offline: ") || !strings.Contains(hist[0].Detail, "no longer attached") {
+		t.Fatalf("history detail = %q, want slot_offline sub-reason", hist[0].Detail)
+	}
 }
 
 func waitForCond(t *testing.T, d time.Duration, cond func() bool) {

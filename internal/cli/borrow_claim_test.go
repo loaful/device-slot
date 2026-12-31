@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/screenui"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -29,6 +31,7 @@ type recordingMac struct {
 	dialogs  []string
 	opens    int
 	failOpen bool // every browser open fails
+	onOpen   func(input string)
 }
 
 func (m *recordingMac) Run(_ context.Context, tool string, args ...string) (MacToolResult, error) {
@@ -38,12 +41,22 @@ func (m *recordingMac) Run(_ context.Context, tool string, args ...string) (MacT
 	return MacToolResult{}, nil
 }
 
-func (m *recordingMac) RunWithInput(context.Context, io.Reader, string, ...string) (MacToolResult, error) {
+func (m *recordingMac) RunWithInput(_ context.Context, stdin io.Reader, _ string, _ ...string) (MacToolResult, error) {
+	var raw string
+	if stdin != nil {
+		b, _ := io.ReadAll(stdin)
+		raw = strings.TrimSpace(string(b))
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.opens++
-	if m.failOpen {
+	fail := m.failOpen
+	cb := m.onOpen
+	m.mu.Unlock()
+	if fail {
 		return MacToolResult{Stdout: "no default browser"}, envelope.New(envelope.CodeInternal, "open failed")
+	}
+	if cb != nil {
+		cb(raw)
 	}
 	return MacToolResult{Stdout: "opened"}, nil
 }
@@ -481,5 +494,125 @@ func TestBorrowHoldTextShowsTheUIFallback(t *testing.T) {
 		if strings.Contains(textBorrowHold(info), "screen ui") {
 			t.Fatal("a fallback line with no URL")
 		}
+	}
+}
+
+// TestBorrowClaimGUIClaimNotFoundDeliversEndToBrowser verifies that when
+// `borrow claim --gui` opens the loopback screen WebUI and the broker then
+// returns 404 not_found (the remote offer already ended or was claimed), the
+// server delivers the real `not_found` end state to the opening tab before
+// closing instead of dropping the server and causing a misleading
+// "Picture disconnected" screen, and returns a claim-specific next_action.
+func TestBorrowClaimGUIClaimNotFoundDeliversEndToBrowser(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"ok":false,"code":"not_found","error":"no caller waiting for lend invitation"}`))
+	}))
+	defer ts.Close()
+
+	brokerURL := ts.URL + "/slot"
+	now := time.Now()
+	terms := lend.OfferTerms{Rights: lend.RightsView, Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical, RequireScreen: true, TTL: 15 * time.Minute}
+	link := mintClaimURL(t, brokerURL, terms, 5*time.Minute, now)
+
+	stateDir := t.TempDir()
+	if _, err := lend.SaveConfig(stateDir, lend.Config{Version: 1, Brokers: []string{brokerURL}}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotStateCh := make(chan screenui.StateView, 1)
+	gotErrCh := make(chan error, 1)
+	mac := &recordingMac{
+		onOpen: func(launchURL string) {
+			// Simulate a browser tab finishing launch slightly after lend.Claim
+			// already returned 404, exchanging #boot= and fetching /api/state.
+			go func() {
+				time.Sleep(40 * time.Millisecond)
+				origin, frag, ok := strings.Cut(launchURL, "/#boot=")
+				if !ok || origin == "" || frag == "" {
+					gotErrCh <- envelope.New(envelope.CodeInternal, "unexpected launch URL")
+					return
+				}
+				client := &http.Client{Timeout: 3 * time.Second}
+				req, _ := http.NewRequest(http.MethodPost, origin+"/api/session", strings.NewReader(`{"boot":"`+frag+`"}`))
+				req.Header.Set("Origin", origin)
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := client.Do(req)
+				if err != nil {
+					gotErrCh <- err
+					return
+				}
+				var ex struct {
+					Token string `json:"token"`
+				}
+				err = json.NewDecoder(resp.Body).Decode(&ex)
+				_ = resp.Body.Close()
+				if err != nil || resp.StatusCode != http.StatusOK || ex.Token == "" {
+					gotErrCh <- envelope.New(envelope.CodeInternal, "session exchange failed: status=%d err=%v", resp.StatusCode, err)
+					return
+				}
+				sreq, _ := http.NewRequest(http.MethodGet, origin+"/api/state", nil)
+				sreq.Header.Set(screenui.HeaderSessionToken, ex.Token)
+				sresp, err := client.Do(sreq)
+				if err != nil {
+					gotErrCh <- err
+					return
+				}
+				var st screenui.StateView
+				err = json.NewDecoder(sresp.Body).Decode(&st)
+				_ = sresp.Body.Close()
+				if err != nil {
+					gotErrCh <- err
+					return
+				}
+				gotStateCh <- st
+			}()
+		},
+	}
+
+	var out, errb bytes.Buffer
+	code := Execute(Build(), Process{
+		Argv0:            "device-slot",
+		Args:             []string{"--json", "borrow", "claim", "--gui"},
+		Getenv:           func(k string) string { return map[string]string{"DEVICE_SLOT_STATE_DIR": stateDir}[k] },
+		Home:             t.TempDir(),
+		Cwd:              t.TempDir(),
+		Now:              time.Now,
+		Streams:          envelope.Streams{In: strings.NewReader(link + "\n"), Out: &out, Err: &errb},
+		Mac:              mac,
+		BrokerHTTPClient: ts.Client(),
+	})
+	if code == 0 {
+		t.Fatalf("expected non-zero exit on 404 claim, got 0: %s", out.String())
+	}
+
+	select {
+	case err := <-gotErrCh:
+		t.Fatalf("simulated browser failed to read terminal state: %v", err)
+	case st := <-gotStateCh:
+		if st.End == nil || st.End.Code != string(envelope.CodeNotFound) {
+			t.Fatalf("browser /api/state end = %+v, want code=not_found", st.End)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("browser never observed /api/state")
+	}
+
+	var envOut struct {
+		Error struct {
+			Code       string `json:"code"`
+			Hint       string `json:"hint"`
+			NextAction string `json:"next_action"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &envOut); err != nil {
+		t.Fatalf("decode CLI envelope: %v (%s)", err, out.String())
+	}
+	if envOut.Error.Code != string(envelope.CodeNotFound) {
+		t.Fatalf("CLI error code = %q, want not_found", envOut.Error.Code)
+	}
+	if envOut.Error.NextAction == "device-slot ls" || !strings.Contains(envOut.Error.Hint, "lend offer") {
+		t.Fatalf("unexpected claim not_found hint/next_action: hint=%q next_action=%q", envOut.Error.Hint, envOut.Error.NextAction)
 	}
 }

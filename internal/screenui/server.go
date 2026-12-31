@@ -182,12 +182,21 @@ type LeaseView struct {
 	Link        *LinkView `json:"link,omitempty"`
 }
 
+// EndView reports why a session ended before a screen.sock stream delivered
+// its own wire End frame (for example a failed `borrow claim --gui` or
+// `borrow --ui` connection/negotiation).
+type EndView struct {
+	Code    string `json:"code"`
+	Message string `json:"message,omitempty"`
+}
+
 // StateView is the JSON body of GET /api/state and POST /api/release.
 type StateView struct {
 	NowUnix  int64        `json:"now_unix"`
 	Released bool         `json:"released"`
 	Pending  *PendingView `json:"pending,omitempty"`
 	Lease    *LeaseView   `json:"lease,omitempty"`
+	End      *EndView     `json:"end,omitempty"`
 }
 
 type tokenEntry struct {
@@ -214,6 +223,11 @@ type Server struct {
 	closed    bool
 	released  bool
 	releasing bool
+	ended     *EndView
+	// endedObserved tracks whether an authenticated GET /api/state has served
+	// the terminal ended state so WaitEndedDelivered can unblock cleanly.
+	endedObserved   bool
+	endedObservedCh chan struct{}
 	// releaseWG tracks an in-flight /api/release: the release ends the
 	// screen session, which makes the caller Close this server, and Close
 	// must still let that request answer.
@@ -256,18 +270,19 @@ func Start(cfg Config) (*Server, error) {
 	}
 	host := fmt.Sprintf("127.0.0.1:%d", tcpAddr.Port)
 	s := &Server{
-		ln:            ln,
-		host:          host,
-		origin:        "http://" + host,
-		csp:           "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ws://" + host + "; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-		sockPath:      cfg.SocketPath,
-		resolveSocket: resolveSock,
-		pendingFn:     cfg.Pending,
-		nowFn:         nowFn,
-		leaseFn:       cfg.Lease,
-		release:       cfg.Release,
-		closeCh:       make(chan struct{}),
-		streams:       map[*bridgeStream]struct{}{},
+		ln:              ln,
+		host:            host,
+		origin:          "http://" + host,
+		csp:             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ws://" + host + "; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+		sockPath:        cfg.SocketPath,
+		resolveSocket:   resolveSock,
+		pendingFn:       cfg.Pending,
+		nowFn:           nowFn,
+		leaseFn:         cfg.Lease,
+		release:         cfg.Release,
+		closeCh:         make(chan struct{}),
+		endedObservedCh: make(chan struct{}),
+		streams:         map[*bridgeStream]struct{}{},
 
 		serveDone: make(chan struct{}),
 	}
@@ -305,6 +320,62 @@ func (s *Server) MintLaunchURL() (string, error) {
 	}
 	s.pendingBoots = appendBounded(s.pendingBoots, tokenEntry{token: tok, createdAt: s.nowFn().UTC()}, maxPendingBoots)
 	return fmt.Sprintf("http://%s/#boot=%s", s.host, tok), nil
+}
+
+// SetEnded records a terminal failure state on GET /api/state (idempotent,
+// first call wins) so an already-opened or still-launching browser tab can
+// render the real reason instead of a generic disconnect when Close runs.
+func (s *Server) SetEnded(code, message string) {
+	code = strings.Join(strings.Fields(sanitize.Strip(code)), " ")
+	if code == "" {
+		code = string(envelope.CodeInternal)
+	}
+	msg := strings.Join(strings.Fields(sanitize.Strip(message)), " ")
+	s.mu.Lock()
+	if !s.closed && s.ended == nil {
+		s.ended = &EndView{Code: code, Message: msg}
+	}
+	s.mu.Unlock()
+}
+
+// HasActiveSessions reports whether at least one browser tab holds a live
+// session token on this server.
+func (s *Server) HasActiveSessions() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && len(s.sessions) > 0
+}
+
+// WaitEndedDelivered waits up to grace for an active browser session (or an
+// opening browser tab with a minted #boot= token) to observe the ended state
+// via GET /api/state before Close shuts down the loopback listener.
+func (s *Server) WaitEndedDelivered(ctx context.Context, grace time.Duration) {
+	if grace <= 0 {
+		return
+	}
+	s.mu.Lock()
+	needWait := !s.closed && !s.endedObserved && s.ended != nil && (len(s.sessions) > 0 || len(s.pendingBoots) > 0)
+	s.mu.Unlock()
+	if !needWait {
+		return
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-s.endedObservedCh:
+	case <-s.closeCh:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+func (s *Server) markEndedObserved() {
+	s.mu.Lock()
+	if s.ended != nil && !s.endedObserved {
+		s.endedObserved = true
+		close(s.endedObservedCh)
+	}
+	s.mu.Unlock()
 }
 
 // Close closes the listener, invalidates every boot and session token, tears
@@ -497,9 +568,14 @@ func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) bool {
 func (s *Server) snapshot() StateView {
 	s.mu.Lock()
 	released := s.released
+	var ended *EndView
+	if s.ended != nil {
+		cp := *s.ended
+		ended = &cp
+	}
 	s.mu.Unlock()
-	st := StateView{NowUnix: s.nowFn().Unix(), Released: released}
-	if !released && s.pendingFn != nil {
+	st := StateView{NowUnix: s.nowFn().Unix(), Released: released, End: ended}
+	if !released && ended == nil && s.pendingFn != nil {
 		st.Pending = s.pendingFn()
 	}
 	if s.leaseFn != nil {
@@ -540,7 +616,11 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	if !s.requireSession(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, s.snapshot())
+	snap := s.snapshot()
+	writeJSON(w, http.StatusOK, snap)
+	if snap.End != nil {
+		s.markEndedObserved()
+	}
 }
 
 // handleRelease releases the bound lease once. The screen session then ends,

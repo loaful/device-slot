@@ -261,14 +261,37 @@ func BackendFor(kind, serial string) string {
 	return "usb:" + serial
 }
 
+// PhysicalTransportRank orders physical Android transports by stability:
+// 0 = wired USB, 1 = persistent wireless TCP (:5555), 2 = ephemeral wireless
+// TCP ports (e.g. high-port wireless debugging) or mDNS _adb-tls-* transports.
+func PhysicalTransportRank(serial string, props map[string]string) int {
+	if strings.TrimSpace(props["usb"]) != "" {
+		return 0
+	}
+	if strings.Contains(serial, "._adb-tls-") {
+		return 2
+	}
+	if idx := strings.LastIndex(serial, ":"); idx >= 0 {
+		if serial[idx+1:] == "5555" {
+			return 1
+		}
+		return 2
+	}
+	return 0
+}
+
 // DiscoverSlots converts parsed adb devices into sorted SlotSpecs with
 // deterministic role inference, label rules, and ordering.
 func DiscoverSlots(devices map[string]DeviceInfo, avdLookup func(serial string) string) []SlotSpec {
 	out := make([]SlotSpec, 0, len(devices))
+	transportRanks := make(map[string]int, len(devices))
 	for _, dev := range devices {
 		kind := "physical"
 		if strings.HasPrefix(dev.Serial, "emulator-") {
 			kind = "emulator"
+		}
+		if kind == "physical" {
+			transportRanks[dev.Serial] = PhysicalTransportRank(dev.Serial, dev.Props)
 		}
 		var avd string
 		if kind == "emulator" && dev.State == "device" && avdLookup != nil {
@@ -314,12 +337,12 @@ func DiscoverSlots(devices map[string]DeviceInfo, avdLookup func(serial string) 
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return slotLess(out[i], out[j])
+		return slotLess(out[i], out[j], transportRanks)
 	})
 	return out
 }
 
-func slotLess(a, b SlotSpec) bool {
+func slotLess(a, b SlotSpec, transportRanks map[string]int) bool {
 	ka, kb := kindRank(a.Kind), kindRank(b.Kind)
 	if ka != kb {
 		return ka < kb
@@ -327,6 +350,12 @@ func slotLess(a, b SlotSpec) bool {
 	ra, rb := roleRank(a.Role), roleRank(b.Role)
 	if ra != rb {
 		return ra < rb
+	}
+	if a.Kind == "physical" {
+		ta, tb := transportRanks[a.Serial], transportRanks[b.Serial]
+		if ta != tb {
+			return ta < tb
+		}
 	}
 	na, okA := emulatorPort(a.Serial)
 	nb, okB := emulatorPort(b.Serial)

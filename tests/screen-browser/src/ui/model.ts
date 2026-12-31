@@ -23,16 +23,22 @@ export interface PendingStateView {
   lend_web_url?: string;
 }
 
+export interface EndStateView {
+  code: string;
+  message?: string;
+}
+
 /** GET /api/state. */
 export interface UIStateView {
   now_unix: number;
   released: boolean;
   pending?: PendingStateView;
   lease?: LeaseStateView;
+  end?: EndStateView;
 }
 
-/** The loopback API: answering, done because the device was returned, or gone. */
-export type ApiState = "open" | "released" | "gone";
+/** The loopback API: answering, done because the device was returned or ended, or gone. */
+export type ApiState = "open" | "released" | "ended" | "gone";
 
 /** Why the page never got a session. */
 export type FatalKind = "already_used" | "released" | "unreachable" | "exchange_failed";

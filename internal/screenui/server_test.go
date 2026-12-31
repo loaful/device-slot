@@ -1144,3 +1144,91 @@ func TestWSEarlyInputRefusedWhileResolving(t *testing.T) {
 		t.Fatalf("pre-hello input reached screen.sock (%d times)", n)
 	}
 }
+
+func TestSetEndedAndWaitEndedDelivered(t *testing.T) {
+	srv, err := Start(Config{
+		ResolveSocket: func(ctx context.Context) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+		Pending: func() *PendingView {
+			return &PendingView{Stage: "waiting_for_provider", Rights: "view"}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	launchURL, err := srv.MintLaunchURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srv.HasActiveSessions() {
+		t.Fatal("HasActiveSessions should be false before boot exchange")
+	}
+
+	srv.SetEnded("not_found", "no device offer is waiting\nfor this link")
+	// Second call must not overwrite the first terminal cause.
+	srv.SetEnded("internal", "ignored")
+
+	waitDone := make(chan struct{})
+	go func() {
+		srv.WaitEndedDelivered(context.Background(), 2*time.Second)
+		close(waitDone)
+	}()
+
+	// Hold while the browser tab is still launching with the minted #boot= token.
+	select {
+	case <-waitDone:
+		t.Fatal("WaitEndedDelivered returned before pending boot tab fetched /api/state")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	boot := strings.TrimPrefix(launchURL[strings.Index(launchURL, "#boot="):], "#boot=")
+	req, _ := http.NewRequest(http.MethodPost, srv.Origin()+"/api/session", strings.NewReader(`{"boot":"`+boot+`"}`))
+	req.Header.Set("Origin", srv.Origin())
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("session exchange: %v", err)
+	}
+	var ex struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ex); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || ex.Token == "" {
+		t.Fatalf("session exchange status=%d token=%q", resp.StatusCode, ex.Token)
+	}
+	if !srv.HasActiveSessions() {
+		t.Fatal("HasActiveSessions should be true after boot exchange")
+	}
+
+	sreq, _ := http.NewRequest(http.MethodGet, srv.Origin()+"/api/state", nil)
+	sreq.Header.Set(HeaderSessionToken, ex.Token)
+	sresp, err := http.DefaultClient.Do(sreq)
+	if err != nil {
+		t.Fatalf("GET /api/state: %v", err)
+	}
+	var st StateView
+	if err := json.NewDecoder(sresp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /api/state: %v", err)
+	}
+	_ = sresp.Body.Close()
+	if st.Pending != nil {
+		t.Fatalf("ended state must clear pending, got %+v", st.Pending)
+	}
+	if st.End == nil || st.End.Code != "not_found" || !strings.Contains(st.End.Message, "no device offer is waiting") || strings.Contains(st.End.Message, "\n") {
+		t.Fatalf("unexpected end view: %+v", st.End)
+	}
+
+	select {
+	case <-waitDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("WaitEndedDelivered did not unblock after /api/state delivered end")
+	}
+}

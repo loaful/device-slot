@@ -166,6 +166,30 @@ func TestParseAndDiscoverSlotsOrdering(t *testing.T) {
 	}
 }
 
+func TestDiscoverSlotsRanksWiredBeforeTCP5555BeforeEphemeralWireless(t *testing.T) {
+	out := "List of devices attached\n" +
+		"10.0.103.82:35067                                 device product:tokay model:Pixel_9 device:tokay transport_id:10\n" +
+		"adb-49271FDAQ00061-c1hN8O._adb-tls-connect._tcp   device product:tokay model:Pixel_9 device:tokay transport_id:20\n" +
+		"10.0.103.82:5555                                  device product:tokay model:Pixel_9 device:tokay transport_id:11\n" +
+		"49271FDAQ00061                                    device usb:1-2 product:tokay model:Pixel_9 device:tokay transport_id:1\n"
+
+	slots := DiscoverSlots(ParseDevicesLong(out), nil)
+	want := []string{
+		"49271FDAQ00061",
+		"10.0.103.82:5555",
+		"10.0.103.82:35067",
+		"adb-49271FDAQ00061-c1hN8O._adb-tls-connect._tcp",
+	}
+	if len(slots) != len(want) {
+		t.Fatalf("got %d slots, want %d: %+v", len(slots), len(want), slots)
+	}
+	for i, w := range want {
+		if slots[i].Serial != w {
+			t.Errorf("slot[%d].Serial = %q, want %q", i, slots[i].Serial, w)
+		}
+	}
+}
+
 func TestPortValidation(t *testing.T) {
 	got, err := Port(func(k string) string {
 		if k == "DEVICE_SLOT_ADB_PORT" {
