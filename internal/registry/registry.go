@@ -6,6 +6,7 @@ package registry
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -471,8 +472,21 @@ func (v *Verb) arg(name string) *Arg {
 	return nil
 }
 
-// Find returns the verb with this path or single-word alias, or nil.
+// Find returns the verb with this path or single-word alias, or nil. The word
+// `list` also reaches what is called `ls`, unless it names a command or a group
+// itself; help, schema, and every output go on saying `ls`.
 func (r *Registry) Find(path ...string) *Verb {
+	if v := r.named(path...); v != nil {
+		return v
+	}
+	last := len(path) - 1
+	if last < 0 || path[last] != "list" || (last == 0 && r.group("list") != nil) {
+		return nil
+	}
+	return r.named(append(slices.Clone(path[:last]), "ls")...)
+}
+
+func (r *Registry) named(path ...string) *Verb {
 	id := strings.Join(path, ".")
 	for _, v := range r.Verbs {
 		if v.ID() == id {

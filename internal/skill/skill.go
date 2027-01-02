@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/sanitize"
 )
 
 //go:embed skills.gz
@@ -150,19 +151,20 @@ type Target struct {
 	Error   string `json:"error,omitempty"`
 }
 
-// CatalogDir is skills-switch's catalog of local shared skills under home.
+// CatalogDir is rig's catalog of local shared skills under home.
 func CatalogDir(home string) string {
 	return filepath.Join(home, ".agents", "resources", "skills", "local", "shared")
 }
 
-// EnableCommand is the skills-switch command that projects the catalog copy
+// EnableCommand is the rig command that projects the catalog copy
 // into Claude Code and Codex; installing never runs it.
 func EnableCommand(home string) string {
-	return "skills-switch --resources " + filepath.Join(home, ".agents", "resources") + " skills enable local-shared/" + Name + "/" + Name + " --scope global --client claude --client codex"
+	return sanitize.Command("rig", "--resources", filepath.Join(home, ".agents", "resources"),
+		"skills", "enable", "local-shared/"+Name+"/"+Name, "--scope", "global", "--client", "claude", "--client", "codex")
 }
 
 // Targets lists where `skill install` writes, anchored to each selected root
-// directory, and whether that root is the skills-switch catalog.
+// directory, and whether that root is rig's catalog.
 func Targets(home, dir string) (specs []TargetSpec, catalog bool, err error) {
 	var dirs []string
 	switch {

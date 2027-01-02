@@ -68,7 +68,7 @@ func BuildFor(program string) *registry.Registry {
 			},
 			{
 				Path:       []string{"skill", "install"},
-				Summary:    "write SKILL.md and references/ to <dir>/device-slot, skills-switch's catalog, or ~/.agents/skills/device-slot",
+				Summary:    "write SKILL.md and references/ to <dir>/device-slot, rig's catalog, or ~/.agents/skills/device-slot",
 				Mutating:   true,
 				Idempotent: true,
 				Flags: []registry.Flag{
