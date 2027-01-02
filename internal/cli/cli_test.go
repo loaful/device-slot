@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -351,6 +352,34 @@ func TestHelpRootListsGroupsNotSubcommands(t *testing.T) {
 	for _, g := range reg.Groups {
 		if !strings.Contains(text, "\n  "+g.Name+" <command> ") {
 			t.Errorf("root help is missing group row %q:\n%s", g.Name+" <command>", text)
+		}
+	}
+}
+
+func TestListIsLs(t *testing.T) {
+	sb := newSandbox(t)
+	fakeADB := makeFakeADB(t, sb.binDir, fakeADBOpts{
+		devicesOutput: "List of devices attached\nemulator-5554 device model:Pixel\nemulator-5556 device model:Fold\n",
+	})
+	asOf := regexp.MustCompile(`"as_of":"[^"]*"`)
+	run := func(args ...string) string {
+		code, out, errOut := sb.runDeviceSlot(args, fakeADB, nil)
+		return fmt.Sprintf("exit %d\n%s\n%s", code, asOf.ReplaceAllString(out, `"as_of":""`), errOut)
+	}
+	for _, tc := range []struct {
+		flags []string
+		want  string
+	}{
+		{nil, `"command":"ls"`},
+		{[]string{"--platform", "android", "--fields", "serial,state", "--limit", "1"}, `"serial":"emulator-5554"`},
+		{[]string{"--pretty"}, "emulator-5556"},
+		{[]string{"--help"}, "device-slot ls ["},
+		{[]string{"--nope"}, `"next_action":"device-slot ls --help"`},
+		{[]string{"--limit", "0", "--pretty"}, "exit 2"},
+	} {
+		ls, list := run(append([]string{"ls"}, tc.flags...)...), run(append([]string{"list"}, tc.flags...)...)
+		if list != ls || !strings.Contains(ls, tc.want) {
+			t.Errorf("list %v answers\n%s\nls answers\n%s\nwant both the same, with %q", tc.flags, list, ls, tc.want)
 		}
 	}
 }

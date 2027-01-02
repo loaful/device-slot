@@ -238,3 +238,37 @@ func TestGlobalFlagsAcceptedAnywhereBeforeDoubleDash(t *testing.T) {
 		})
 	}
 }
+
+func TestListReachesLs(t *testing.T) {
+	run := func(*Env, Input) (Result, error) { return Result{}, nil }
+	verb := func(path ...string) *Verb { return &Verb{Path: path, Run: run} }
+	for _, tc := range []struct {
+		name   string
+		groups []Group
+		verbs  []*Verb
+		words  []string
+		want   string // "" is an unknown command
+	}{
+		{"top level", nil, []*Verb{verb("ls")}, []string{"list"}, "ls"},
+		{"in a group", []Group{{Name: "g"}}, []*Verb{verb("g", "ls")}, []string{"g", "list"}, "g.ls"},
+		{"a verb of that name", nil, []*Verb{verb("ls"), verb("list")}, []string{"list"}, "list"},
+		{"an alias of that name", nil, []*Verb{verb("ls"), {Path: []string{"show"}, Aliases: []string{"list"}, Run: run}}, []string{"list"}, "show"},
+		{"a group of that name", []Group{{Name: "list"}}, []*Verb{verb("ls"), verb("list", "add")}, []string{"list", "add"}, "list.add"},
+		{"nothing that lists", nil, []*Verb{verb("show")}, []string{"list"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Registry{Groups: tc.groups, Verbs: tc.verbs}
+			if err := r.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			inv, err := r.Parse(tc.words)
+			got := ""
+			if inv.Verb != nil {
+				got = inv.Verb.ID()
+			}
+			if got != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatalf("%v reached %q (%v), want %q", tc.words, got, err, tc.want)
+			}
+		})
+	}
+}
