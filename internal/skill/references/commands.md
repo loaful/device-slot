@@ -388,7 +388,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `<target>` (name): a command id such as skill.install, a group name, or errors
 - `device-slot skill show [topic]` — print the embedded SKILL.md (or a named references/<topic>.md doc) (read-only)
   - `<topic>` (single_line): optional reference topic: provider, local-slots, troubleshooting, or commands
-- `device-slot skill install [--dir <path>] [--dry-run]` — write SKILL.md and references/ to <dir>/device-slot, skills-switch's catalog, or ~/.agents/skills/device-slot (mutating, --dry-run)
+- `device-slot skill install [--dir <path>] [--dry-run]` — write SKILL.md and references/ to <dir>/device-slot, rig's catalog, or ~/.agents/skills/device-slot (mutating, --dry-run)
   - `--dir`: skills directory: write only <dir>/device-slot/SKILL.md and references/
   - `--dry-run`: list the targets and whether each would change; write nothing
 <!-- END GENERATED: commands -->

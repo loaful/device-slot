@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/registry"
+	"github.com/loaful/device-slot/internal/skill"
 )
 
 func runInProcess(t *testing.T, argv0 string, args []string, envMap map[string]string, home string) (int, string, string) {
@@ -84,6 +86,32 @@ func TestGlobalVersionNeverRunsMutatingVerb(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(targetDir, "device-slot", "SKILL.md")); !os.IsNotExist(err) {
 		t.Fatalf("--version executed mutating skill install!")
+	}
+}
+
+// The next_action of an install into the catalog is read here the way a shell
+// reads it: a home with a space or a quote in its path stays one argument.
+func TestSkillInstallIntoCatalogNamesRig(t *testing.T) {
+	for _, name := range []string{"dev", "a dev's home"} {
+		home := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(skill.CatalogDir(home), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errOut := runInProcess(t, "device-slot", []string{"skill", "install", "--dry-run"}, nil, home)
+		var doc struct {
+			Data SkillInstall `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &doc); err != nil || code != 0 || errOut != "" {
+			t.Fatalf("install into the catalog: code=%d err=%q out=%q (%v)", code, errOut, out, err)
+		}
+		got, err := exec.Command("/bin/sh", "-c", "rig() { printf '%s\\n' \"$@\"; }; "+doc.Data.NextAction).CombinedOutput()
+		want := strings.Join([]string{
+			"--resources", filepath.Join(home, ".agents", "resources"), "skills", "enable", "local-shared/device-slot/device-slot",
+			"--scope", "global", "--client", "claude", "--client", "codex", "",
+		}, "\n")
+		if err != nil || string(got) != want {
+			t.Errorf("next_action %q: %v\nrig gets\n%swant\n%s", doc.Data.NextAction, err, got, want)
+		}
 	}
 }
 
